@@ -1,0 +1,979 @@
+namespace bssh
+
+pub const MAX_REMOTE_CAPTURE_BYTES: u64 = 16 * 1024 * 1024
+
+// --- Filtered Exec Wire Framing ---
+
+pub struct FilteredExecReq {
+    pub cwd: str,
+    pub timeout_ms: u64,
+    pub save_raw_log: bool,
+    pub argv: Vec<str>,
+}
+
+pub struct FilteredExecExit {
+    pub code: u8,
+    pub timed_out: bool,
+    pub elapsed_us: u64,
+    pub bytes_raw: u64,
+    pub bytes_wire: u64,
+    pub lines_raw: u64,
+    pub lines_kept: u64,
+    pub error_lines: u64,
+    pub raw_log_path: str,
+    pub err_msg: str,
+}
+
+pub fn encode_filtered_exec_req(req: FilteredExecReq) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64)
+    push_lp_str(mut b, req.cwd)
+    b.push_u64_be(req.timeout_ms)
+    b.push_byte(if req.save_raw_log { 1u8 } else { 0u8 })
+    b.push_u32_be(req.argv.len().to_u32())
+    for arg in req.argv {
+        push_lp_str(mut b, arg)
+    }
+    b.into_vec()
+}
+
+pub fn decode_filtered_exec_req(data: [u8]) -> FilteredExecReq fails { BsshError } {
+    let pos: u64 = 0
+    let cwd = read_lp_str(data, mut pos)?
+    let timeout_ms = read_u64_at(data, mut pos)?
+    let save_raw_log = read_u8_at(data, mut pos)? != 0u8
+    let argc = read_u32_at(data, mut pos)?.to_u64()
+    if argc == 0 || argc > 4096 {
+        fail BsshError.Proto { msg: "invalid filtered exec argv count $argc" }
+    }
+    let argv: Vec<str> = Vec.with_capacity(argc)
+    for _ in 0..argc {
+        argv.push(read_lp_str(data, mut pos)?)
+    }
+    FilteredExecReq { cwd, timeout_ms, save_raw_log, argv }
+}
+
+pub fn encode_filtered_exec_exit(ex: FilteredExecExit) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(96)
+    b.push_byte(ex.code)
+    b.push_byte(if ex.timed_out { 1u8 } else { 0u8 })
+    b.push_u64_be(ex.elapsed_us)
+    b.push_u64_be(ex.bytes_raw)
+    b.push_u64_be(ex.bytes_wire)
+    b.push_u64_be(ex.lines_raw)
+    b.push_u64_be(ex.lines_kept)
+    b.push_u64_be(ex.error_lines)
+    push_lp_str(mut b, ex.raw_log_path)
+    push_lp_str(mut b, ex.err_msg)
+    b.into_vec()
+}
+
+pub fn decode_filtered_exec_exit(data: [u8]) -> FilteredExecExit fails { BsshError } {
+    let pos: u64 = 0
+    let code = read_u8_at(data, mut pos)?
+    let timed_out = read_u8_at(data, mut pos)? != 0u8
+    let elapsed_us = read_u64_at(data, mut pos)?
+    let bytes_raw = read_u64_at(data, mut pos)?
+    let bytes_wire = read_u64_at(data, mut pos)?
+    let lines_raw = read_u64_at(data, mut pos)?
+    let lines_kept = read_u64_at(data, mut pos)?
+    let error_lines = read_u64_at(data, mut pos)?
+    let raw_log_path = read_lp_str(data, mut pos)?
+    let err_msg = read_lp_str(data, mut pos)?
+    FilteredExecExit {
+        code,
+        timed_out,
+        elapsed_us,
+        bytes_raw,
+        bytes_wire,
+        lines_raw,
+        lines_kept,
+        error_lines,
+        raw_log_path,
+        err_msg,
+    }
+}
+
+// --- Secret Redaction (for remote 0600 raw logs & safe MCP responses) ---
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ascii_contains_ci(hay: str, needle_lower: str) -> bool {
+    let hlen = hay.len()
+    let nlen = needle_lower.len()
+    if nlen == 0 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    let limit = hlen - nlen + 1
+    for i in 0..limit {
+        let ok = for j in 0..nlen {
+            if ascii_lower_byte(hay.byte(i + j)) != needle_lower.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_token_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 45u8 // '-'
+        || b == 95u8 // '_'
+        || b == 46u8 // '.'
+        || b == 47u8 // '/'
+        || b == 43u8 // '+'
+        || b == 61u8 // '='
+}
+
+priv fn starts_at(s: str, pos: u64, prefix: str) -> bool {
+    let plen = prefix.len()
+    if pos + plen > s.len() {
+        return false
+    }
+    for j in 0..plen {
+        if s.byte(pos + j) != prefix.byte(j) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn redact_known_tokens(line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        if starts_at(line, i, "Bearer ") {
+            out.push_str("Bearer [REDACTED]")
+            i = i + 7
+            while i < n && is_token_char(line.byte(i)) {
+                i = i + 1
+            }
+            continue
+        }
+        if starts_at(line, i, "sk-") || starts_at(line, i, "ghp_") || starts_at(line, i, "gho_") || starts_at(line, i, "AKIA") || starts_at(line, i, "xoxb-") || starts_at(line, i, "xoxp-") {
+            let start = i
+            while i < n && is_token_char(line.byte(i)) {
+                i = i + 1
+            }
+            if i - start >= 8 {
+                out.push_str("[REDACTED]")
+            } else {
+                out.push_str_range(line, start, i - start)
+            }
+            continue
+        }
+        out.push_byte(line.byte(i))
+        i = i + 1
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+priv fn is_sensitive_key_name(key: str) -> bool {
+    ascii_contains_ci(key, "secret")
+        || ascii_contains_ci(key, "password")
+        || ascii_contains_ci(key, "passwd")
+        || ascii_contains_ci(key, "token")
+        || ascii_contains_ci(key, "api_key")
+        || ascii_contains_ci(key, "apikey")
+        || ascii_contains_ci(key, "private_key")
+        || ascii_contains_ci(key, "auth_key")
+}
+
+priv fn redact_kv_line(line: str) -> str {
+    // Look for KEY=VALUE where KEY contains a sensitive word
+    let eq_res: Result<u64, std.NotFound> = try { line.find("=")? }
+    if eq_res is .Ok(eq_idx) && eq_idx > 0 && eq_idx < 80 {
+        let key_part = line[0..eq_idx]
+        if is_sensitive_key_name(key_part) {
+            let out = std.bytes.Bytes.with_capacity(eq_idx + 16)
+            out.push_str_range(line, 0, eq_idx + 1)
+            out.push_str("[REDACTED]")
+            return std.text.from_utf8_lossy(out.into_vec())
+        }
+    }
+    redact_known_tokens(line)
+}
+
+/// Redacts private key blocks, API tokens, Bearer headers, and sensitive KEY=VALUE lines.
+pub fn redact_secrets_in_text(text: str) -> str {
+    let lines = text.lines()
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let in_pem = false
+    for idx in 0..lines.len() {
+        let line = lines[idx]
+        if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
+            in_pem = true
+            out.push_str("[REDACTED-PRIVATE-KEY]\n")
+            continue
+        }
+        if in_pem {
+            if line.contains("-----END ") && line.contains("PRIVATE KEY-----") {
+                in_pem = false
+            }
+            continue
+        }
+        let cleaned = redact_kv_line(line)
+        out.push_str(cleaned)
+        if idx + 1 < lines.len() || text.ends_with("\n") {
+            out.push_byte(10u8)
+        }
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+// --- Lossless-Error Remote Log Compressor ---
+
+pub struct FilterStats {
+    pub filtered: Vec<u8>,
+    pub bytes_raw: u64,
+    pub bytes_wire: u64,
+    pub lines_raw: u64,
+    pub lines_kept: u64,
+    pub error_lines: u64,
+}
+
+priv fn is_benign_zero_error_line(line: str) -> bool {
+    ascii_contains_ci(line, "0 errors")
+        || ascii_contains_ci(line, "0 failed")
+        || ascii_contains_ci(line, "errors=0")
+        || ascii_contains_ci(line, "failed=0")
+        || ascii_contains_ci(line, "failures=0")
+        || ascii_contains_ci(line, "0 failures")
+}
+
+/// Returns true if `line` carries error, traceback, panic, assertion, or failure diagnostic signal.
+pub fn is_error_signal_line(line: str) -> bool {
+    if line.is_empty() {
+        return false
+    }
+    if is_benign_zero_error_line(line) {
+        return false
+    }
+    ascii_contains_ci(line, "error")
+        || ascii_contains_ci(line, "fail")
+        || ascii_contains_ci(line, "panic")
+        || ascii_contains_ci(line, "fatal")
+        || ascii_contains_ci(line, "exception")
+        || ascii_contains_ci(line, "traceback")
+        || ascii_contains_ci(line, "assert")
+        || ascii_contains_ci(line, "segfault")
+        || ascii_contains_ci(line, "aborted")
+        || ascii_contains_ci(line, "killed")
+        || ascii_contains_ci(line, "timed out")
+        || ascii_contains_ci(line, "exit code")
+        || ascii_contains_ci(line, "exit status")
+        || ascii_contains_ci(line, "exited with")
+        || ascii_contains_ci(line, "non-zero")
+        || ascii_contains_ci(line, "undefined reference")
+        || ascii_contains_ci(line, "permission denied")
+        || ascii_contains_ci(line, "stack trace")
+        || ascii_contains_ci(line, "stack backtrace")
+        || ascii_contains_ci(line, "caused by:")
+        || ascii_contains_ci(line, "mismatch")
+        || ascii_contains_ci(line, "crash")
+        || line.contains("--> ")
+        || line.contains("^^^")
+}
+
+/// Fast daemon-side lossless-error log compression:
+/// Collapses repetitive/passing chatter while retaining 100% of error/traceback/assertion/exit-code lines
+/// plus +/-2 context lines around every error cluster and head/tail summary lines.
+pub fn filter_log_lossless(raw: [u8]) -> FilterStats {
+    let raw_len = raw.len()
+    if raw_len == 0 {
+        return FilterStats {
+            filtered: Vec.new(),
+            bytes_raw: 0,
+            bytes_wire: 0,
+            lines_raw: 0,
+            lines_kept: 0,
+            error_lines: 0,
+        }
+    }
+    let text = std.text.from_utf8_lossy(raw)
+    let lines = text.lines()
+    let total = lines.len()
+
+    // Small output passes through untouched (zero overhead / zero clutter)
+    if raw_len <= 512 && total <= 12 {
+        let err_cnt: u64 = 0
+        for ln in lines {
+            if is_error_signal_line(ln) {
+                err_cnt = err_cnt + 1
+            }
+        }
+        let copy_buf = std.bytes.Bytes.with_capacity(raw_len)
+        copy_buf.push_bytes(raw)
+        let out_vec = copy_buf.into_vec()
+        return FilterStats {
+            bytes_raw: raw_len,
+            bytes_wire: out_vec.len(),
+            lines_raw: total,
+            lines_kept: total,
+            error_lines: err_cnt,
+            filtered: move out_vec,
+        }
+    }
+
+    let keep: Vec<bool> = Vec.filled(total, false)
+    let error_lines: u64 = 0
+
+    // Keep 2 header lines + 3 footer lines for orientation/summary
+    let head_keep = std.num.min(2u64, total)
+    for i in 0..head_keep {
+        keep[i] = true
+    }
+    let tail_start = if total > 3 { total - 3 } else { 0 }
+    for i in tail_start..total {
+        keep[i] = true
+    }
+
+    // Mark every error/traceback/assertion/exit-code line + +/-2 context lines
+    for i in 0..total {
+        if is_error_signal_line(lines[i]) {
+            error_lines = error_lines + 1
+            let lo = if i >= 2 { i - 2 } else { 0 }
+            let hi = std.num.min(i + 2, total - 1)
+            for j in lo..(hi + 1) {
+                keep[j] = true
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(std.num.min(raw_len, 16384))
+    let lines_kept: u64 = 0
+    let collapsed_run: u64 = 0
+
+    for i in 0..total {
+        if keep[i] {
+            if collapsed_run > 0 {
+                out.push_str("... [bssh-filter: collapsed $collapsed_run passing/repetitive lines] ...\n")
+                collapsed_run = 0
+            }
+            out.push_str(lines[i])
+            out.push_byte(10u8)
+            lines_kept = lines_kept + 1
+        } else {
+            collapsed_run = collapsed_run + 1
+        }
+    }
+    if collapsed_run > 0 {
+        out.push_str("... [bssh-filter: collapsed $collapsed_run passing/repetitive lines] ...\n")
+    }
+
+    let wire = out.into_vec()
+    let wire_len = wire.len()
+    FilterStats {
+        filtered: move wire,
+        bytes_raw: raw_len,
+        bytes_wire: wire_len,
+        lines_raw: total,
+        lines_kept,
+        error_lines,
+    }
+}
+
+pub fn compute_saved_pct(bytes_raw: u64, bytes_wire: u64) -> f64 {
+    if bytes_raw == 0 || bytes_wire >= bytes_raw {
+        return 0.0
+    }
+    let saved = (bytes_raw - bytes_wire).to_f64()
+    let pct = (saved * 100.0) / bytes_raw.to_f64()
+    // Round to 2 decimal places
+    let scaled = (pct * 100.0 + 0.5).to_u64()
+    scaled.to_f64() / 100.0
+}
+
+priv fn save_remote_redacted_log(raw_stdout: [u8], raw_stderr: [u8]) -> str needs { std.sys.Fs, std.sys.Process } {
+    let dir = "/tmp/bssh_logs"
+    let dir_ok = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !dir_ok {
+        return ""
+    }
+    let pid = std.sys.Process.pid()
+    let ns = std.perf.now_ns()
+    let path = "${dir}/run_${pid}_${ns}.log"
+
+    let combined = std.bytes.Bytes.with_capacity(raw_stdout.len() + raw_stderr.len() + 32)
+    if !raw_stdout.is_empty() {
+        combined.push_bytes(raw_stdout)
+    }
+    if !raw_stderr.is_empty() {
+        if !raw_stdout.is_empty() {
+            combined.push_str("\n--- stderr ---\n")
+        }
+        combined.push_bytes(raw_stderr)
+    }
+    let redacted = redact_secrets_in_text(std.text.from_utf8_lossy(combined.into_vec()))
+    let wr_ok = try {
+        write_file_atomic_mode(path, redacted, 0o600u32)?
+        true
+    } catch {
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+    }
+    if wr_ok { path } else { "" }
+}
+
+priv fn append_bounded(mut dst: std.bytes.Bytes, chunk: [u8], max_bytes: u64) {
+    if dst.len() >= max_bytes {
+        return
+    }
+    let avail = max_bytes - dst.len()
+    let take = std.num.min(avail, chunk.len())
+    if take > 0 {
+        dst.push_bytes(chunk[0..take])
+    }
+}
+
+/// Daemon-side execution of `FT_EXEC_FILTERED_REQ`:
+/// Captures full raw output remotely, saves a `0600` redacted raw log, runs lossless-error compression
+/// ON THE DAEMON BEFORE sending over the wire, and sends only compressed output + metrics.
+pub fn execute_filtered_stream_request(
+    fd: std.os.Fd,
+    tx_lock: view Mutex<CipherState>,
+    stream_id: u32,
+    payload: [u8],
+) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+    let start_ns = std.perf.now_ns()
+    let req_res: Result<FilteredExecReq, BsshError> = try { decode_filtered_exec_req(payload)? }
+    let .Ok(req) = req_res else {
+        let ex = FilteredExecExit {
+            code: 126u8,
+            timed_out: false,
+            elapsed_us: 0,
+            bytes_raw: 0,
+            bytes_wire: 0,
+            lines_raw: 0,
+            lines_kept: 0,
+            error_lines: 0,
+            raw_log_path: "",
+            err_msg: "malformed filtered exec request",
+        }
+        let _ = send_best_effort(fd, tx_lock, FT_EXEC_FILTERED_EXIT, 0u16, stream_id, encode_filtered_exec_exit(ex))
+        return
+    }
+
+    let cmd = std.sys.Command {
+        program: req.argv[0].clone(),
+        args: if req.argv.len() > 1 { req.argv.slice(1, req.argv.len()) } else { Vec.new() },
+        cwd: req.cwd.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: req.timeout_ms * 1_000_000u64,
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+
+    let child_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        std.sys.spawn_io(cmd, spawn_opts)?
+    }
+    let .Ok(child) = child_res else {
+        let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
+        let ex = FilteredExecExit {
+            code: 127u8,
+            timed_out: false,
+            elapsed_us,
+            bytes_raw: 0,
+            bytes_wire: 0,
+            lines_raw: 0,
+            lines_kept: 0,
+            error_lines: 0,
+            raw_log_path: "",
+            err_msg: "failed to spawn ${req.argv[0]}",
+        }
+        let _ = send_best_effort(fd, tx_lock, FT_EXEC_FILTERED_EXIT, 0u16, stream_id, encode_filtered_exec_exit(ex))
+        return
+    }
+
+    let raw_out = std.bytes.Bytes.with_capacity(8192)
+    let raw_err = std.bytes.Bytes.with_capacity(2048)
+    let out_chunk = std.bytes.Bytes.with_capacity(16384)
+    let err_chunk = std.bytes.Bytes.with_capacity(4096)
+    let timed_out = false
+
+    while true {
+        out_chunk.clear()
+        let rd_res: Result<u64, std.sys.IoError> = try { child.read_stdout_some(mut out_chunk)? }
+        match rd_res {
+            .Ok(n) => {
+                if n > 0 {
+                    append_bounded(mut raw_out, out_chunk, MAX_REMOTE_CAPTURE_BYTES)
+                }
+                err_chunk.clear()
+                let erd: Result<u64, std.sys.IoError> = try { child.read_stderr_within(mut err_chunk, 0)? }
+                if erd is .Ok(en) && en > 0 {
+                    append_bounded(mut raw_err, err_chunk, MAX_REMOTE_CAPTURE_BYTES)
+                }
+                if n == 0 {
+                    break
+                }
+            }
+            .Err(ioe) => {
+                if ioe.kind is .TimedOut {
+                    timed_out = true
+                }
+                break
+            }
+        }
+    }
+
+    if !timed_out {
+        while true {
+            err_chunk.clear()
+            let erd_res: Result<u64, std.sys.IoError> = try { child.read_stderr_some(mut err_chunk)? }
+            match erd_res {
+                .Ok(n) => {
+                    if n == 0 {
+                        break
+                    }
+                    append_bounded(mut raw_err, err_chunk, MAX_REMOTE_CAPTURE_BYTES)
+                }
+                .Err(ioe) => {
+                    if ioe.kind is .TimedOut {
+                        timed_out = true
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    let exit_code: u8 = if timed_out {
+        std.sys.IoChild.abort(move child)
+        124u8
+    } else {
+        let ex_res: Result<std.sys.Exit, std.sys.IoError> = try {
+            std.sys.IoChild.close_exit(move child)?
+        }
+        match ex_res {
+            .Ok(ex) => match ex {
+                .Code { code } => code,
+                .Signal { number } => std.num.min(128u64 + number.to_u64(), 255u64).to_u8(),
+                .Unknown => 1u8,
+            },
+            .Err(ioe) => {
+                if ioe.kind is .TimedOut {
+                    timed_out = true
+                    124u8
+                } else {
+                    1u8
+                }
+            }
+        }
+    }
+
+    // Save 0600 redacted raw log remotely BEFORE compressing
+    let raw_log_path = if req.save_raw_log {
+        save_remote_redacted_log(raw_out, raw_err)
+    } else {
+        ""
+    }
+
+    // Compress ON THE DAEMON before crossing the wire!
+    let f_out = filter_log_lossless(raw_out)
+    let f_err = filter_log_lossless(raw_err)
+    let bytes_raw = f_out.bytes_raw + f_err.bytes_raw
+    let bytes_wire = f_out.bytes_wire + f_err.bytes_wire
+    let lines_raw = f_out.lines_raw + f_err.lines_raw
+    let lines_kept = f_out.lines_kept + f_err.lines_kept
+    let error_lines = f_out.error_lines + f_err.error_lines
+
+    if !f_out.filtered.is_empty() {
+        let _ = send_chunks_best_effort(fd, tx_lock, FT_EXEC_STDOUT, stream_id, f_out.filtered)
+    }
+    if !f_err.filtered.is_empty() {
+        let _ = send_chunks_best_effort(fd, tx_lock, FT_EXEC_STDERR, stream_id, f_err.filtered)
+    }
+
+    let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
+    let ex_msg = FilteredExecExit {
+        code: exit_code,
+        timed_out,
+        elapsed_us,
+        bytes_raw,
+        bytes_wire,
+        lines_raw,
+        lines_kept,
+        error_lines,
+        raw_log_path,
+        err_msg: if timed_out { "command timed out" } else { "" },
+    }
+    let _ = send_best_effort(fd, tx_lock, FT_EXEC_FILTERED_EXIT, 0u16, stream_id, encode_filtered_exec_exit(ex_msg))
+}
+
+// --- Client-Side Single-Flight `bssh run` ---
+
+pub struct RunOptions {
+    pub sync_local: str = "",
+    pub sync_remote: str = "",
+    pub sync_delete: bool = false,
+    pub filter: bool = false,
+    pub cwd: str = "",
+    pub timeout_ms: u64 = 0,
+    pub mux_sock: str = "",
+    pub ssh_config: str = "",
+    pub fallback_ssh: bool = false,
+}
+
+pub struct RunResult {
+    pub exit_code: u8,
+    pub timed_out: bool,
+    pub filtered: bool,
+    pub used_ssh_fallback: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub bytes_raw: u64,
+    pub bytes_wire: u64,
+    pub bytes_saved_pct: f64,
+    pub lines_raw: u64,
+    pub lines_kept: u64,
+    pub error_lines: u64,
+    pub raw_log_path: str,
+    pub sync_performed: bool,
+    pub sync_files_transferred: u64,
+    pub sync_files_skipped: u64,
+    pub sync_ms: u64,
+    pub exec_ms: u64,
+    pub total_ms: u64,
+    pub err_msg: str,
+}
+
+/// Parses `--sync <local>:<remote>` into `(local, remote)`.
+pub fn parse_run_sync_spec(spec: str) -> (str, str) fails { BsshError } {
+    let idx_res: Result<u64, std.NotFound> = try { spec.find(":")? }
+    let .Ok(idx) = idx_res else {
+        fail BsshError.Config { msg: "invalid --sync spec '$spec' (expected <local_dir>:<remote_dir>)" }
+    }
+    let local_dir = spec[0..idx].clone()
+    let remote_dir = spec[(idx + 1)..spec.len()].clone()
+    if local_dir.is_empty() || remote_dir.is_empty() {
+        fail BsshError.Config { msg: "invalid --sync spec '$spec' (both local and remote paths are required)" }
+    }
+    (local_dir, remote_dir)
+}
+
+pub fn ClientConn.exec_filtered_direct(
+    mut c: ClientConn,
+    req: FilteredExecReq,
+    stream_to_stdio: bool,
+) -> (Vec<u8>, Vec<u8>, FilteredExecExit) needs { std.sys.Net, std.sys.Stdio } fails { BsshError } {
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    let wire = encode_filtered_exec_req(req)
+    write_encrypted_frame(c.fd, mut c.tx, FT_EXEC_FILTERED_REQ, 0u16, sid, wire)?
+
+    let stdout_buf = std.bytes.Bytes.with_capacity(1024)
+    let stderr_buf = std.bytes.Bytes.with_capacity(256)
+    while true {
+        let frame = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+        if frame.frame_type == FT_EXEC_STDOUT {
+            if stream_to_stdio {
+                try { std.sys.Stdio.write_out(frame.payload)? } catch { e => fail io_err(e) }
+            } else {
+                stdout_buf.push_bytes(frame.payload)
+            }
+        } else if frame.frame_type == FT_EXEC_STDERR {
+            if stream_to_stdio {
+                try { std.sys.Stdio.write_err_bytes(frame.payload)? } catch { e => fail io_err(e) }
+            } else {
+                stderr_buf.push_bytes(frame.payload)
+            }
+        } else if frame.frame_type == FT_EXEC_FILTERED_EXIT {
+            let ex = decode_filtered_exec_exit(frame.payload)?
+            return (stdout_buf.into_vec(), stderr_buf.into_vec(), ex)
+        } else if frame.frame_type == FT_ERROR {
+            let msg = std.text.from_utf8_lossy(frame.payload)
+            fail BsshError.Proto { msg: "remote error: $msg" }
+        } else {
+            fail BsshError.Proto { msg: "unexpected frame during filtered exec: ${frame.frame_type}" }
+        }
+    }
+    fail BsshError.Proto { msg: "filtered exec stream ended without exit frame" }
+}
+
+pub fn exec_filtered_via_mux_fd(
+    move mfd: std.os.Fd,
+    req: FilteredExecReq,
+    stream_to_stdio: bool,
+) -> (Vec<u8>, Vec<u8>, FilteredExecExit) needs { std.sys.Net, std.sys.Stdio } fails { BsshError } {
+    defer std.sys.Net.close_quiet(move mfd)
+    let wire = encode_filtered_exec_req(req)
+    write_plain_frame(mfd, FT_EXEC_FILTERED_REQ, 0u16, 1u32, wire)?
+
+    let rbuf = std.bytes.Bytes.with_capacity(4096)
+    let stdout_buf = std.bytes.Bytes.with_capacity(1024)
+    let stderr_buf = std.bytes.Bytes.with_capacity(256)
+    while true {
+        let (_hdr, ph, payload) = read_raw_frame(mfd, mut rbuf)?
+        if ph.frame_type == FT_EXEC_STDOUT {
+            if stream_to_stdio {
+                try { std.sys.Stdio.write_out(payload)? } catch { e => fail io_err(e) }
+            } else {
+                stdout_buf.push_bytes(payload)
+            }
+        } else if ph.frame_type == FT_EXEC_STDERR {
+            if stream_to_stdio {
+                try { std.sys.Stdio.write_err_bytes(payload)? } catch { e => fail io_err(e) }
+            } else {
+                stderr_buf.push_bytes(payload)
+            }
+        } else if ph.frame_type == FT_EXEC_FILTERED_EXIT {
+            let ex = decode_filtered_exec_exit(payload)?
+            return (stdout_buf.into_vec(), stderr_buf.into_vec(), ex)
+        } else if ph.frame_type == FT_ERROR {
+            let msg = std.text.from_utf8_lossy(payload)
+            fail BsshError.Proto { msg: "mux error: $msg" }
+        } else {
+            fail BsshError.Proto { msg: "unexpected mux frame during filtered exec: ${ph.frame_type}" }
+        }
+    }
+    fail BsshError.Proto { msg: "mux filtered exec stream ended without exit frame" }
+}
+
+/// High-level single-flight `bssh run`:
+/// In ONE authenticated encrypted session: optionally delta-syncs `--sync` -> executes `<cmd>` remotely
+/// -> optionally compresses output on the daemon before crossing the wire -> returns exact exit code + stats!
+pub fn run_single_flight(
+    addr_str: str,
+    key_path: str,
+    opts: RunOptions,
+    argv: Vec<str>,
+    stream_to_stdio: bool,
+) -> RunResult needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+    check_killswitch()?
+    let total_t0 = std.perf.now_ns()
+
+    // Optional explicit SSH ControlMaster fallback
+    if opts.fallback_ssh {
+        let fb = run_ssh_fallback_exec(
+            SshFallbackRequest {
+                target: addr_str.clone(),
+                ssh_config_path: opts.ssh_config.clone(),
+                key_override: key_path.clone(),
+                cwd: opts.cwd.clone(),
+                timeout_ms: opts.timeout_ms,
+                mux_dir: "",
+            },
+            argv,
+        )?
+        let total_ms = (std.perf.now_ns() - total_t0) / 1_000_000u64
+        let raw_len = fb.stdout.len() + fb.stderr.len()
+        if stream_to_stdio {
+            if !fb.stdout.is_empty() {
+                try { std.sys.Stdio.write_out(fb.stdout)? } catch { e => fail io_err(e) }
+            }
+            if !fb.stderr.is_empty() {
+                try { std.sys.Stdio.write_err_bytes(fb.stderr)? } catch { e => fail io_err(e) }
+            }
+        }
+        return RunResult {
+            exit_code: fb.exit_code,
+            timed_out: fb.timed_out,
+            filtered: false,
+            used_ssh_fallback: true,
+            stdout: if stream_to_stdio { Vec.new() } else { move fb.stdout },
+            stderr: if stream_to_stdio { Vec.new() } else { move fb.stderr },
+            bytes_raw: raw_len,
+            bytes_wire: raw_len,
+            bytes_saved_pct: 0.0,
+            lines_raw: 0,
+            lines_kept: 0,
+            error_lines: 0,
+            raw_log_path: "",
+            sync_performed: false,
+            sync_files_transferred: 0,
+            sync_files_skipped: 0,
+            sync_ms: 0,
+            exec_ms: total_ms,
+            total_ms,
+            err_msg: fb.err_msg,
+        }
+    }
+
+    let do_sync = !opts.sync_local.is_empty() && !opts.sync_remote.is_empty()
+    let eff_cwd = if !opts.cwd.is_empty() {
+        opts.cwd.clone()
+    } else if do_sync {
+        opts.sync_remote.clone()
+    } else {
+        ""
+    }
+
+    // Fast path: no sync + mux socket specified -> reuse local mux agent directly
+    if !do_sync && !opts.mux_sock.is_empty() {
+        if connect_or_spawn_mux(addr_str, key_path, opts.mux_sock) is .Some(mfd) {
+            let exec_t0 = std.perf.now_ns()
+            if opts.filter {
+                let (out_v, err_v, ex) = exec_filtered_via_mux_fd(
+                    move mfd,
+                    FilteredExecReq { cwd: eff_cwd, timeout_ms: opts.timeout_ms, save_raw_log: true, argv: argv.clone() },
+                    stream_to_stdio,
+                )?
+                let exec_ms = (std.perf.now_ns() - exec_t0) / 1_000_000u64
+                let total_ms = (std.perf.now_ns() - total_t0) / 1_000_000u64
+                return RunResult {
+                    exit_code: ex.code,
+                    timed_out: ex.timed_out,
+                    filtered: true,
+                    used_ssh_fallback: false,
+                    stdout: move out_v,
+                    stderr: move err_v,
+                    bytes_raw: ex.bytes_raw,
+                    bytes_wire: ex.bytes_wire,
+                    bytes_saved_pct: compute_saved_pct(ex.bytes_raw, ex.bytes_wire),
+                    lines_raw: ex.lines_raw,
+                    lines_kept: ex.lines_kept,
+                    error_lines: ex.error_lines,
+                    raw_log_path: ex.raw_log_path,
+                    sync_performed: false,
+                    sync_files_transferred: 0,
+                    sync_files_skipped: 0,
+                    sync_ms: 0,
+                    exec_ms,
+                    total_ms,
+                    err_msg: ex.err_msg,
+                }
+            } else {
+                let er = exec_via_mux_fd(
+                    move mfd,
+                    ExecReq { cwd: eff_cwd, timeout_ms: opts.timeout_ms, argv: argv.clone() },
+                    stream_to_stdio,
+                )?
+                let exec_ms = (std.perf.now_ns() - exec_t0) / 1_000_000u64
+                let total_ms = (std.perf.now_ns() - total_t0) / 1_000_000u64
+                let wire_n = er.stdout.len() + er.stderr.len()
+                return RunResult {
+                    exit_code: er.exit_code,
+                    timed_out: er.timed_out,
+                    filtered: false,
+                    used_ssh_fallback: false,
+                    stdout: move er.stdout,
+                    stderr: move er.stderr,
+                    bytes_raw: wire_n,
+                    bytes_wire: wire_n,
+                    bytes_saved_pct: 0.0,
+                    lines_raw: 0,
+                    lines_kept: 0,
+                    error_lines: 0,
+                    raw_log_path: "",
+                    sync_performed: false,
+                    sync_files_transferred: 0,
+                    sync_files_skipped: 0,
+                    sync_ms: 0,
+                    exec_ms,
+                    total_ms,
+                    err_msg: er.err_msg,
+                }
+            }
+        }
+    }
+
+    // Single-flight authenticated encrypted session (sync + exec + remote-filter over ONE TCP connection!)
+    let kp = load_ed25519_keypair(key_path)?
+    let conn = ClientConn.connect(addr_str, kp)?
+    let res: Result<RunResult, BsshError> = try {
+        let sync_ms: u64 = 0
+        let sync_transferred: u64 = 0
+        let sync_skipped: u64 = 0
+        if do_sync {
+            let st0 = std.perf.now_ns()
+            let srep = conn.sync_dir(
+                opts.sync_local,
+                opts.sync_remote,
+                SyncOptions { delete_extra: opts.sync_delete, dry_run: false },
+            )?
+            sync_ms = (std.perf.now_ns() - st0) / 1_000_000u64
+            sync_transferred = srep.files_transferred
+            sync_skipped = srep.files_skipped
+        }
+
+        let et0 = std.perf.now_ns()
+        if opts.filter {
+            let (out_v, err_v, ex) = conn.exec_filtered_direct(
+                FilteredExecReq { cwd: eff_cwd, timeout_ms: opts.timeout_ms, save_raw_log: true, argv: argv.clone() },
+                stream_to_stdio,
+            )?
+            let exec_ms = (std.perf.now_ns() - et0) / 1_000_000u64
+            let total_ms = (std.perf.now_ns() - total_t0) / 1_000_000u64
+            RunResult {
+                exit_code: ex.code,
+                timed_out: ex.timed_out,
+                filtered: true,
+                used_ssh_fallback: false,
+                stdout: move out_v,
+                stderr: move err_v,
+                bytes_raw: ex.bytes_raw,
+                bytes_wire: ex.bytes_wire,
+                bytes_saved_pct: compute_saved_pct(ex.bytes_raw, ex.bytes_wire),
+                lines_raw: ex.lines_raw,
+                lines_kept: ex.lines_kept,
+                error_lines: ex.error_lines,
+                raw_log_path: ex.raw_log_path,
+                sync_performed: do_sync,
+                sync_files_transferred: sync_transferred,
+                sync_files_skipped: sync_skipped,
+                sync_ms,
+                exec_ms,
+                total_ms,
+                err_msg: ex.err_msg,
+            }
+        } else {
+            let er = conn.exec_direct(
+                ExecReq { cwd: eff_cwd, timeout_ms: opts.timeout_ms, argv: argv.clone() },
+                stream_to_stdio,
+            )?
+            let exec_ms = (std.perf.now_ns() - et0) / 1_000_000u64
+            let total_ms = (std.perf.now_ns() - total_t0) / 1_000_000u64
+            let wire_n = er.stdout.len() + er.stderr.len()
+            RunResult {
+                exit_code: er.exit_code,
+                timed_out: er.timed_out,
+                filtered: false,
+                used_ssh_fallback: false,
+                stdout: move er.stdout,
+                stderr: move er.stderr,
+                bytes_raw: wire_n,
+                bytes_wire: wire_n,
+                bytes_saved_pct: 0.0,
+                lines_raw: 0,
+                lines_kept: 0,
+                error_lines: 0,
+                raw_log_path: "",
+                sync_performed: do_sync,
+                sync_files_transferred: sync_transferred,
+                sync_files_skipped: sync_skipped,
+                sync_ms,
+                exec_ms,
+                total_ms,
+                err_msg: er.err_msg,
+            }
+        }
+    }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}

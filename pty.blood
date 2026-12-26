@@ -1,0 +1,1319 @@
+namespace bssh
+
+pub const PTY_SCROLLBACK_CAP: u64 = 262_144 // 256 KB bounded ring buffer per session
+pub const PTY_MAX_SESSIONS: u64 = 64
+
+pub shareable extern service PtyShim {
+    fn spawn(
+        shell_path: std.ffi.CStr,
+        cwd: std.ffi.CStr,
+        rows: u16,
+        cols: u16,
+        mut out_master_fd: i32,
+        mut out_child_pid: i32,
+    ) -> i32 = "bssh_pty_spawn";
+    fn read_fd(
+        fd: i32,
+        @ptr mut buf: [u8],
+        cap: u32,
+        timeout_ms: i32,
+    ) -> i32 = "bssh_pty_read";
+    fn write_fd(
+        fd: i32,
+        @ptr buf: [u8],
+        len: u32,
+    ) -> i32 = "bssh_pty_write";
+    fn resize(master_fd: i32, rows: u16, cols: u16) -> i32 = "bssh_pty_resize";
+    fn poll_exit(child_pid: i32, mut out_exit_code: i32) -> i32 = "bssh_pty_poll_exit";
+    fn kill_reap(child_pid: i32, master_fd: i32) -> i32 = "bssh_pty_kill";
+    fn close_fd(fd: i32) -> i32 = "bssh_pty_close_fd";
+    fn pid_alive(pid: i32) -> i32 = "bssh_pty_pid_alive";
+    fn poll_many(
+        @ptr fds: [i32],
+        count: u32,
+        timeout_ms: i32,
+        @ptr mut ready_mask: [u8],
+    ) -> i32 = "bssh_pty_poll_many";
+}
+
+// --- Bounded Circular Scrollback Ring Buffer (256 KB/session) ---
+
+pub struct ScrollbackRing {
+    buf: Vec<u8>,
+    cap: u64,
+    head: u64,
+    len: u64,
+}
+
+pub fn ScrollbackRing.new(cap: u64) -> ScrollbackRing {
+    let real_cap = if cap == 0 { PTY_SCROLLBACK_CAP } else { cap }
+    ScrollbackRing {
+        buf: Vec.new(),
+        cap: real_cap,
+        head: 0,
+        len: 0,
+    }
+}
+
+pub fn ScrollbackRing.len(r: ScrollbackRing) -> u64 {
+    r.len
+}
+
+pub fn ScrollbackRing.push(mut r: ScrollbackRing, data: [u8]) {
+    let n = data.len()
+    if n == 0 {
+        return
+    }
+    if n >= r.cap {
+        let start = n - r.cap
+        r.buf.clear()
+        for i in start..n {
+            r.buf.push(data[i])
+        }
+        r.head = 0
+        r.len = r.cap
+        return
+    }
+    for i in 0..n {
+        let b = data[i]
+        if r.buf.len() < r.cap {
+            r.buf.push(b)
+            r.len = r.buf.len()
+        } else {
+            let write_idx = (r.head + r.len) % r.cap
+            r.buf[write_idx] = b
+            if r.len < r.cap {
+                r.len = r.len + 1
+            } else {
+                r.head = (r.head + 1) % r.cap
+            }
+        }
+    }
+}
+
+pub fn ScrollbackRing.snapshot(r: ScrollbackRing) -> Vec<u8> {
+    if r.len == 0 {
+        return Vec.new()
+    }
+    let out = std.bytes.Bytes.with_capacity(r.len)
+    if r.buf.len() < r.cap || r.head + r.len <= r.cap {
+        for i in r.head..(r.head + r.len) {
+            out.push_byte(r.buf[i])
+        }
+    } else {
+        for i in r.head..r.cap {
+            out.push_byte(r.buf[i])
+        }
+        let rem = r.len - (r.cap - r.head)
+        for i in 0..rem {
+            out.push_byte(r.buf[i])
+        }
+    }
+    out.into_vec()
+}
+
+// --- PTY Wire Protocol Structs & Codecs ---
+
+pub struct PtyOpenReq {
+    pub name: str,
+    pub shell: str,
+    pub cwd: str,
+    pub rows: u16,
+    pub cols: u16,
+    pub attach_if_exists: bool,
+}
+
+pub struct PtyOpenResp {
+    pub ok: bool,
+    pub name: str,
+    pub pid: i32,
+    pub rows: u16,
+    pub cols: u16,
+    pub created: bool,
+    pub replay_bytes: u64,
+    pub err_msg: str,
+}
+
+pub struct PtyAttachReq {
+    pub name: str,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+pub struct PtyAttachResp {
+    pub ok: bool,
+    pub name: str,
+    pub pid: i32,
+    pub rows: u16,
+    pub cols: u16,
+    pub alive: bool,
+    pub exit_code: u8,
+    pub replay_bytes: u64,
+    pub err_msg: str,
+}
+
+@derive(Copy, Eq)
+pub struct PtyResize {
+    pub rows: u16,
+    pub cols: u16,
+}
+
+@derive(std.Json)
+pub struct PtySessionInfo {
+    pub name: str,
+    pub pid: i32,
+    pub rows: u16,
+    pub cols: u16,
+    pub alive: bool,
+    pub exit_code: u8,
+    pub attached_clients: u64,
+    pub scrollback_bytes: u64,
+    pub age_s: u64,
+}
+
+pub struct PtyListResp {
+    pub sessions: Vec<PtySessionInfo>,
+}
+
+pub struct PtyKillReq {
+    pub name: str,
+}
+
+pub struct PtyKillResp {
+    pub ok: bool,
+    pub killed_pid: i32,
+    pub err_msg: str,
+}
+
+priv fn read_u16_at(data: [u8], mut pos: u64) -> u16 fails { BsshError } {
+    if pos + 2 > data.len() {
+        fail BsshError.Proto { msg: "truncated u16" }
+    }
+    let v = std.bytes.load_u16_be(data, pos)
+    pos = pos + 2
+    v
+}
+
+pub fn encode_pty_open_req(req: PtyOpenReq) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64)
+    push_lp_str(mut b, req.name)
+    push_lp_str(mut b, req.shell)
+    push_lp_str(mut b, req.cwd)
+    b.push_u16_be(req.rows)
+    b.push_u16_be(req.cols)
+    b.push_byte(if req.attach_if_exists { 1u8 } else { 0u8 })
+    b.into_vec()
+}
+
+pub fn decode_pty_open_req(data: [u8]) -> PtyOpenReq fails { BsshError } {
+    let pos: u64 = 0
+    let name = read_lp_str(data, mut pos)?
+    let shell = read_lp_str(data, mut pos)?
+    let cwd = read_lp_str(data, mut pos)?
+    let rows = read_u16_at(data, mut pos)?
+    let cols = read_u16_at(data, mut pos)?
+    let attach_if_exists = read_u8_at(data, mut pos)? != 0u8
+    PtyOpenReq { name, shell, cwd, rows, cols, attach_if_exists }
+}
+
+pub fn encode_pty_open_resp(resp: PtyOpenResp) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_byte(if resp.ok { 1u8 } else { 0u8 })
+    push_lp_str(mut b, resp.name)
+    b.push_u32_be(resp.pid.to_u32())
+    b.push_u16_be(resp.rows)
+    b.push_u16_be(resp.cols)
+    b.push_byte(if resp.created { 1u8 } else { 0u8 })
+    b.push_u64_be(resp.replay_bytes)
+    push_lp_str(mut b, resp.err_msg)
+    b.into_vec()
+}
+
+pub fn decode_pty_open_resp(data: [u8]) -> PtyOpenResp fails { BsshError } {
+    let pos: u64 = 0
+    let ok = read_u8_at(data, mut pos)? != 0u8
+    let name = read_lp_str(data, mut pos)?
+    let pid = read_u32_at(data, mut pos)?.to_i32()
+    let rows = read_u16_at(data, mut pos)?
+    let cols = read_u16_at(data, mut pos)?
+    let created = read_u8_at(data, mut pos)? != 0u8
+    let replay_bytes = read_u64_at(data, mut pos)?
+    let err_msg = read_lp_str(data, mut pos)?
+    PtyOpenResp { ok, name, pid, rows, cols, created, replay_bytes, err_msg }
+}
+
+pub fn encode_pty_attach_req(req: PtyAttachReq) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32)
+    push_lp_str(mut b, req.name)
+    b.push_u16_be(req.rows)
+    b.push_u16_be(req.cols)
+    b.into_vec()
+}
+
+pub fn decode_pty_attach_req(data: [u8]) -> PtyAttachReq fails { BsshError } {
+    let pos: u64 = 0
+    let name = read_lp_str(data, mut pos)?
+    let rows = read_u16_at(data, mut pos)?
+    let cols = read_u16_at(data, mut pos)?
+    PtyAttachReq { name, rows, cols }
+}
+
+pub fn encode_pty_attach_resp(resp: PtyAttachResp) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_byte(if resp.ok { 1u8 } else { 0u8 })
+    push_lp_str(mut b, resp.name)
+    b.push_u32_be(resp.pid.to_u32())
+    b.push_u16_be(resp.rows)
+    b.push_u16_be(resp.cols)
+    b.push_byte(if resp.alive { 1u8 } else { 0u8 })
+    b.push_byte(resp.exit_code)
+    b.push_u64_be(resp.replay_bytes)
+    push_lp_str(mut b, resp.err_msg)
+    b.into_vec()
+}
+
+pub fn decode_pty_attach_resp(data: [u8]) -> PtyAttachResp fails { BsshError } {
+    let pos: u64 = 0
+    let ok = read_u8_at(data, mut pos)? != 0u8
+    let name = read_lp_str(data, mut pos)?
+    let pid = read_u32_at(data, mut pos)?.to_i32()
+    let rows = read_u16_at(data, mut pos)?
+    let cols = read_u16_at(data, mut pos)?
+    let alive = read_u8_at(data, mut pos)? != 0u8
+    let exit_code = read_u8_at(data, mut pos)?
+    let replay_bytes = read_u64_at(data, mut pos)?
+    let err_msg = read_lp_str(data, mut pos)?
+    PtyAttachResp { ok, name, pid, rows, cols, alive, exit_code, replay_bytes, err_msg }
+}
+
+pub fn encode_pty_resize(r: PtyResize) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_u16_be(r.rows)
+    b.push_u16_be(r.cols)
+    b.into_vec()
+}
+
+pub fn decode_pty_resize(data: [u8]) -> PtyResize fails { BsshError } {
+    let pos: u64 = 0
+    let rows = read_u16_at(data, mut pos)?
+    let cols = read_u16_at(data, mut pos)?
+    PtyResize { rows, cols }
+}
+
+pub fn encode_pty_list_resp(resp: PtyListResp) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16 + resp.sessions.len() * 48)
+    b.push_u32_be(resp.sessions.len().to_u32())
+    for s in resp.sessions {
+        push_lp_str(mut b, s.name)
+        b.push_u32_be(s.pid.to_u32())
+        b.push_u16_be(s.rows)
+        b.push_u16_be(s.cols)
+        b.push_byte(if s.alive { 1u8 } else { 0u8 })
+        b.push_byte(s.exit_code)
+        b.push_u64_be(s.attached_clients)
+        b.push_u64_be(s.scrollback_bytes)
+        b.push_u64_be(s.age_s)
+    }
+    b.into_vec()
+}
+
+pub fn decode_pty_list_resp(data: [u8]) -> PtyListResp fails { BsshError } {
+    let pos: u64 = 0
+    let count = read_u32_at(data, mut pos)?.to_u64()
+    if count > 4096 {
+        fail BsshError.Proto { msg: "invalid pty list count $count" }
+    }
+    let sessions: Vec<PtySessionInfo> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let name = read_lp_str(data, mut pos)?
+        let pid = read_u32_at(data, mut pos)?.to_i32()
+        let rows = read_u16_at(data, mut pos)?
+        let cols = read_u16_at(data, mut pos)?
+        let alive = read_u8_at(data, mut pos)? != 0u8
+        let exit_code = read_u8_at(data, mut pos)?
+        let attached_clients = read_u64_at(data, mut pos)?
+        let scrollback_bytes = read_u64_at(data, mut pos)?
+        let age_s = read_u64_at(data, mut pos)?
+        sessions.push(PtySessionInfo {
+            name,
+            pid,
+            rows,
+            cols,
+            alive,
+            exit_code,
+            attached_clients,
+            scrollback_bytes,
+            age_s,
+        })
+    }
+    PtyListResp { sessions }
+}
+
+pub fn encode_pty_kill_req(req: PtyKillReq) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32)
+    push_lp_str(mut b, req.name)
+    b.into_vec()
+}
+
+pub fn decode_pty_kill_req(data: [u8]) -> PtyKillReq fails { BsshError } {
+    let pos: u64 = 0
+    let name = read_lp_str(data, mut pos)?
+    PtyKillReq { name }
+}
+
+pub fn encode_pty_kill_resp(resp: PtyKillResp) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32)
+    b.push_byte(if resp.ok { 1u8 } else { 0u8 })
+    b.push_u32_be(resp.killed_pid.to_u32())
+    push_lp_str(mut b, resp.err_msg)
+    b.into_vec()
+}
+
+pub fn decode_pty_kill_resp(data: [u8]) -> PtyKillResp fails { BsshError } {
+    let pos: u64 = 0
+    let ok = read_u8_at(data, mut pos)? != 0u8
+    let killed_pid = read_u32_at(data, mut pos)?.to_i32()
+    let err_msg = read_lp_str(data, mut pos)?
+    PtyKillResp { ok, killed_pid, err_msg }
+}
+
+// --- Daemon-Side Persistent PTY Manager ---
+
+pub enum PtyEvent {
+    Data { bytes: Vec<u8> },
+    Exited { code: u8 },
+    Killed,
+}
+
+pub struct PtySubscriber {
+    pub id: u64,
+    pub sink: std.sync.Sink<PtyEvent>,
+}
+
+pub struct PtySession {
+    pub name: str,
+    pub master_fd: i32,
+    pub child_pid: i32,
+    pub rows: u16,
+    pub cols: u16,
+    pub created_ns: u64,
+    pub last_activity_ns: u64,
+    pub alive: bool,
+    pub exit_code: u8,
+    pub scrollback: ScrollbackRing,
+    pub subscribers: Vec<PtySubscriber>,
+}
+
+pub struct PtyManager {
+    sessions: Vec<PtySession>,
+    next_session_num: u64,
+    next_sub_id: u64,
+}
+
+pub fn PtyManager.new() -> PtyManager {
+    PtyManager {
+        sessions: Vec.new(),
+        next_session_num: 1,
+        next_sub_id: 1,
+    }
+}
+
+priv fn validate_session_name(name: str) -> bool {
+    if name.len() > 64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8
+            || b == 95u8
+            || b == 46u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_session_idx(sessions: [PtySession], name: str) -> Option<u64> {
+    for i in 0..sessions.len() {
+        if sessions[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn spawn_pty_os(shell: str, cwd: str, rows: u16, cols: u16) -> Result<(i32, i32), str> needs { PtyShim } {
+    provide { std.mem.Arena } {
+        let sh_str = if shell.is_empty() { "/bin/sh" } else { shell }
+        let sh_c = try {
+            std.ffi.CStr.from_str(sh_str)?
+        } catch {
+            std.Malformed { .. } => return .Err("invalid NUL in shell path"),
+        }
+        let cwd_c = try {
+            std.ffi.CStr.from_str(cwd)?
+        } catch {
+            std.Malformed { .. } => return .Err("invalid NUL in cwd path"),
+        }
+        let mfd: i32 = -1
+        let cpid: i32 = -1
+        let rc = PtyShim.spawn(sh_c, cwd_c, rows, cols, mut mfd, mut cpid)
+        if rc != 0 {
+            return .Err("openpty/fork failed (rc=$rc)")
+        }
+        .Ok((mfd, cpid))
+    }
+}
+
+pub struct PtyAttachHandle {
+    pub session_name: str,
+    pub sub_id: u64,
+    pub ch: std.sync.Channel<PtyEvent>,
+    pub replay: Vec<u8>,
+}
+
+pub fn pty_mgr_open_or_attach(
+    mgr: view Mutex<PtyManager>,
+    req: PtyOpenReq,
+) -> (PtyOpenResp, Option<PtyAttachHandle>) needs { PtyShim } {
+    let rows = if req.rows == 0u16 { 24u16 } else { req.rows }
+    let cols = if req.cols == 0u16 { 80u16 } else { req.cols }
+    if !req.name.is_empty() && !validate_session_name(req.name) {
+        return (
+            PtyOpenResp {
+                ok: false,
+                name: req.name.clone(),
+                pid: 0,
+                rows,
+                cols,
+                created: false,
+                replay_bytes: 0,
+                err_msg: "invalid session name (use [A-Za-z0-9._-], max 64 chars)",
+            },
+            .None,
+        )
+    }
+
+    // Check existing session first under lock
+    let existing_opt: Option<(PtyOpenResp, PtyAttachHandle)> = mgr.with { mut m =>
+        if !req.name.is_empty() {
+            if find_session_idx(m.sessions, req.name) is .Some(idx) {
+                if !req.attach_if_exists {
+                    return .None
+                }
+                if m.sessions[idx].alive && m.sessions[idx].master_fd >= 0 {
+                    let _ = PtyShim.resize(m.sessions[idx].master_fd, rows, cols)
+                    m.sessions[idx].rows = rows
+                    m.sessions[idx].cols = cols
+                }
+                let replay = m.sessions[idx].scrollback.snapshot()
+                let sub_id = m.next_sub_id
+                m.next_sub_id = m.next_sub_id + 1
+                let ch = std.sync.Channel.new<PtyEvent>(0)
+                let sink = ch.sink()
+                m.sessions[idx].subscribers.push(PtySubscriber { id: sub_id, sink: move sink })
+                let resp = PtyOpenResp {
+                    ok: true,
+                    name: m.sessions[idx].name.clone(),
+                    pid: m.sessions[idx].child_pid,
+                    rows: m.sessions[idx].rows,
+                    cols: m.sessions[idx].cols,
+                    created: false,
+                    replay_bytes: replay.len(),
+                    err_msg: "",
+                }
+                return .Some((
+                    resp,
+                    PtyAttachHandle {
+                        session_name: m.sessions[idx].name.clone(),
+                        sub_id,
+                        ch: move ch,
+                        replay: move replay,
+                    },
+                ))
+            }
+        }
+        .None
+    }
+    match move existing_opt {
+        .Some((resp, handle)) => return (resp, .Some(move handle)),
+        .None => (),
+    }
+
+    // Check if conflict or capacity exceeded
+    let pre_err = mgr.with { m =>
+        if !req.name.is_empty() && find_session_idx(m.sessions, req.name) is .Some(_) {
+            "session already exists: ${req.name}"
+        } else if m.sessions.len() >= PTY_MAX_SESSIONS {
+            "maximum PTY session limit reached ($PTY_MAX_SESSIONS)"
+        } else {
+            ""
+        }
+    }
+    if !pre_err.is_empty() {
+        return (
+            PtyOpenResp {
+                ok: false,
+                name: req.name.clone(),
+                pid: 0,
+                rows,
+                cols,
+                created: false,
+                replay_bytes: 0,
+                err_msg: pre_err,
+            },
+            .None,
+        )
+    }
+
+    // Spawn PTY outside mutex
+    let sp = spawn_pty_os(req.shell, req.cwd, rows, cols)
+    let .Ok(pair) = sp else {
+        let emsg = match sp {
+            .Err(e) => e,
+            .Ok(_) => "spawn failed",
+        }
+        return (
+            PtyOpenResp {
+                ok: false,
+                name: req.name.clone(),
+                pid: 0,
+                rows,
+                cols,
+                created: false,
+                replay_bytes: 0,
+                err_msg: emsg,
+            },
+            .None,
+        )
+    }
+    let mfd = pair.0
+    let cpid = pair.1
+    let now = std.perf.now_ns()
+
+    mgr.with { mut m =>
+        let final_name = if req.name.is_empty() {
+            let n = m.next_session_num
+            m.next_session_num = m.next_session_num + 1
+            "s-$n"
+        } else {
+            req.name.clone()
+        }
+        let sub_id = m.next_sub_id
+        m.next_sub_id = m.next_sub_id + 1
+        let ch = std.sync.Channel.new<PtyEvent>(0)
+        let sink = ch.sink()
+        let subs: Vec<PtySubscriber> = Vec.new()
+        subs.push(PtySubscriber { id: sub_id, sink: move sink })
+        m.sessions.push(PtySession {
+            name: final_name.clone(),
+            master_fd: mfd,
+            child_pid: cpid,
+            rows,
+            cols,
+            created_ns: now,
+            last_activity_ns: now,
+            alive: true,
+            exit_code: 0u8,
+            scrollback: ScrollbackRing.new(PTY_SCROLLBACK_CAP),
+            subscribers: move subs,
+        })
+        let resp = PtyOpenResp {
+            ok: true,
+            name: final_name.clone(),
+            pid: cpid,
+            rows,
+            cols,
+            created: true,
+            replay_bytes: 0,
+            err_msg: "",
+        }
+        (
+            resp,
+            .Some(PtyAttachHandle {
+                session_name: final_name,
+                sub_id,
+                ch: move ch,
+                replay: Vec.new(),
+            }),
+        )
+    }
+}
+
+pub fn pty_mgr_attach(
+    mgr: view Mutex<PtyManager>,
+    req: PtyAttachReq,
+) -> (PtyAttachResp, Option<PtyAttachHandle>) needs { PtyShim } {
+    mgr.with { mut m =>
+        let .Some(idx) = find_session_idx(m.sessions, req.name) else {
+            return (
+                PtyAttachResp {
+                    ok: false,
+                    name: req.name.clone(),
+                    pid: 0,
+                    rows: 0u16,
+                    cols: 0u16,
+                    alive: false,
+                    exit_code: 0u8,
+                    replay_bytes: 0,
+                    err_msg: "session not found: ${req.name}",
+                },
+                .None,
+            )
+        }
+        if req.rows > 0u16 && req.cols > 0u16 && m.sessions[idx].alive && m.sessions[idx].master_fd >= 0 {
+            let _ = PtyShim.resize(m.sessions[idx].master_fd, req.rows, req.cols)
+            m.sessions[idx].rows = req.rows
+            m.sessions[idx].cols = req.cols
+        }
+        let replay = m.sessions[idx].scrollback.snapshot()
+        let sub_id = m.next_sub_id
+        m.next_sub_id = m.next_sub_id + 1
+        let ch = std.sync.Channel.new<PtyEvent>(0)
+        let sink = ch.sink()
+        m.sessions[idx].subscribers.push(PtySubscriber { id: sub_id, sink: move sink })
+        let resp = PtyAttachResp {
+            ok: true,
+            name: m.sessions[idx].name.clone(),
+            pid: m.sessions[idx].child_pid,
+            rows: m.sessions[idx].rows,
+            cols: m.sessions[idx].cols,
+            alive: m.sessions[idx].alive,
+            exit_code: m.sessions[idx].exit_code,
+            replay_bytes: replay.len(),
+            err_msg: "",
+        }
+        (
+            resp,
+            .Some(PtyAttachHandle {
+                session_name: m.sessions[idx].name.clone(),
+                sub_id,
+                ch: move ch,
+                replay: move replay,
+            }),
+        )
+    }
+}
+
+pub fn pty_mgr_detach(mgr: view Mutex<PtyManager>, session_name: str, sub_id: u64) {
+    mgr.with { mut m =>
+        let .Some(idx) = find_session_idx(m.sessions, session_name) else { return }
+        let found: Option<u64> = .None
+        for i in 0..m.sessions[idx].subscribers.len() {
+            if m.sessions[idx].subscribers[i].id == sub_id {
+                found = .Some(i)
+                break
+            }
+        }
+        if found is .Some(si) {
+            if (try { m.sessions[idx].subscribers.pop()? }) is .Ok(last) {
+                if si < m.sessions[idx].subscribers.len() {
+                    let old = std.mem.replace(mut m.sessions[idx].subscribers[si], move last)
+                    let PtySubscriber { id: _, sink } = move old
+                    std.sync.Sink.release(move sink)
+                } else {
+                    let PtySubscriber { id: _, sink } = move last
+                    std.sync.Sink.release(move sink)
+                }
+            }
+        }
+    }
+}
+
+pub fn pty_mgr_write_input(mgr: view Mutex<PtyManager>, session_name: str, data: [u8]) -> bool needs { PtyShim } {
+    let mfd: i32 = mgr.with { mut m =>
+        let .Some(idx) = find_session_idx(m.sessions, session_name) else { return -1i32 }
+        if !m.sessions[idx].alive || m.sessions[idx].master_fd < 0 {
+            return -1i32
+        }
+        m.sessions[idx].last_activity_ns = std.perf.now_ns()
+        m.sessions[idx].master_fd
+    }
+    if mfd < 0 || data.is_empty() {
+        return mfd >= 0
+    }
+    PtyShim.write_fd(mfd, data, data.len().to_u32()) >= 0
+}
+
+pub fn pty_mgr_resize(mgr: view Mutex<PtyManager>, session_name: str, rows: u16, cols: u16) -> bool needs { PtyShim } {
+    if rows == 0u16 || cols == 0u16 {
+        return false
+    }
+    let mfd: i32 = mgr.with { mut m =>
+        let .Some(idx) = find_session_idx(m.sessions, session_name) else { return -1i32 }
+        m.sessions[idx].rows = rows
+        m.sessions[idx].cols = cols
+        if !m.sessions[idx].alive { -1i32 } else { m.sessions[idx].master_fd }
+    }
+    if mfd < 0 {
+        return false
+    }
+    PtyShim.resize(mfd, rows, cols) == 0
+}
+
+pub fn pty_mgr_list(mgr: view Mutex<PtyManager>) -> Vec<PtySessionInfo> {
+    let now = std.perf.now_ns()
+    mgr.with { m =>
+        let out: Vec<PtySessionInfo> = Vec.with_capacity(m.sessions.len())
+        for s in m.sessions {
+            let age_s = if now >= s.created_ns { (now - s.created_ns) / 1_000_000_000u64 } else { 0 }
+            out.push(PtySessionInfo {
+                name: s.name.clone(),
+                pid: s.child_pid,
+                rows: s.rows,
+                cols: s.cols,
+                alive: s.alive,
+                exit_code: s.exit_code,
+                attached_clients: s.subscribers.len(),
+                scrollback_bytes: s.scrollback.len(),
+                age_s,
+            })
+        }
+        out
+    }
+}
+
+priv fn release_all_subscribers(move subs: Vec<PtySubscriber>, send_killed: bool) {
+    for sub in move subs {
+        if send_killed {
+            let _ = sub.sink.try_send(PtyEvent.Killed)
+        }
+        let PtySubscriber { id: _, sink } = move sub
+        std.sync.Sink.release(move sink)
+    }
+}
+
+pub fn pty_mgr_kill(mgr: view Mutex<PtyManager>, name: str) -> PtyKillResp needs { PtyShim } {
+    let target: Option<(i32, i32)> = mgr.with { mut m =>
+        let .Some(idx) = find_session_idx(m.sessions, name) else { return .None }
+        if (try { m.sessions.pop()? }) is .Ok(last) {
+            let removed = if idx < m.sessions.len() {
+                std.mem.replace(mut m.sessions[idx], move last)
+            } else {
+                move last
+            }
+            let pid = removed.child_pid
+            let mfd = removed.master_fd
+            let PtySession { subscribers, .. } = move removed
+            release_all_subscribers(move subscribers, true)
+            .Some((pid, mfd))
+        } else {
+            .None
+        }
+    }
+    let .Some(pair) = target else {
+        return PtyKillResp { ok: false, killed_pid: 0, err_msg: "session not found: $name" }
+    }
+    let _ = PtyShim.kill_reap(pair.0, pair.1)
+    PtyKillResp { ok: true, killed_pid: pair.0, err_msg: "" }
+}
+
+pub fn PtyManager.destroy(move m: PtyManager) needs { PtyShim } {
+    let PtyManager { sessions, .. } = move m
+    for sess in move sessions {
+        let pid = sess.child_pid
+        let mfd = sess.master_fd
+        let PtySession { subscribers, .. } = move sess
+        release_all_subscribers(move subscribers, true)
+        let _ = PtyShim.kill_reap(pid, mfd)
+    }
+}
+
+pub fn pty_mgr_kill_all(mgr: view Mutex<PtyManager>) needs { PtyShim } {
+    let pairs: Vec<(i32, i32)> = mgr.with { mut m =>
+        let out: Vec<(i32, i32)> = Vec.with_capacity(m.sessions.len())
+        while !m.sessions.is_empty() {
+            if (try { m.sessions.pop()? }) is .Ok(sess) {
+                let pid = sess.child_pid
+                let mfd = sess.master_fd
+                let PtySession { subscribers, .. } = move sess
+                release_all_subscribers(move subscribers, true)
+                out.push((pid, mfd))
+            }
+        }
+        out
+    }
+    for p in pairs {
+        let _ = PtyShim.kill_reap(p.0, p.1)
+    }
+}
+
+/// Single lightweight background PTY pump running inside `serve_daemon_listener`.
+/// Polls all live PTY master fds, appends output into each session's 256 KB scrollback ring buffer,
+/// fans out live output to all attached clients, and reaps exited shells with zero zombie processes!
+pub fn run_pty_pump(mgr: view Mutex<PtyManager>, stop_flag: Atomic<bool>) needs { PtyShim } {
+    let read_buf: [u8; 8192] = [0u8; 8192]
+    let fds: [i32; 64] = [-1i32; 64]
+    let ready: [u8; 64] = [0u8; 64]
+
+    while !stop_flag.load(std.sync.Ordering.Acquire) {
+        let names: Vec<str> = Vec.new()
+        let pids: Vec<i32> = Vec.new()
+        let count: u64 = 0
+
+        mgr.with { m =>
+            for s in m.sessions {
+                if s.alive && s.master_fd >= 0 && count < 64 {
+                    fds[count] = s.master_fd
+                    names.push(s.name.clone())
+                    pids.push(s.child_pid)
+                    count = count + 1
+                }
+            }
+        }
+
+        let prc = PtyShim.poll_many(fds, count.to_u32(), 15, mut ready)
+        if count == 0 {
+            continue
+        }
+
+        for i in 0..count {
+            let mfd = fds[i]
+            let sname = names[i]
+            let cpid = pids[i]
+            let eof = false
+
+            if prc > 0 && ready[i] != 0u8 {
+                for _ in 0..8 {
+                    let n = PtyShim.read_fd(mfd, mut read_buf, 8192u32, 0)
+                    if n > 0 {
+                        let nu = n.to_u64()
+                        let chunk = std.bytes.Bytes.with_capacity(nu)
+                        chunk.push_bytes(read_buf[0..nu])
+                        let data_vec = chunk.into_vec()
+                        mgr.with { mut m =>
+                            if find_session_idx(m.sessions, sname) is .Some(idx) {
+                                m.sessions[idx].last_activity_ns = std.perf.now_ns()
+                                m.sessions[idx].scrollback.push(data_vec)
+                                for sub in m.sessions[idx].subscribers {
+                                    let _ = sub.sink.try_send(PtyEvent.Data { bytes: data_vec.clone() })
+                                }
+                            }
+                        }
+                    } else if n < 0 {
+                        eof = true
+                        break
+                    } else {
+                        break
+                    }
+                }
+            }
+
+            // Check if child exited (non-blocking WNOHANG)
+            let exit_code_i: i32 = 0
+            let ex_rc = PtyShim.poll_exit(cpid, mut exit_code_i)
+            if eof || ex_rc != 0 {
+                let final_code: u8 = if ex_rc == 1 {
+                    std.num.clamp(exit_code_i, 0, 255).to_u8()
+                } else {
+                    0u8
+                }
+                let fd_to_close = mgr.with { mut m =>
+                    if find_session_idx(m.sessions, sname) is .Some(idx) {
+                        let old_fd = m.sessions[idx].master_fd
+                        m.sessions[idx].master_fd = -1
+                        m.sessions[idx].alive = false
+                        m.sessions[idx].exit_code = final_code
+                        for sub in m.sessions[idx].subscribers {
+                            let _ = sub.sink.try_send(PtyEvent.Exited { code: final_code })
+                        }
+                        old_fd
+                    } else {
+                        -1i32
+                    }
+                }
+                if fd_to_close >= 0 {
+                    let _ = PtyShim.close_fd(fd_to_close)
+                }
+            }
+        }
+    }
+}
+
+// --- Client-Side Persistent PTY Session API (Programmatic + Interactive) ---
+
+pub linear struct PtyClientSession {
+    pub conn: ClientConn,
+    pub stream_id: u32,
+    pub name: str,
+    pub pid: i32,
+    pub rows: u16,
+    pub cols: u16,
+    pub alive: bool,
+    pub exit_code: u8,
+    pub replay: Vec<u8>,
+}
+
+priv fn drain_exact_replay(
+    mut conn: ClientConn,
+    expected_bytes: u64,
+) -> Vec<u8> needs { std.sys.Net } fails { BsshError } {
+    if expected_bytes == 0 {
+        return Vec.new()
+    }
+    let out = std.bytes.Bytes.with_capacity(expected_bytes)
+    while out.len() < expected_bytes {
+        let frame = read_encrypted_frame(conn.fd, mut conn.rbuf, mut conn.rx)?
+        if frame.frame_type == FT_PTY_DATA {
+            out.push_bytes(frame.payload)
+        } else if frame.frame_type == FT_PTY_EXIT {
+            break
+        } else if frame.frame_type == FT_ERROR {
+            let msg = std.text.from_utf8_lossy(frame.payload)
+            fail BsshError.Proto { msg: "pty replay error: $msg" }
+        }
+    }
+    out.into_vec()
+}
+
+pub fn PtyClientSession.open(
+    addr_str: str,
+    kp: Ed25519Keypair,
+    req: PtyOpenReq,
+) -> PtyClientSession needs { std.sys.Net, std.sys.Random } fails { BsshError } {
+    let conn = ClientConn.connect(addr_str, kp)?
+    let sid = conn.next_stream
+    conn.next_stream = conn.next_stream + 1u32
+    let open_res: Result<(PtyOpenResp, Vec<u8>), BsshError> = try {
+        write_encrypted_frame(conn.fd, mut conn.tx, FT_PTY_OPEN_REQ, 0u16, sid, encode_pty_open_req(req))?
+        let rf = read_encrypted_frame(conn.fd, mut conn.rbuf, mut conn.rx)?
+        if rf.frame_type != FT_PTY_OPEN_RESP {
+            fail BsshError.Proto { msg: "unexpected pty open response frame ${rf.frame_type}" }
+        }
+        let resp = decode_pty_open_resp(rf.payload)?
+        if !resp.ok {
+            fail BsshError.Proto { msg: "pty open failed: ${resp.err_msg}" }
+        }
+        let replay = drain_exact_replay(mut conn, resp.replay_bytes)?
+        (resp, replay)
+    }
+    match move open_res {
+        .Ok(pair) => PtyClientSession {
+            conn: move conn,
+            stream_id: sid,
+            name: pair.0.name,
+            pid: pair.0.pid,
+            rows: pair.0.rows,
+            cols: pair.0.cols,
+            alive: true,
+            exit_code: 0u8,
+            replay: move pair.1,
+        },
+        .Err(e) => {
+            ClientConn.close(move conn)
+            fail e
+        }
+    }
+}
+
+pub fn PtyClientSession.attach(
+    addr_str: str,
+    kp: Ed25519Keypair,
+    req: PtyAttachReq,
+) -> PtyClientSession needs { std.sys.Net, std.sys.Random } fails { BsshError } {
+    let conn = ClientConn.connect(addr_str, kp)?
+    let sid = conn.next_stream
+    conn.next_stream = conn.next_stream + 1u32
+    let att_res: Result<(PtyAttachResp, Vec<u8>), BsshError> = try {
+        write_encrypted_frame(conn.fd, mut conn.tx, FT_PTY_ATTACH_REQ, 0u16, sid, encode_pty_attach_req(req))?
+        let rf = read_encrypted_frame(conn.fd, mut conn.rbuf, mut conn.rx)?
+        if rf.frame_type != FT_PTY_ATTACH_RESP {
+            fail BsshError.Proto { msg: "unexpected pty attach response frame ${rf.frame_type}" }
+        }
+        let resp = decode_pty_attach_resp(rf.payload)?
+        if !resp.ok {
+            fail BsshError.Proto { msg: "pty attach failed: ${resp.err_msg}" }
+        }
+        let replay = drain_exact_replay(mut conn, resp.replay_bytes)?
+        (resp, replay)
+    }
+    match move att_res {
+        .Ok(pair) => PtyClientSession {
+            conn: move conn,
+            stream_id: sid,
+            name: pair.0.name,
+            pid: pair.0.pid,
+            rows: pair.0.rows,
+            cols: pair.0.cols,
+            alive: pair.0.alive,
+            exit_code: pair.0.exit_code,
+            replay: move pair.1,
+        },
+        .Err(e) => {
+            ClientConn.close(move conn)
+            fail e
+        }
+    }
+}
+
+pub fn PtyClientSession.send_input(mut s: PtyClientSession, data: [u8]) needs { std.sys.Net } fails { BsshError } {
+    write_encrypted_frame(s.conn.fd, mut s.conn.tx, FT_PTY_DATA, 0u16, s.stream_id, data)?
+}
+
+pub fn PtyClientSession.resize(mut s: PtyClientSession, rows: u16, cols: u16) needs { std.sys.Net } fails { BsshError } {
+    s.rows = rows
+    s.cols = cols
+    write_encrypted_frame(
+        s.conn.fd,
+        mut s.conn.tx,
+        FT_PTY_RESIZE,
+        0u16,
+        s.stream_id,
+        encode_pty_resize(PtyResize { rows, cols }),
+    )?
+}
+
+/// Reads live PTY output frames until `needle` appears in the accumulated text or `timeout_ms` elapses.
+pub fn PtyClientSession.read_until(
+    mut s: PtyClientSession,
+    needle: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Net, PtyShim } fails { BsshError } {
+    let acc = std.bytes.Bytes.with_capacity(1024)
+    let deadline_ns = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let raw_fd = s.conn.fd.borrow().raw_fd()
+    let fds: [i32; 1] = [raw_fd]
+    let ready: [u8; 1] = [0u8]
+
+    while std.perf.now_ns() < deadline_ns {
+        let rem_ms = ((deadline_ns - std.perf.now_ns()) / 1_000_000u64)
+        let wait_ms = std.num.min(rem_ms, 50u64).to_i32()
+        let need_poll = s.conn.rbuf.is_empty()
+        if need_poll {
+            let prc = PtyShim.poll_many(fds, 1u32, wait_ms, mut ready)
+            if prc <= 0 {
+                continue
+            }
+        }
+        let frame = read_encrypted_frame(s.conn.fd, mut s.conn.rbuf, mut s.conn.rx)?
+        if frame.frame_type == FT_PTY_DATA {
+            acc.push_bytes(frame.payload)
+            let cur = std.text.from_utf8_lossy(acc.view_of())
+            if !needle.is_empty() && cur.contains(needle) {
+                return cur
+            }
+        } else if frame.frame_type == FT_PTY_EXIT {
+            s.alive = false
+            if !frame.payload.is_empty() {
+                s.exit_code = frame.payload[0]
+            }
+            break
+        }
+    }
+    std.text.from_utf8_lossy(acc.into_vec())
+}
+
+/// Simulates an abrupt network drop (closes TCP socket immediately WITHOUT sending detach/close).
+pub fn PtyClientSession.drop_abruptly(move s: PtyClientSession) needs { std.sys.Net } {
+    let PtyClientSession { conn, .. } = move s
+    let ClientConn { fd, .. } = move conn
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Cleanly detaches from the remote PTY (leaving the remote shell running!) and closes TCP connection.
+pub fn PtyClientSession.detach_and_close(move s: PtyClientSession) needs { std.sys.Net } {
+    let PtyClientSession { conn, stream_id, .. } = move s
+    let _ = try {
+        write_encrypted_frame(conn.fd, mut conn.tx, FT_PTY_DETACH, 0u16, stream_id, "")?
+        true
+    } catch {
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+    }
+    ClientConn.close(move conn)
+}
+
+pub fn run_pty_list_command(
+    addr_str: str,
+    key_path: str,
+) -> Vec<PtySessionInfo> needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    check_killswitch()?
+    let kp = load_ed25519_keypair(key_path)?
+    let conn = ClientConn.connect(addr_str, kp)?
+    let res: Result<Vec<PtySessionInfo>, BsshError> = try {
+        let sid = conn.next_stream
+        conn.next_stream = conn.next_stream + 1u32
+        write_encrypted_frame(conn.fd, mut conn.tx, FT_PTY_LIST_REQ, 0u16, sid, "")?
+        let rf = read_encrypted_frame(conn.fd, mut conn.rbuf, mut conn.rx)?
+        if rf.frame_type != FT_PTY_LIST_RESP {
+            fail BsshError.Proto { msg: "unexpected pty list response frame ${rf.frame_type}" }
+        }
+        decode_pty_list_resp(rf.payload)?.sessions
+    }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn run_pty_kill_command(
+    addr_str: str,
+    key_path: str,
+    session_name: str,
+) -> PtyKillResp needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    check_killswitch()?
+    let kp = load_ed25519_keypair(key_path)?
+    let conn = ClientConn.connect(addr_str, kp)?
+    let res: Result<PtyKillResp, BsshError> = try {
+        let sid = conn.next_stream
+        conn.next_stream = conn.next_stream + 1u32
+        write_encrypted_frame(
+            conn.fd,
+            mut conn.tx,
+            FT_PTY_KILL_REQ,
+            0u16,
+            sid,
+            encode_pty_kill_req(PtyKillReq { name: session_name.clone() }),
+        )?
+        let rf = read_encrypted_frame(conn.fd, mut conn.rbuf, mut conn.rx)?
+        if rf.frame_type != FT_PTY_KILL_RESP {
+            fail BsshError.Proto { msg: "unexpected pty kill response frame ${rf.frame_type}" }
+        }
+        decode_pty_kill_resp(rf.payload)?
+    }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+/// Interactive `bssh shell` / `bssh attach` client loop with Ctrl-] detach support.
+pub fn run_pty_interactive(
+    addr_str: str,
+    key_path: str,
+    session_name: str,
+    attach_only: bool,
+    shell: str,
+    cwd: str,
+    req_rows: u16,
+    req_cols: u16,
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    check_killswitch()?
+    let kp = load_ed25519_keypair(key_path)?
+    let is_tty = std.sys.Stdio.is_tty(0)
+    let rows = if req_rows > 0u16 { req_rows } else { 24u16 }
+    let cols = if req_cols > 0u16 { req_cols } else { 80u16 }
+
+    let sess = if attach_only {
+        PtyClientSession.attach(addr_str, kp, PtyAttachReq { name: session_name.clone(), rows, cols })?
+    } else {
+        PtyClientSession.open(
+            addr_str,
+            kp,
+            PtyOpenReq {
+                name: session_name.clone(),
+                shell: shell.clone(),
+                cwd: cwd.clone(),
+                rows,
+                cols,
+                attach_if_exists: true,
+            },
+        )?
+    }
+
+    // Replay scrollback buffer immediately upon attach!
+    if !sess.replay.is_empty() {
+        try { std.sys.Stdio.write_out(sess.replay)? } catch { e => {
+            PtyClientSession.detach_and_close(move sess)
+            fail io_err(e)
+        } }
+    }
+
+    let PtyClientSession { conn, stream_id, name: _, pid: _, rows: _, cols: _, alive: init_alive, exit_code: init_code, replay: _ } = move sess
+    if !init_alive {
+        ClientConn.close(move conn)
+        return init_code
+    }
+
+    let ClientConn { fd, rbuf: init_rbuf, tx, rx, next_stream: _ } = move conn
+    let tx_lock = Mutex.new(tx)
+    defer { let _ = Mutex.into_inner(move tx_lock) }
+    let rbuf_box = Mutex.new(move init_rbuf)
+    defer { let _ = Mutex.into_inner(move rbuf_box) }
+    let done = Atomic.new(false)
+    let exit_code_atom = Atomic.new(0u64)
+
+    scope {
+        // Remote PTY -> local stdout reader task
+        let rd_task = fork {
+            let rbuf = rbuf_box.with { mut b => std.mem.replace(mut b, std.bytes.Bytes.new()) }
+            let local_rx = rx
+            while !done.load(std.sync.Ordering.Acquire) {
+                let fr_res: Result<Frame, BsshError> = try {
+                    read_encrypted_frame(fd, mut rbuf, mut local_rx)?
+                }
+                let .Ok(frame) = fr_res else {
+                    break
+                }
+                if frame.frame_type == FT_PTY_DATA {
+                    let _ = try {
+                        std.sys.Stdio.write_out(frame.payload)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                } else if frame.frame_type == FT_PTY_EXIT {
+                    if !frame.payload.is_empty() {
+                        exit_code_atom.store(frame.payload[0].to_u64(), std.sync.Ordering.Relaxed)
+                    }
+                    break
+                } else if frame.frame_type == FT_ERROR {
+                    break
+                }
+            }
+            done.store(true, std.sync.Ordering.Release)
+        }
+
+        // Local stdin -> remote PTY writer loop (polls stdin with 50ms timeout so remote exit terminates cleanly)
+        let in_buf: [u8; 4096] = [0u8; 4096]
+        let detached = false
+        while !done.load(std.sync.Ordering.Acquire) {
+            let n = PtyShim.read_fd(0i32, mut in_buf, 4096u32, 50)
+            if n == 0 {
+                continue
+            }
+            if n < 0 {
+                // Stdin EOF: send detach so remote session stays alive
+                detached = true
+                break
+            }
+            let nu = n.to_u64()
+            // Check for Ctrl-] (0x1D) detach key in TTY mode
+            if is_tty {
+                let found_detach = for i in 0..nu {
+                    if in_buf[i] == 0x1Du8 {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if found_detach {
+                    detached = true
+                    break
+                }
+            }
+            let sres: Result<(), BsshError> = try {
+                send_encrypted_locked(fd, tx_lock, FT_PTY_DATA, 0u16, stream_id, in_buf[0..nu])?
+            }
+            if sres is .Err(_) {
+                break
+            }
+        }
+
+        done.store(true, std.sync.Ordering.Release)
+        if detached {
+            let _ = send_best_effort(fd, tx_lock, FT_PTY_DETACH, 0u16, stream_id, "")
+        }
+        let _ = send_best_effort(fd, tx_lock, FT_CLOSE, 0u16, 0u32, "")
+        let _ = try_shutdown_write(fd)
+        std.tasks.Task.join_ok(move rd_task)
+    }
+
+    std.sys.Net.close_quiet(move fd)
+    exit_code_atom.load(std.sync.Ordering.Relaxed).to_u8()
+}

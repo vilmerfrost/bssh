@@ -517,8 +517,434 @@ priv fn check_5_killswitch_and_bind(addr_str: str, key_path: str, conn_count: At
     "BSSH_OFF=1 bypassed with 0 daemon connections; 0.0.0.0 & [::] refused without --allow-public"
 }
 
-/// Runs the complete isolated loopback adversarial security & stress torture suite.
-pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+priv fn check_6_run_single_flight_remote_filter(
+    addr_str: str,
+    key_path: str,
+    work_root: str,
+    conn_count: Atomic<u64>,
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+    let run_src = std.path.join(work_root, "run_sync_src")
+    let run_dst = std.path.join(work_root, "run_sync_dst")
+    try { std.sys.Fs.make_dir_all(run_src)? } catch { e => fail io_err(e) }
+
+    // Generate a 2+ MB noisy log fixture file synced in the same single-flight session!
+    let log_buf = std.bytes.Bytes.with_capacity(2_200_000)
+    log_buf.push_str("=== bssh remote build & test runner ===\n")
+    for i in 0..25_000u64 {
+        if i == 3_500 {
+            log_buf.push_str("ERROR: database pool exhausted on shard-7 (timeout after 5000ms)\n")
+        } else if i == 11_200 {
+            log_buf.push_str("Traceback (most recent call last):\n")
+            log_buf.push_str("  File \"worker.py\", line 88, in process_batch\n")
+            log_buf.push_str("AssertionError: expected status 200, got 503 on shard-7\n")
+        } else if i == 18_000 {
+            log_buf.push_str("API_SECRET_TOKEN=sk-supersecretfixturetoken1234567890\n")
+        } else if i == 22_500 {
+            log_buf.push_str("FATAL: panic in worker-4: exited with exit code 3\n")
+        } else {
+            log_buf.push_str("[PASS] unit_check_case_$i ok (0 errors, 0 failed, elapsed=1ms, padding=0123456789abcdef)\n")
+        }
+    }
+    log_buf.push_str("Summary: finished with 3 failures, exit code 3\n")
+    write_file_atomic_mode(std.path.join(run_src, "noisy.log"), log_buf, 0o644u32)?
+    write_file_atomic_mode(
+        std.path.join(run_src, "emit.sh"),
+        "#!/bin/sh\ncat noisy.log\nexit 3\n",
+        0o755u32,
+    )?
+
+    let before_conns = conn_count.load(std.sync.Ordering.Relaxed)
+    let r = run_single_flight(
+        addr_str,
+        key_path,
+        RunOptions {
+            sync_local: run_src,
+            sync_remote: run_dst,
+            sync_delete: false,
+            filter: true,
+            cwd: "",
+            timeout_ms: 15_000,
+            mux_sock: "",
+            ssh_config: "",
+            fallback_ssh: false,
+        },
+        ["/bin/sh", "./emit.sh"],
+        false,
+    )?
+    let after_conns = conn_count.load(std.sync.Ordering.Relaxed)
+    let conn_delta = after_conns - before_conns
+
+    // Clean up remote temp raw log after verifying it
+    let raw_log = r.raw_log_path.clone()
+    defer {
+        if !raw_log.is_empty() {
+            let _ = try {
+                std.sys.Fs.remove(raw_log)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+
+    if conn_delta != 1 {
+        fail BsshError.Proto { msg: "bssh run used $conn_delta connections instead of 1 single-flight session" }
+    }
+    if r.exit_code != 3u8 {
+        fail BsshError.Proto { msg: "expected exact exit code 3, got ${r.exit_code}" }
+    }
+    if !r.sync_performed || r.sync_files_transferred < 2 {
+        fail BsshError.Sync { msg: "single-flight sync did not transfer fixture files" }
+    }
+    if r.bytes_raw < 1_900_000 {
+        fail BsshError.Proto { msg: "expected >=1.9MB raw output, got ${r.bytes_raw}B" }
+    }
+    if r.bytes_saved_pct < 90.0 || r.bytes_wire * 10 >= r.bytes_raw {
+        fail BsshError.Proto {
+            msg: "remote filter compression below 90%: raw=${r.bytes_raw}B wire=${r.bytes_wire}B saved=${r.bytes_saved_pct}%"
+        }
+    }
+    let out_text = std.text.from_utf8_lossy(r.stdout)
+    let must_keep: Vec<str> = [
+        "ERROR: database pool exhausted on shard-7",
+        "Traceback (most recent call last):",
+        "AssertionError: expected status 200, got 503 on shard-7",
+        "FATAL: panic in worker-4: exited with exit code 3",
+        "Summary: finished with 3 failures, exit code 3",
+    ]
+    for needle in must_keep {
+        if !out_text.contains(needle) {
+            fail BsshError.Proto { msg: "remote filter dropped required error/traceback line: $needle" }
+        }
+    }
+
+    // Verify 0600 redacted raw log exists remotely and never stores the raw secret token
+    if r.raw_log_path.is_empty() {
+        fail BsshError.Io { msg: "remote raw_log_path was empty" }
+    }
+    let st = try { std.sys.Fs.lstat(r.raw_log_path)? } catch { e => fail io_err(e) }
+    if (st.mode & 0o777u16) != 0o600u16 {
+        fail BsshError.Io { msg: "remote raw log mode was not 0600 (got ${st.mode})" }
+    }
+    let raw_saved = try {
+        std.sys.Fs.read_text(r.raw_log_path)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail BsshError.Io { msg: "cannot read raw log $p" },
+        std.Malformed { .. } => fail BsshError.Io { msg: "raw log not utf8" },
+    }
+    if raw_saved.contains("sk-supersecretfixturetoken1234567890") || !raw_saved.contains("API_SECRET_TOKEN=[REDACTED]") {
+        fail BsshError.Sync { msg: "SECURITY FAILURE: remote raw log failed secret redaction" }
+    }
+
+    "1-flight sync+exec+filter: raw=${r.bytes_raw}B -> wire=${r.bytes_wire}B (${r.bytes_saved_pct}% saved on daemon), 100% errors kept, exit=3, 0600 redacted log verified"
+}
+
+priv fn try_kill_pty_cleanup(addr_str: str, key_path: str, sess_name: str) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } {
+    try {
+        let _ = run_pty_kill_command(addr_str, key_path, sess_name)?
+        true
+    } catch {
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+    }
+}
+
+priv fn check_7_pty_survives_disconnect_reattach(
+    addr_str: str,
+    key_path: str,
+    kp: Ed25519Keypair,
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, PtyShim } fails { BsshError } {
+    let sess_name = "persist-torture"
+
+    // 1. Open persistent PTY session & set shell state
+    let s1 = PtyClientSession.open(
+        addr_str,
+        kp,
+        PtyOpenReq {
+            name: sess_name.clone(),
+            shell: "/bin/sh",
+            cwd: "",
+            rows: 24u16,
+            cols: 80u16,
+            attach_if_exists: false,
+        },
+    )?
+    let remote_pid = s1.pid
+    if remote_pid <= 0 || PtyShim.pid_alive(remote_pid) != 1 {
+        PtyClientSession.drop_abruptly(move s1)
+        fail BsshError.Proto { msg: "spawned PTY pid=$remote_pid is not alive" }
+    }
+
+    // Resize + export persistent shell variable + print scrollback marker
+    let p1_res: Result<str, BsshError> = try {
+        s1.resize(30u16, 120u16)?
+        s1.send_input("export BSSH_PERSIST=alive; echo BSSH_DROP_MARKER_777\n")?
+        s1.read_until("BSSH_DROP_MARKER_777", 4000)?
+    }
+    // 2. Simulate abrupt TCP network drop (NO detach/close frame sent!)
+    PtyClientSession.drop_abruptly(move s1)
+
+    let out1 = match p1_res {
+        .Ok(t) => t,
+        .Err(e) => {
+            let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+            fail e
+        }
+    }
+    if !out1.contains("BSSH_DROP_MARKER_777") {
+        let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+        fail BsshError.Proto { msg: "initial PTY output missing marker" }
+    }
+
+    // Verify PTY process survived disconnect & daemon lists it as alive
+    if PtyShim.pid_alive(remote_pid) != 1 {
+        fail BsshError.Proto { msg: "PTY child pid=$remote_pid died on client disconnect!" }
+    }
+    let listed = run_pty_list_command(addr_str, key_path)?
+    let found_alive = for item in listed {
+        if item.name == sess_name && item.alive && item.pid == remote_pid {
+            break true
+        }
+    } else {
+        false
+    }
+    if !found_alive {
+        let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+        fail BsshError.Proto { msg: "daemon ls did not show surviving PTY session $sess_name" }
+    }
+
+    // 3. Re-attach on a brand new encrypted TCP session & verify scrollback replay + live $BSSH_PERSIST!
+    let s2 = PtyClientSession.attach(
+        addr_str,
+        kp,
+        PtyAttachReq { name: sess_name.clone(), rows: 30u16, cols: 120u16 },
+    )?
+    let replay_text = std.text.from_utf8_lossy(s2.replay)
+    let p2_res: Result<str, BsshError> = try {
+        s2.send_input("echo PERSIST_STATE=$$BSSH_PERSIST\n")?
+        s2.read_until("PERSIST_STATE=alive", 4000)?
+    }
+    PtyClientSession.detach_and_close(move s2)
+
+    if !replay_text.contains("BSSH_DROP_MARKER_777") {
+        let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+        fail BsshError.Proto { msg: "re-attach scrollback replay missing pre-drop marker" }
+    }
+    let out2 = match p2_res {
+        .Ok(t) => t,
+        .Err(e) => {
+            let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+            fail e
+        }
+    }
+    if !out2.contains("PERSIST_STATE=alive") {
+        let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+        fail BsshError.Proto { msg: "re-attached shell did not retain BSSH_PERSIST=alive" }
+    }
+
+    // 4. Clean kill -> verify session removed and 0 zombie/leftover processes!
+    let kr = run_pty_kill_command(addr_str, key_path, sess_name)?
+    if !kr.ok || kr.killed_pid != remote_pid {
+        fail BsshError.Proto { msg: "bssh kill failed for $sess_name: ${kr.err_msg}" }
+    }
+    if PtyShim.pid_alive(remote_pid) != 0 {
+        fail BsshError.Proto { msg: "ZOMBIE/LEAK FAILURE: pid=$remote_pid still alive after bssh kill!" }
+    }
+    let after_list = run_pty_list_command(addr_str, key_path)?
+    for item in after_list {
+        if item.name == sess_name {
+            fail BsshError.Proto { msg: "killed session $sess_name still present in bssh ls" }
+        }
+    }
+
+    "PTY pid=$remote_pid survived abrupt TCP drop; scrollback replayed (${replay_text.len()}B), BSSH_PERSIST=alive verified, kill reaped cleanly (0 zombies)"
+}
+
+priv fn check_8_ssh_config_alias_and_fallback(work_root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BsshError } {
+    let cfg_path = std.path.join(work_root, "temp_ssh_config")
+    let cfg_text = "# Isolated test SSH config fixture (never touches ~/.ssh)\n"
+    let cbuf = std.bytes.Bytes.with_capacity(512)
+    cbuf.push_str(cfg_text)
+    cbuf.push_str("Host prod-* !prod-db\n")
+    cbuf.push_str("  User deploy\n")
+    cbuf.push_str("  Port 2222\n")
+    cbuf.push_str("  IdentityFile ~/keys/prod_ed25519\n")
+    cbuf.push_str("  ControlPersist 600\n\n")
+    cbuf.push_str("Host app-staging\n")
+    cbuf.push_str("  HostName 10.20.30.40\n")
+    cbuf.push_str("  User staging\n")
+    cbuf.push_str("  Port=2202\n")
+    cbuf.push_str("  ProxyJump bastion.example\n\n")
+    cbuf.push_str("Host prod-db\n")
+    cbuf.push_str("  HostName 10.20.30.99\n")
+    cbuf.push_str("  User dba\n")
+    cbuf.push_str("  Port 5432\n\n")
+    cbuf.push_str("Host *\n")
+    cbuf.push_str("  User fallback_user\n")
+    cbuf.push_str("  ControlMaster auto\n")
+    write_file_atomic_mode(cfg_path, cbuf, 0o600u32)?
+
+    let cfg = load_ssh_config_readonly(cfg_path)?
+    let web = resolve_ssh_host_with_home(cfg, "prod-web", "/fixture/home")
+    if !web.matched || web.user != "deploy" || web.port != 2222u16 || web.identity_file != "/fixture/home/keys/prod_ed25519" || web.control_master != "auto" {
+        fail BsshError.Config { msg: "prod-web resolution mismatch: user=${web.user} port=${web.port} id=${web.identity_file}" }
+    }
+
+    let db = resolve_ssh_host_with_home(cfg, "prod-db", "/fixture/home")
+    if !db.matched || db.hostname != "10.20.30.99" || db.user != "dba" || db.port != 5432u16 {
+        fail BsshError.Config { msg: "prod-db negated exclusion mismatch: host=${db.hostname} user=${db.user} port=${db.port}" }
+    }
+
+    let stg = resolve_ssh_host_with_home(cfg, "app-staging", "/fixture/home")
+    if !stg.matched || stg.hostname != "10.20.30.40" || stg.user != "staging" || stg.port != 2202u16 || stg.proxy_jump != "bastion.example" {
+        fail BsshError.Config { msg: "app-staging resolution mismatch" }
+    }
+
+    let concrete = list_ssh_hosts_with_home(cfg, "/fixture/home")
+    if concrete.len() != 2 {
+        fail BsshError.Config { msg: "expected 2 concrete aliases, got ${concrete.len()}" }
+    }
+
+    let fb_args = build_ssh_fallback_args(
+        stg,
+        SshFallbackRequest {
+            target: "app-staging",
+            ssh_config_path: cfg_path.clone(),
+            key_override: "",
+            cwd: "/srv/app",
+            timeout_ms: 1000,
+            mux_dir: "/tmp/bssh_fb_mux",
+        },
+        ["echo", "hello world"],
+    )
+    let joined = std.text.join(fb_args, " ")
+    if !joined.contains("ControlMaster=auto") || !joined.contains("ControlPersist=300") || !joined.contains("-p 2202") || !joined.contains("staging@10.20.30.40") {
+        fail BsshError.Config { msg: "ControlMaster fallback argv invalid: $joined" }
+    }
+
+    // Verify BSSH_OFF=1 cleanly bypasses SSH fallback without invoking ssh
+    let fb_bypassed = provide { BsshOffEnv } {
+        let r: Result<SshFallbackResult, BsshError> = try {
+            run_ssh_fallback_exec(
+                SshFallbackRequest {
+                    target: "app-staging",
+                    ssh_config_path: cfg_path.clone(),
+                    key_override: "",
+                    cwd: "",
+                    timeout_ms: 1000,
+                    mux_dir: "/tmp/bssh_fb_mux",
+                },
+                ["/bin/true"],
+            )?
+        }
+        r is .Err(BsshError.Bypassed { .. })
+    }
+    if !fb_bypassed {
+        fail BsshError.Config { msg: "BSSH_OFF=1 failed to bypass ssh fallback" }
+    }
+
+    "parsed multi-host temp SSH config (wildcards, !negation, first-match-wins, 2 concrete aliases), ControlMaster fallback argv + BSSH_OFF=1 verified"
+}
+
+priv fn check_9_mcp_roundtrip_and_fail_open(
+    addr_str: str,
+    key_path: str,
+    work_root: str,
+    conn_count: Atomic<u64>,
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+    let cfg_path = std.path.join(work_root, "mcp_ssh_config")
+    write_file_atomic_mode(
+        cfg_path,
+        "Host demo-node\n  HostName 127.0.0.1\n  User testuser\n  Port 2222\n  IdentityFile $key_path\n",
+        0o600u32,
+    )?
+    let sync_src = std.path.join(work_root, "mcp_sync_src")
+    let sync_dst = std.path.join(work_root, "mcp_sync_dst")
+    try { std.sys.Fs.make_dir_all(sync_src)? } catch { e => fail io_err(e) }
+    write_file_atomic_mode(std.path.join(sync_src, "hello.txt"), "mcp-sync-payload\n", 0o644u32)?
+    write_file_atomic_mode(std.path.join(sync_src, ".env"), "SHOULD_NOT_SYNC=1\n", 0o600u32)?
+
+    let mcfg = McpConfig { ssh_config: cfg_path.clone(), mux_dir: "" }
+    let all_responses = std.bytes.Bytes.with_capacity(4096)
+
+    // 1. Content-Length framed initialize + tools/list
+    let init_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+    let list_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
+    let cl_in = "Content-Length: ${init_body.len()}\r\n\r\n${init_body}Content-Length: ${list_body.len()}\r\n\r\n${list_body}"
+    let cl_out_vec = mcp_process_stream_bytes(cl_in, mcfg)
+    let cl_out = std.text.from_utf8_lossy(cl_out_vec)
+    all_responses.push_str(cl_out)
+    if !cl_out.contains("Content-Length:") || !cl_out.contains("2024-11-05") {
+        fail BsshError.Proto { msg: "MCP Content-Length initialize failed" }
+    }
+    let tool_names: Vec<str> = ["bssh_exec", "bssh_sync", "bssh_run", "bssh_sessions", "bssh_hosts"]
+    for tn in tool_names {
+        if !cl_out.contains(tn) {
+            fail BsshError.Proto { msg: "MCP tools/list missing tool $tn" }
+        }
+    }
+
+    // 2. Newline-delimited calls across all 5 tools + malformed JSON + unknown method
+    let req_hosts = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"bssh_hosts\",\"arguments\":{}}}"
+    let req_exec = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"bssh_exec\",\"arguments\":{\"addr\":\"$addr_str\",\"key\":\"$key_path\",\"argv\":[\"/bin/sh\",\"-c\",\"printf mcp-exec-ok\"]}}}"
+    let req_sync = "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"bssh_sync\",\"arguments\":{\"local_dir\":\"$sync_src\",\"addr\":\"$addr_str\",\"remote_dir\":\"$sync_dst\",\"key\":\"$key_path\"}}}"
+    let req_run = "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"bssh_run\",\"arguments\":{\"addr\":\"$addr_str\",\"key\":\"$key_path\",\"filter\":true,\"cmd\":\"printf 'mcp-run-ok'\"}}}"
+    let req_sess_open = "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"bssh_sessions\",\"arguments\":{\"addr\":\"$addr_str\",\"key\":\"$key_path\",\"action\":\"open\",\"session\":\"mcp-pty-1\"}}}"
+    let req_sess_list = "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"bssh_sessions\",\"arguments\":{\"addr\":\"$addr_str\",\"key\":\"$key_path\",\"action\":\"list\"}}}"
+    let req_sess_kill = "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"bssh_sessions\",\"arguments\":{\"addr\":\"$addr_str\",\"key\":\"$key_path\",\"action\":\"kill\",\"session\":\"mcp-pty-1\"}}}"
+    let req_malformed = "{this is not valid json!!!"
+    let req_unknown = "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"nonexistent/method\"}"
+    let req_ping = "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"ping\"}"
+
+    let nl_stream = std.bytes.Bytes.with_capacity(2048)
+    nl_stream.push_str("$req_hosts\n$req_exec\n$req_sync\n$req_run\n$req_sess_open\n$req_sess_list\n$req_sess_kill\n$req_malformed\n$req_unknown\n$req_ping\n")
+    let nl_out_vec = mcp_process_stream_bytes(nl_stream, mcfg)
+    let nl_out = std.text.from_utf8_lossy(nl_out_vec)
+    all_responses.push_str(nl_out)
+
+    if !nl_out.contains("demo-node") {
+        fail BsshError.Proto { msg: "MCP bssh_hosts missing demo-node" }
+    }
+    if !nl_out.contains("mcp-exec-ok") {
+        fail BsshError.Proto { msg: "MCP bssh_exec failed" }
+    }
+    if !nl_out.contains("files_transferred") {
+        fail BsshError.Proto { msg: "MCP bssh_sync failed" }
+    }
+    if !nl_out.contains("mcp-run-ok") {
+        fail BsshError.Proto { msg: "MCP bssh_run failed" }
+    }
+    if !nl_out.contains("mcp-pty-1") {
+        fail BsshError.Proto { msg: "MCP bssh_sessions open/list/kill failed" }
+    }
+    if !nl_out.contains("-32700") || !nl_out.contains("-32601") || !nl_out.contains("\"id\":18") {
+        fail BsshError.Proto { msg: "MCP malformed/unknown error recovery failed" }
+    }
+
+    // 3. BSSH_OFF=1 fail-open check: 0 daemon connections & 0 crashes
+    let before_conns = conn_count.load(std.sync.Ordering.Relaxed)
+    let off_resp_opt = provide { BsshOffEnv } {
+        mcp_handle_message(req_exec, mcfg)
+    }
+    let after_conns = conn_count.load(std.sync.Ordering.Relaxed)
+    let .Some(off_resp) = off_resp_opt else {
+        fail BsshError.Proto { msg: "MCP BSSH_OFF=1 returned no response" }
+    }
+    all_responses.push_str(off_resp)
+    if before_conns != after_conns || !off_resp.contains("bypassed") {
+        fail BsshError.Config { msg: "MCP BSSH_OFF=1 did not bypass cleanly (conns $before_conns->$after_conns)" }
+    }
+
+    // 4. Verify ZERO private key leaks across all responses
+    let combined = std.text.from_utf8_lossy(all_responses.into_vec())
+    if combined.contains("BEGIN OPENSSH PRIVATE KEY") || combined.contains("BEGIN PRIVATE KEY") {
+        fail BsshError.Auth { msg: "SECURITY FAILURE: private key leaked in MCP response!" }
+    }
+
+    "all 5 MCP tools + Content-Length & newline framing + malformed (-32700) + BSSH_OFF=1 fail-open verified (0 crashes, 0 key leaks)"
+}
+
+/// Runs the complete isolated loopback adversarial security & stress torture suite (9/9).
+pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let tmp = try {
         std.r#test.TempDir.with_prefix("bssh_torture_")?
     } catch {
@@ -550,7 +976,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
 
     let stop_flag = Atomic.new(false)
     let conn_count = Atomic.new(0u64)
-    let checks: Vec<TortureCheckItem> = Vec.with_capacity(5)
+    let checks: Vec<TortureCheckItem> = Vec.with_capacity(9)
     let passed: u64 = 0
 
     // Transfer linear listener cleanly into the daemon fork via a one-shot channel
@@ -631,6 +1057,54 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
                 checks.push(TortureCheckItem { name: "killswitch_and_bind_guard", passed: true, detail, elapsed_ms: d5 })
             }
             .Err(e) => checks.push(TortureCheckItem { name: "killswitch_and_bind_guard", passed: false, detail: "$e", elapsed_ms: d5 }),
+        }
+
+        // Check 6 (Slice 1)
+        let t6 = std.perf.now_ns()
+        let r6: Result<str, BsshError> = try { check_6_run_single_flight_remote_filter(addr_str, key_path, root, conn_count)? }
+        let d6 = (std.perf.now_ns() - t6) / 1_000_000u64
+        match r6 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "run_single_flight_remote_filter", passed: true, detail, elapsed_ms: d6 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "run_single_flight_remote_filter", passed: false, detail: "$e", elapsed_ms: d6 }),
+        }
+
+        // Check 7 (Slice 1)
+        let t7 = std.perf.now_ns()
+        let r7: Result<str, BsshError> = try { check_7_pty_survives_disconnect_reattach(addr_str, key_path, kp)? }
+        let d7 = (std.perf.now_ns() - t7) / 1_000_000u64
+        match r7 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "pty_survives_disconnect_reattach", passed: true, detail, elapsed_ms: d7 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "pty_survives_disconnect_reattach", passed: false, detail: "$e", elapsed_ms: d7 }),
+        }
+
+        // Check 8 (Slice 1)
+        let t8 = std.perf.now_ns()
+        let r8: Result<str, BsshError> = try { check_8_ssh_config_alias_and_fallback(root)? }
+        let d8 = (std.perf.now_ns() - t8) / 1_000_000u64
+        match r8 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "ssh_config_alias_and_fallback", passed: true, detail, elapsed_ms: d8 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "ssh_config_alias_and_fallback", passed: false, detail: "$e", elapsed_ms: d8 }),
+        }
+
+        // Check 9 (Slice 1)
+        let t9 = std.perf.now_ns()
+        let r9: Result<str, BsshError> = try { check_9_mcp_roundtrip_and_fail_open(addr_str, key_path, root, conn_count)? }
+        let d9 = (std.perf.now_ns() - t9) / 1_000_000u64
+        match r9 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "mcp_roundtrip_and_fail_open", passed: true, detail, elapsed_ms: d9 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "mcp_roundtrip_and_fail_open", passed: false, detail: "$e", elapsed_ms: d9 }),
         }
 
         stop_flag.store(true, std.sync.Ordering.Release)

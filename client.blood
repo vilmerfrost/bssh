@@ -142,7 +142,7 @@ priv fn try_make_dir_all(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn try_shutdown_write(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+pub fn try_shutdown_write(fd: std.os.Fd) -> bool needs { std.sys.Net } {
     try {
         std.sys.Net.shutdown_write(fd)?
         true
@@ -473,7 +473,7 @@ priv fn handle_mux_local_client(
         if wres is .Err(_) {
             break
         }
-        if ftype == FT_PONG || ftype == FT_EXEC_EXIT || ftype == FT_SYNC_MANIFEST_RESP || ftype == FT_SYNC_BUNDLE_RESP || ftype == FT_ERROR {
+        if ftype == FT_PONG || ftype == FT_EXEC_EXIT || ftype == FT_EXEC_FILTERED_EXIT || ftype == FT_SYNC_MANIFEST_RESP || ftype == FT_SYNC_BUNDLE_RESP || ftype == FT_ERROR {
             break
         }
     }
@@ -629,7 +629,7 @@ pub fn run_mux_agent(
 }
 
 /// Connects to an existing local mux socket, auto-spawning a detached `bssh mux` agent if needed.
-priv fn connect_or_spawn_mux(
+pub fn connect_or_spawn_mux(
     addr_str: str,
     key_path: str,
     mux_sock: str,

@@ -1,0 +1,770 @@
+namespace bssh
+
+pub const MCP_MAX_MESSAGE_BYTES: u64 = 4 * 1024 * 1024
+
+pub struct McpConfig {
+    pub ssh_config: str = "",
+    pub mux_dir: str = "",
+}
+
+@derive(std.Json)
+priv struct McpExecOut {
+    pub ok: bool,
+    pub exit_code: u8,
+    pub timed_out: bool,
+    pub stdout: str,
+    pub stderr: str,
+    pub remote_elapsed_us: u64,
+    pub total_elapsed_us: u64,
+    pub err_msg: str,
+}
+
+@derive(std.Json)
+priv struct McpSyncOut {
+    pub ok: bool,
+    pub files_scanned: u64,
+    pub files_transferred: u64,
+    pub files_skipped: u64,
+    pub files_deleted: u64,
+    pub secret_fenced: u64,
+    pub bytes_raw: u64,
+    pub bytes_transferred: u64,
+    pub bytes_saved: u64,
+    pub elapsed_ms: u64,
+}
+
+@derive(std.Json)
+priv struct McpRunOut {
+    pub ok: bool,
+    pub exit_code: u8,
+    pub timed_out: bool,
+    pub filtered: bool,
+    pub used_ssh_fallback: bool,
+    pub stdout: str,
+    pub stderr: str,
+    pub bytes_raw: u64,
+    pub bytes_wire: u64,
+    pub bytes_saved_pct: f64,
+    pub lines_raw: u64,
+    pub lines_kept: u64,
+    pub error_lines: u64,
+    pub raw_log_path: str,
+    pub sync_performed: bool,
+    pub sync_files_transferred: u64,
+    pub sync_files_skipped: u64,
+    pub sync_ms: u64,
+    pub exec_ms: u64,
+    pub total_ms: u64,
+    pub err_msg: str,
+}
+
+@derive(std.Json)
+priv struct McpSessionsListOut {
+    pub ok: bool,
+    pub action: str,
+    pub count: u64,
+    pub sessions: Vec<PtySessionInfo>,
+}
+
+@derive(std.Json)
+priv struct McpSessionKillOut {
+    pub ok: bool,
+    pub action: str,
+    pub session: str,
+    pub killed_pid: i32,
+    pub err_msg: str,
+}
+
+@derive(std.Json)
+priv struct McpSessionOpenOut {
+    pub ok: bool,
+    pub action: str,
+    pub session: str,
+    pub pid: i32,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+@derive(std.Json)
+priv struct McpHostMeta {
+    pub alias: str,
+    pub hostname: str,
+    pub user: str,
+    pub port: u16,
+    pub has_identity_file: bool,
+    pub proxy_jump: str,
+    pub matched: bool,
+}
+
+@derive(std.Json)
+priv struct McpHostsOut {
+    pub ok: bool,
+    pub count: u64,
+    pub hosts: Vec<McpHostMeta>,
+}
+
+@derive(std.Json)
+priv struct McpBypassOut {
+    pub ok: bool,
+    pub bypassed: bool,
+    pub reason: str,
+}
+
+@derive(std.Json)
+priv struct McpToolErrOut {
+    pub ok: bool,
+    pub error: str,
+}
+
+priv fn mcp_jsonrpc_error(id_raw: str, code: i64, message: str) -> str {
+    let safe_msg = redact_secrets_in_text(message)
+    let w = std.json.Writer.with_capacity(192)
+    let res: Result<(), std.json.Bad> = try {
+        w.object { mut o =>
+            o.field_str("jsonrpc", "2.0")
+            o.field_raw("id", id_raw)?
+            o.field_object("error") { mut e =>
+                e.field_i64("code", code)
+                e.field_str("message", safe_msg)
+            }
+        }
+    }
+    if res is .Err(_) {
+        return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"internal json encode error\"}}"
+    }
+    w.finish()
+}
+
+priv fn mcp_jsonrpc_result_raw(id_raw: str, result_raw_json: str) -> str {
+    let w = std.json.Writer.with_capacity(result_raw_json.len() + 64)
+    let res: Result<(), std.json.Bad> = try {
+        w.object { mut o =>
+            o.field_str("jsonrpc", "2.0")
+            o.field_raw("id", id_raw)?
+            o.field_raw("result", result_raw_json)?
+        }
+    }
+    if res is .Err(_) {
+        return mcp_jsonrpc_error(id_raw, -32603, "failed to serialize result")
+    }
+    w.finish()
+}
+
+priv fn mcp_tool_result(id_raw: str, payload_json: str, is_error: bool) -> str {
+    let scrubbed = redact_secrets_in_text(payload_json)
+    let w = std.json.Writer.with_capacity(scrubbed.len() + 128)
+    let res: Result<(), std.json.Bad> = try {
+        w.object { mut o =>
+            o.field_str("jsonrpc", "2.0")
+            o.field_raw("id", id_raw)?
+            o.field_object("result") { mut r =>
+                r.field_array("content") { mut arr =>
+                    arr.object { mut item =>
+                        item.field_str("type", "text")
+                        item.field_str("text", scrubbed)
+                    }
+                }
+                r.field_bool("isError", is_error)
+            }
+        }
+    }
+    if res is .Err(_) {
+        return mcp_jsonrpc_error(id_raw, -32603, "failed to serialize tool result")
+    }
+    w.finish()
+}
+
+priv fn mcp_tools_list_json() -> str {
+    let b = std.bytes.Bytes.with_capacity(2048)
+    b.push_str("{\"tools\":[")
+    b.push_str("{\"name\":\"bssh_exec\",\"description\":\"Execute a command over an authenticated encrypted bssh session (supports mux reuse and optional SSH fallback).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cmd\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"mux_sock\":{\"type\":\"string\"},\"ssh_config\":{\"type\":\"string\"},\"fallback_ssh\":{\"type\":\"boolean\"}},\"required\":[\"addr\"]}},")
+    b.push_str("{\"name\":\"bssh_sync\",\"description\":\"Content-addressed zstd delta sync from local_dir to remote_dir over encrypted bssh with secret fencing.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"local_dir\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"remote_dir\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"delete\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"local_dir\",\"addr\",\"remote_dir\",\"key\"]}},")
+    b.push_str("{\"name\":\"bssh_run\",\"description\":\"Single-flight agent super-command: optional delta sync + remote exec + optional daemon-side lossless-error log filter in one session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cmd\":{\"type\":\"string\"},\"sync_local\":{\"type\":\"string\"},\"sync_remote\":{\"type\":\"string\"},\"sync_delete\":{\"type\":\"boolean\"},\"filter\":{\"type\":\"boolean\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"mux_sock\":{\"type\":\"string\"},\"ssh_config\":{\"type\":\"string\"},\"fallback_ssh\":{\"type\":\"boolean\"}},\"required\":[\"addr\"]}},")
+    b.push_str("{\"name\":\"bssh_sessions\",\"description\":\"Manage persistent daemon-owned PTY sessions (list, open, kill).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"open\",\"kill\"]},\"session\":{\"type\":\"string\"},\"shell\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"rows\":{\"type\":\"integer\"},\"cols\":{\"type\":\"integer\"}},\"required\":[\"addr\",\"key\"]}},")
+    b.push_str("{\"name\":\"bssh_hosts\",\"description\":\"Read-only listing/resolution of host aliases from an OpenSSH config file (never reads private keys).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ssh_config\":{\"type\":\"string\"},\"alias\":{\"type\":\"string\"}}}}")
+    b.push_str("]}")
+    std.text.from_utf8_lossy(b.into_vec())
+}
+
+priv fn parse_argv_from_args(args: std.json.Cursor) -> Vec<str> fails { BsshError } {
+    let argv: Vec<str> = Vec.new()
+    let arr_opt: Option<std.json.Cursor> = try { args.get_field("argv")? } catch { e => fail BsshError.Config { msg: "invalid argv json: ${e.format()}" } }
+    if arr_opt is .Some(arr_cur) {
+        let cur = arr_cur
+        while true {
+            let elem_opt = try { cur.next_elem()? } catch { e => fail BsshError.Config { msg: "invalid argv element: ${e.format()}" } }
+            let .Some(el) = elem_opt else { break }
+            let s = try { el.as_str()? } catch { e => fail BsshError.Config { msg: "argv elements must be strings: ${e.format()}" } }
+            argv.push(s)
+        }
+        if !argv.is_empty() {
+            return argv
+        }
+    }
+    let cmd_opt: Option<str> = try { args.opt_str("cmd")? } catch { e => fail BsshError.Config { msg: "invalid cmd string: ${e.format()}" } }
+    if cmd_opt is .Some(cmd_str) && !cmd_str.is_empty() {
+        return ["/bin/sh", "-c", cmd_str]
+    }
+    fail BsshError.Config { msg: "missing required 'argv' (string array) or 'cmd' (string)" }
+}
+
+priv fn get_opt_str_safe(c: std.json.Cursor, key: str) -> str fails { BsshError } {
+    let opt = try { c.opt_str(key)? } catch { e => fail BsshError.Config { msg: "invalid '$key': ${e.format()}" } }
+    opt ?? ""
+}
+
+priv fn get_opt_u64_safe(c: std.json.Cursor, key: str) -> u64 fails { BsshError } {
+    let opt = try { c.opt_u64(key)? } catch { e => fail BsshError.Config { msg: "invalid '$key': ${e.format()}" } }
+    opt ?? 0u64
+}
+
+priv fn get_opt_bool_safe(c: std.json.Cursor, key: str) -> bool fails { BsshError } {
+    let opt = try { c.opt_bool(key)? } catch { e => fail BsshError.Config { msg: "invalid '$key': ${e.format()}" } }
+    opt ?? false
+}
+
+priv fn handle_tool_call(
+    id_raw: str,
+    tool_name: str,
+    args: std.json.Cursor,
+    cfg: McpConfig,
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    // Honor BSSH_OFF=1 cleanly across all MCP tool calls (0 daemon connections, 0 crashes!)
+    let ks: Result<(), BsshError> = try { check_killswitch()? }
+    if ks is .Err(BsshError.Bypassed { reason }) {
+        let j = std.json.encode(McpBypassOut { ok: false, bypassed: true, reason })
+        return mcp_tool_result(id_raw, j, false)
+    }
+
+    if tool_name == "bssh_hosts" {
+        let res: Result<str, BsshError> = try {
+            let explicit_cfg = get_opt_str_safe(args, "ssh_config")?
+            let cfg_path = if !explicit_cfg.is_empty() { explicit_cfg } else { cfg.ssh_config.clone() }
+            let alias = get_opt_str_safe(args, "alias")?
+            let ssh_cfg = load_ssh_config_readonly(cfg_path)?
+            let metas: Vec<McpHostMeta> = Vec.new()
+            if !alias.is_empty() {
+                let h = resolve_ssh_host(ssh_cfg, alias)
+                metas.push(McpHostMeta {
+                    alias: h.alias,
+                    hostname: h.hostname,
+                    user: h.user,
+                    port: h.port,
+                    has_identity_file: !h.identity_file.is_empty(),
+                    proxy_jump: h.proxy_jump,
+                    matched: h.matched,
+                })
+            } else {
+                let all = list_ssh_hosts(ssh_cfg)
+                for h in all {
+                    metas.push(McpHostMeta {
+                        alias: h.alias,
+                        hostname: h.hostname,
+                        user: h.user,
+                        port: h.port,
+                        has_identity_file: !h.identity_file.is_empty(),
+                        proxy_jump: h.proxy_jump,
+                        matched: h.matched,
+                    })
+                }
+            }
+            let cnt = metas.len()
+            std.json.encode(McpHostsOut { ok: true, count: cnt, hosts: move metas })
+        }
+        return match res {
+            .Ok(j) => mcp_tool_result(id_raw, j, false),
+            .Err(e) => mcp_tool_result(id_raw, std.json.encode(McpToolErrOut { ok: false, error: "$e" }), true),
+        }
+    }
+
+    if tool_name == "bssh_exec" {
+        let res: Result<str, BsshError> = try {
+            let addr = get_opt_str_safe(args, "addr")?
+            if addr.is_empty() {
+                fail BsshError.Config { msg: "bssh_exec requires 'addr'" }
+            }
+            let key = get_opt_str_safe(args, "key")?
+            let cwd = get_opt_str_safe(args, "cwd")?
+            let timeout_ms = get_opt_u64_safe(args, "timeout_ms")?
+            let mux_sock = get_opt_str_safe(args, "mux_sock")?
+            let ssh_cfg_arg = get_opt_str_safe(args, "ssh_config")?
+            let fallback_ssh = get_opt_bool_safe(args, "fallback_ssh")?
+            let argv = parse_argv_from_args(args)?
+
+            if fallback_ssh {
+                let eff_cfg = if !ssh_cfg_arg.is_empty() { ssh_cfg_arg } else { cfg.ssh_config.clone() }
+                let fb = run_ssh_fallback_exec(
+                    SshFallbackRequest {
+                        target: addr,
+                        ssh_config_path: eff_cfg,
+                        key_override: key,
+                        cwd,
+                        timeout_ms,
+                        mux_dir: cfg.mux_dir.clone(),
+                    },
+                    argv,
+                )?
+                std.json.encode(McpExecOut {
+                    ok: fb.exit_code == 0u8 && !fb.timed_out,
+                    exit_code: fb.exit_code,
+                    timed_out: fb.timed_out,
+                    stdout: redact_secrets_in_text(std.text.from_utf8_lossy(fb.stdout)),
+                    stderr: redact_secrets_in_text(std.text.from_utf8_lossy(fb.stderr)),
+                    remote_elapsed_us: 0,
+                    total_elapsed_us: 0,
+                    err_msg: fb.err_msg,
+                })
+            } else {
+                if key.is_empty() {
+                    fail BsshError.Config { msg: "bssh_exec requires 'key'" }
+                }
+                let er = run_exec_command(addr, key, mux_sock, ExecReq { cwd, timeout_ms, argv }, false)?
+                std.json.encode(McpExecOut {
+                    ok: er.exit_code == 0u8 && !er.timed_out,
+                    exit_code: er.exit_code,
+                    timed_out: er.timed_out,
+                    stdout: redact_secrets_in_text(std.text.from_utf8_lossy(er.stdout)),
+                    stderr: redact_secrets_in_text(std.text.from_utf8_lossy(er.stderr)),
+                    remote_elapsed_us: er.remote_elapsed_us,
+                    total_elapsed_us: er.total_elapsed_us,
+                    err_msg: er.err_msg,
+                })
+            }
+        }
+        return match res {
+            .Ok(j) => mcp_tool_result(id_raw, j, false),
+            .Err(BsshError.Bypassed { reason }) => mcp_tool_result(id_raw, std.json.encode(McpBypassOut { ok: false, bypassed: true, reason }), false),
+            .Err(e) => mcp_tool_result(id_raw, std.json.encode(McpToolErrOut { ok: false, error: "$e" }), true),
+        }
+    }
+
+    if tool_name == "bssh_sync" {
+        let res: Result<str, BsshError> = try {
+            let local_dir = get_opt_str_safe(args, "local_dir")?
+            let addr = get_opt_str_safe(args, "addr")?
+            let remote_dir = get_opt_str_safe(args, "remote_dir")?
+            let key = get_opt_str_safe(args, "key")?
+            let delete_extra = get_opt_bool_safe(args, "delete")?
+            let dry_run = get_opt_bool_safe(args, "dry_run")?
+            if local_dir.is_empty() || addr.is_empty() || remote_dir.is_empty() || key.is_empty() {
+                fail BsshError.Config { msg: "bssh_sync requires 'local_dir', 'addr', 'remote_dir', and 'key'" }
+            }
+            let target_spec = "${addr}:${remote_dir}"
+            let sr = run_sync_command(local_dir, target_spec, key, SyncOptions { delete_extra, dry_run })?
+            std.json.encode(McpSyncOut {
+                ok: true,
+                files_scanned: sr.files_scanned,
+                files_transferred: sr.files_transferred,
+                files_skipped: sr.files_skipped,
+                files_deleted: sr.files_deleted,
+                secret_fenced: sr.secret_fenced,
+                bytes_raw: sr.bytes_raw,
+                bytes_transferred: sr.bytes_transferred,
+                bytes_saved: sr.bytes_saved,
+                elapsed_ms: sr.elapsed_ms,
+            })
+        }
+        return match res {
+            .Ok(j) => mcp_tool_result(id_raw, j, false),
+            .Err(BsshError.Bypassed { reason }) => mcp_tool_result(id_raw, std.json.encode(McpBypassOut { ok: false, bypassed: true, reason }), false),
+            .Err(e) => mcp_tool_result(id_raw, std.json.encode(McpToolErrOut { ok: false, error: "$e" }), true),
+        }
+    }
+
+    if tool_name == "bssh_run" {
+        let res: Result<str, BsshError> = try {
+            let addr = get_opt_str_safe(args, "addr")?
+            let key = get_opt_str_safe(args, "key")?
+            let sync_local = get_opt_str_safe(args, "sync_local")?
+            let sync_remote = get_opt_str_safe(args, "sync_remote")?
+            let sync_delete = get_opt_bool_safe(args, "sync_delete")?
+            let filter = get_opt_bool_safe(args, "filter")?
+            let cwd = get_opt_str_safe(args, "cwd")?
+            let timeout_ms = get_opt_u64_safe(args, "timeout_ms")?
+            let mux_sock = get_opt_str_safe(args, "mux_sock")?
+            let ssh_cfg_arg = get_opt_str_safe(args, "ssh_config")?
+            let fallback_ssh = get_opt_bool_safe(args, "fallback_ssh")?
+            let argv = parse_argv_from_args(args)?
+            if addr.is_empty() {
+                fail BsshError.Config { msg: "bssh_run requires 'addr'" }
+            }
+            if !fallback_ssh && key.is_empty() {
+                fail BsshError.Config { msg: "bssh_run requires 'key'" }
+            }
+            let eff_cfg = if !ssh_cfg_arg.is_empty() { ssh_cfg_arg } else { cfg.ssh_config.clone() }
+            let r = run_single_flight(
+                addr,
+                key,
+                RunOptions {
+                    sync_local,
+                    sync_remote,
+                    sync_delete,
+                    filter,
+                    cwd,
+                    timeout_ms,
+                    mux_sock,
+                    ssh_config: eff_cfg,
+                    fallback_ssh,
+                },
+                argv,
+                false,
+            )?
+            std.json.encode(McpRunOut {
+                ok: r.exit_code == 0u8 && !r.timed_out,
+                exit_code: r.exit_code,
+                timed_out: r.timed_out,
+                filtered: r.filtered,
+                used_ssh_fallback: r.used_ssh_fallback,
+                stdout: redact_secrets_in_text(std.text.from_utf8_lossy(r.stdout)),
+                stderr: redact_secrets_in_text(std.text.from_utf8_lossy(r.stderr)),
+                bytes_raw: r.bytes_raw,
+                bytes_wire: r.bytes_wire,
+                bytes_saved_pct: r.bytes_saved_pct,
+                lines_raw: r.lines_raw,
+                lines_kept: r.lines_kept,
+                error_lines: r.error_lines,
+                raw_log_path: r.raw_log_path,
+                sync_performed: r.sync_performed,
+                sync_files_transferred: r.sync_files_transferred,
+                sync_files_skipped: r.sync_files_skipped,
+                sync_ms: r.sync_ms,
+                exec_ms: r.exec_ms,
+                total_ms: r.total_ms,
+                err_msg: r.err_msg,
+            })
+        }
+        return match res {
+            .Ok(j) => mcp_tool_result(id_raw, j, false),
+            .Err(BsshError.Bypassed { reason }) => mcp_tool_result(id_raw, std.json.encode(McpBypassOut { ok: false, bypassed: true, reason }), false),
+            .Err(e) => mcp_tool_result(id_raw, std.json.encode(McpToolErrOut { ok: false, error: "$e" }), true),
+        }
+    }
+
+    if tool_name == "bssh_sessions" {
+        let res: Result<str, BsshError> = try {
+            let addr = get_opt_str_safe(args, "addr")?
+            let key = get_opt_str_safe(args, "key")?
+            let action_raw = get_opt_str_safe(args, "action")?
+            let action = if action_raw.is_empty() { "list" } else { action_raw }
+            if addr.is_empty() || key.is_empty() {
+                fail BsshError.Config { msg: "bssh_sessions requires 'addr' and 'key'" }
+            }
+            if action == "list" {
+                let sessions = run_pty_list_command(addr, key)?
+                let cnt = sessions.len()
+                std.json.encode(McpSessionsListOut { ok: true, action: "list", count: cnt, sessions: move sessions })
+            } else if action == "kill" {
+                let sname = get_opt_str_safe(args, "session")?
+                if sname.is_empty() {
+                    fail BsshError.Config { msg: "bssh_sessions action='kill' requires 'session'" }
+                }
+                let kr = run_pty_kill_command(addr, key, sname)?
+                std.json.encode(McpSessionKillOut {
+                    ok: kr.ok,
+                    action: "kill",
+                    session: sname,
+                    killed_pid: kr.killed_pid,
+                    err_msg: kr.err_msg,
+                })
+            } else if action == "open" {
+                let sname = get_opt_str_safe(args, "session")?
+                let shell = get_opt_str_safe(args, "shell")?
+                let cwd = get_opt_str_safe(args, "cwd")?
+                let rows_u = get_opt_u64_safe(args, "rows")?
+                let cols_u = get_opt_u64_safe(args, "cols")?
+                let rows = if rows_u == 0 { 24u16 } else { std.num.min(rows_u, 500u64).to_u16() }
+                let cols = if cols_u == 0 { 80u16 } else { std.num.min(cols_u, 500u64).to_u16() }
+                let kp = load_ed25519_keypair(key)?
+                let sess = PtyClientSession.open(
+                    addr,
+                    kp,
+                    PtyOpenReq {
+                        name: sname,
+                        shell,
+                        cwd,
+                        rows,
+                        cols,
+                        attach_if_exists: true,
+                    },
+                )?
+                let out_name = sess.name.clone()
+                let out_pid = sess.pid
+                let out_rows = sess.rows
+                let out_cols = sess.cols
+                PtyClientSession.detach_and_close(move sess)
+                std.json.encode(McpSessionOpenOut {
+                    ok: true,
+                    action: "open",
+                    session: out_name,
+                    pid: out_pid,
+                    rows: out_rows,
+                    cols: out_cols,
+                })
+            } else {
+                fail BsshError.Config { msg: "unknown bssh_sessions action '$action' (expected list, open, or kill)" }
+            }
+        }
+        return match res {
+            .Ok(j) => mcp_tool_result(id_raw, j, false),
+            .Err(BsshError.Bypassed { reason }) => mcp_tool_result(id_raw, std.json.encode(McpBypassOut { ok: false, bypassed: true, reason }), false),
+            .Err(e) => mcp_tool_result(id_raw, std.json.encode(McpToolErrOut { ok: false, error: "$e" }), true),
+        }
+    }
+
+    mcp_jsonrpc_error(id_raw, -32602, "unknown tool: $tool_name")
+}
+
+/// Processes a single JSON-RPC 2.0 message string and returns an optional response JSON string.
+/// Notifications (messages without `id`) return `.None`. Malformed JSON returns a `-32700` Parse Error.
+pub fn mcp_handle_message(
+    raw_json: str,
+    cfg: McpConfig,
+) -> Option<str> needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    let kind_res: Result<std.json.Kind, std.json.Bad> = try { cur.kind()? }
+    let .Ok(k) = kind_res else {
+        return .Some(mcp_jsonrpc_error("null", -32700, "parse error: malformed JSON"))
+    }
+    if !(k is .Object) {
+        return .Some(mcp_jsonrpc_error("null", -32600, "invalid request: expected JSON object"))
+    }
+
+    // Extract raw JSON `id` (if omitted -> notification)
+    let id_opt_res: Result<Option<std.json.Cursor>, std.json.Bad> = try { cur.get_field("id")? }
+    let .Ok(id_opt) = id_opt_res else {
+        return .Some(mcp_jsonrpc_error("null", -32700, "parse error reading id"))
+    }
+    let has_id = id_opt.is_some()
+    let id_raw = if id_opt is .Some(id_cur) {
+        match (try { id_cur.raw()? }) {
+            .Ok(raw_bytes) => std.text.from_utf8_lossy(raw_bytes),
+            .Err(_) => "null",
+        }
+    } else {
+        "null"
+    }
+
+    let method_res: Result<Option<str>, std.json.Bad> = try { cur.opt_str("method")? }
+    let .Ok(method_opt) = method_res else {
+        return .Some(mcp_jsonrpc_error(id_raw, -32700, "parse error reading method"))
+    }
+    let .Some(method) = method_opt else {
+        if !has_id {
+            return .None
+        }
+        return .Some(mcp_jsonrpc_error(id_raw, -32600, "invalid request: missing method"))
+    }
+
+    // Notifications produce no response
+    if !has_id || method.starts_with("notifications/") {
+        return .None
+    }
+
+    if method == "initialize" {
+        let init_res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bssh\",\"version\":\"0.1.0\"}}"
+        return .Some(mcp_jsonrpc_result_raw(id_raw, init_res))
+    }
+    if method == "ping" {
+        return .Some(mcp_jsonrpc_result_raw(id_raw, "{}"))
+    }
+    if method == "tools/list" {
+        return .Some(mcp_jsonrpc_result_raw(id_raw, mcp_tools_list_json()))
+    }
+    if method == "tools/call" {
+        let params_res: Result<Option<std.json.Cursor>, std.json.Bad> = try { cur.get_field("params")? }
+        let .Ok(params_opt) = params_res else {
+            return .Some(mcp_jsonrpc_error(id_raw, -32602, "invalid params"))
+        }
+        let .Some(params) = params_opt else {
+            return .Some(mcp_jsonrpc_error(id_raw, -32602, "missing params object"))
+        }
+        let name_res: Result<Option<str>, std.json.Bad> = try { params.opt_str("name")? }
+        let .Ok(name_opt) = name_res else {
+            return .Some(mcp_jsonrpc_error(id_raw, -32602, "invalid tool name"))
+        }
+        let .Some(tool_name) = name_opt else {
+            return .Some(mcp_jsonrpc_error(id_raw, -32602, "missing tool name"))
+        }
+        let args_res: Result<Option<std.json.Cursor>, std.json.Bad> = try { params.get_field("arguments")? }
+        let args_cur = match args_res {
+            .Ok(.Some(ac)) => ac,
+            _ => std.json.Cursor.new("{}"),
+        }
+        return .Some(handle_tool_call(id_raw, tool_name, args_cur, cfg))
+    }
+
+    .Some(mcp_jsonrpc_error(id_raw, -32601, "method not found: $method"))
+}
+
+// --- Dual-Framing Transport (Newline-Delimited JSON + Content-Length Framing) ---
+
+priv fn starts_with_ci(buf: [u8], prefix_lower: str) -> bool {
+    let plen = prefix_lower.len()
+    if buf.len() < plen {
+        return false
+    }
+    for i in 0..plen {
+        let b = buf[i]
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lb != prefix_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_subslice(buf: [u8], needle: [u8]) -> Option<u64> {
+    if needle.is_empty() || needle.len() > buf.len() {
+        return .None
+    }
+    let limit = buf.len() - needle.len() + 1
+    for i in 0..limit {
+        let ok = for j in 0..needle.len() {
+            if buf[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_content_length_headers(header_bytes: [u8]) -> Option<u64> {
+    let text = std.text.from_utf8_lossy(header_bytes)
+    let lines = text.lines()
+    for line in lines {
+        let t = line.trim()
+        if starts_with_ci(t, "content-length:") {
+            let rest = t[15..t.len()].trim()
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(rest)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if parsed is .Some(n) && n <= MCP_MAX_MESSAGE_BYTES {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+/// Pops one framed message `(is_content_length, body_str)` from `buf` if complete.
+/// Returns `.None` when more bytes are needed (unless `eof` is true for trailing newline-delimited input).
+pub fn pop_mcp_frame(mut buf: std.bytes.Bytes, eof: bool) -> Option<(bool, str)> {
+    // Trim leading whitespace/blank lines
+    while !buf.is_empty() {
+        let b = buf.view_of()[0]
+        if b == 10u8 || b == 13u8 || b == 32u8 || b == 9u8 {
+            buf.consume(1)
+        } else {
+            break
+        }
+    }
+    if buf.is_empty() {
+        return .None
+    }
+
+    if starts_with_ci(buf.view_of(), "content-length:") {
+        let sep_len: u64 = 4
+        let sep_opt = find_subslice(buf.view_of(), "\r\n\r\n")
+        let hdr_end = if sep_opt is .Some(idx) {
+            idx
+        } else {
+            sep_len = 2
+            let lf_opt = find_subslice(buf.view_of(), "\n\n")
+            let .Some(idx2) = lf_opt else { return .None }
+            idx2
+        }
+        let body_start = hdr_end + sep_len
+        let cl_opt = parse_content_length_headers(buf.view_range(0, hdr_end))
+        let .Some(cl) = cl_opt else {
+            // Drop malformed header block and continue safely
+            buf.consume(body_start)
+            return .Some((true, "{invalid-header"))
+        }
+        if buf.len() < body_start + cl {
+            return .None
+        }
+        let body = std.text.from_utf8_lossy(buf.view_range(body_start, body_start + cl))
+        buf.consume(body_start + cl)
+        return .Some((true, body))
+    }
+
+    // Newline-delimited JSON
+    let nl_opt = find_subslice(buf.view_of(), "\n")
+    if nl_opt is .Some(idx) {
+        let line = std.text.from_utf8_lossy(buf.view_range(0, idx))
+        buf.consume(idx + 1)
+        return .Some((false, line))
+    }
+    if eof {
+        let rest = std.text.from_utf8_lossy(buf.view_of())
+        buf.clear()
+        return .Some((false, rest))
+    }
+    .None
+}
+
+pub fn format_mcp_response(resp_json: str, use_content_length: bool) -> str {
+    if use_content_length {
+        "Content-Length: ${resp_json.len()}\r\n\r\n$resp_json"
+    } else {
+        "$resp_json\n"
+    }
+}
+
+/// Pure in-memory stream processor for testing both newline-delimited and Content-Length MCP streams end-to-end.
+pub fn mcp_process_stream_bytes(
+    input: [u8],
+    cfg: McpConfig,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let rbuf = std.bytes.Bytes.with_capacity(input.len())
+    rbuf.push_bytes(input)
+    let out = std.bytes.Bytes.with_capacity(1024)
+    while true {
+        let .Some(frame) = pop_mcp_frame(mut rbuf, true) else { break }
+        let is_cl = frame.0
+        let body = frame.1
+        if mcp_handle_message(body, cfg) is .Some(resp) {
+            out.push_str(format_mcp_response(resp, is_cl))
+        }
+    }
+    out.into_vec()
+}
+
+/// Runs the live stdio JSON-RPC 2.0 MCP server (`bssh mcp`).
+pub fn run_mcp_stdio(cfg: McpConfig) needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+    let rbuf = std.bytes.Bytes.with_capacity(8192)
+    while true {
+        // Process all complete buffered frames first
+        while true {
+            let .Some(frame) = pop_mcp_frame(mut rbuf, false) else { break }
+            if mcp_handle_message(frame.1, cfg) is .Some(resp) {
+                let wire = format_mcp_response(resp, frame.0)
+                try { std.sys.Stdio.write_out(wire)? } catch { e => fail io_err(e) }
+            }
+        }
+        let n = try { std.sys.Stdio.read_in(mut rbuf)? } catch { e => fail io_err(e) }
+        if n == 0 {
+            // Drain any final trailing line without newline
+            while true {
+                let .Some(frame) = pop_mcp_frame(mut rbuf, true) else { break }
+                if mcp_handle_message(frame.1, cfg) is .Some(resp) {
+                    let wire = format_mcp_response(resp, frame.0)
+                    try { std.sys.Stdio.write_out(wire)? } catch { e => fail io_err(e) }
+                }
+            }
+            break
+        }
+    }
+}

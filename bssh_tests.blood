@@ -260,7 +260,7 @@ test "real_ssh_keygen_ed25519_interop" {
 }
 
 test "live_loopback_mux_agent_reuses_single_encrypted_connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
         let tmp = std.r#test.TempDir.with_prefix("bssh_mux_test_")?
         let root = tmp.path().clone()
         defer {
@@ -370,11 +370,156 @@ test "live_loopback_mux_agent_reuses_single_encrypted_connection" {
     }
 }
 
-test "full_torture_suite_passes_100_percent" {
+test "remote_filter_lossless_error_compression_and_secret_redaction" {
+    let raw = std.bytes.Bytes.with_capacity(65536)
+    raw.push_str("starting test suite\n")
+    for i in 0..800u64 {
+        if i == 250 {
+            raw.push_str("ERROR: assertion failed in test_auth_token\n")
+        } else if i == 550 {
+            raw.push_str("Traceback (most recent call last):\n")
+            raw.push_str("ValueError: invalid handshake length\n")
+        } else {
+            raw.push_str("test case $i ... ok (0 errors, 0 failed)\n")
+        }
+    }
+    raw.push_str("done: 2 failed\n")
+    let st = filter_log_lossless(raw)
+    assert st.bytes_raw > 25_000
+    assert st.bytes_wire * 10 < st.bytes_raw
+    assert st.error_lines >= 3
+    let kept = std.text.from_utf8_lossy(st.filtered)
+    assert kept.contains("ERROR: assertion failed in test_auth_token")
+    assert kept.contains("Traceback (most recent call last):")
+    assert kept.contains("ValueError: invalid handshake length")
+    assert kept.contains("bssh-filter: collapsed")
+
+    let sensitive = "NORMAL=ok\nDB_PASSWORD=hunter2\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc\n-----BEGIN OPENSSH PRIVATE KEY-----\nSUPERSECRETBODY\n-----END OPENSSH PRIVATE KEY-----\nafter\n"
+    let redacted = redact_secrets_in_text(sensitive)
+    assert !redacted.contains("hunter2")
+    assert !redacted.contains("eyJhbGciOiJIUzI1NiJ9")
+    assert !redacted.contains("SUPERSECRETBODY")
+    assert redacted.contains("DB_PASSWORD=[REDACTED]")
+    assert redacted.contains("Bearer [REDACTED]")
+    assert redacted.contains("[REDACTED-PRIVATE-KEY]")
+    assert redacted.contains("NORMAL=ok")
+}
+
+test "scrollback_ring_buffer_bounded_wraparound" {
+    let ring = ScrollbackRing.new(10)
+    ring.push("abcd")
+    assert ring.len() == 4
+    assert std.bytes.eq(ring.snapshot(), "abcd")
+
+    ring.push("efghij")
+    assert ring.len() == 10
+    assert std.bytes.eq(ring.snapshot(), "abcdefghij")
+
+    // Overflow wraps around keeping exact last 10 bytes
+    ring.push("1234")
+    assert ring.len() == 10
+    assert std.bytes.eq(ring.snapshot(), "efghij1234")
+
+    // Push larger than capacity keeps exact tail
+    ring.push("0123456789XYZ")
+    assert ring.len() == 10
+    assert std.bytes.eq(ring.snapshot(), "3456789XYZ")
+}
+
+test "pty_wire_codecs_roundtrip" {
+    let oreq = PtyOpenReq {
+        name: "dev-1",
+        shell: "/bin/sh",
+        cwd: "/tmp",
+        rows: 32u16,
+        cols: 120u16,
+        attach_if_exists: true,
+    }
+    let odec = decode_pty_open_req(encode_pty_open_req(oreq))?
+    assert odec.name == "dev-1"
+    assert odec.rows == 32u16
+    assert odec.cols == 120u16
+    assert odec.attach_if_exists
+
+    let rz = decode_pty_resize(encode_pty_resize(PtyResize { rows: 40u16, cols: 140u16 }))?
+    assert rz.rows == 40u16
+    assert rz.cols == 140u16
+
+    let lresp = PtyListResp {
+        sessions: [
+            PtySessionInfo {
+                name: "s-1",
+                pid: 4242,
+                rows: 24u16,
+                cols: 80u16,
+                alive: true,
+                exit_code: 0u8,
+                attached_clients: 1,
+                scrollback_bytes: 512,
+                age_s: 9,
+            },
+        ],
+    }
+    let ldec = decode_pty_list_resp(encode_pty_list_resp(lresp))?
+    assert ldec.sessions.len() == 1
+    assert ldec.sessions[0].name == "s-1"
+    assert ldec.sessions[0].pid == 4242
+}
+
+test "ssh_config_parser_and_controlmaster_args" {
+    let text = "Host web-* !web-canary\n  User ops\n  Port 2200\n  IdentityFile ~/id_ops\nHost web-canary\n  HostName 192.0.2.10\n  User canary\nHost *\n  ControlMaster auto\n  ControlPersist 120\n"
+    let cfg = parse_ssh_config(text)
+    let w1 = resolve_ssh_host_with_home(cfg, "web-01", "/home/alice")
+    assert w1.user == "ops"
+    assert w1.port == 2200u16
+    assert w1.identity_file == "/home/alice/id_ops"
+    assert w1.control_master == "auto"
+    assert w1.control_persist == "120"
+
+    let canary = resolve_ssh_host_with_home(cfg, "web-canary", "/home/alice")
+    assert canary.hostname == "192.0.2.10"
+    assert canary.user == "canary"
+    assert canary.port == 22u16
+
+    let args = build_ssh_fallback_args(
+        canary,
+        SshFallbackRequest {
+            target: "web-canary",
+            ssh_config_path: "",
+            key_override: "",
+            cwd: "/app",
+            timeout_ms: 0,
+            mux_dir: "/tmp/mux",
+        },
+        ["ls", "-la"],
+    )
+    let joined = std.text.join(args, " ")
+    assert joined.contains("ControlMaster=auto")
+    assert joined.contains("ControlPersist=120")
+    assert joined.contains("canary@192.0.2.10")
+}
+
+test "mcp_dual_framing_and_error_recovery" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg = McpConfig { ssh_config: "", mux_dir: "" }
+        let p = "{\"jsonrpc\":\"2.0\",\"id\":\"req-1\",\"method\":\"ping\"}"
+        let cl = "Content-Length: ${p.len()}\r\n\r\n$p"
+        let out_cl = std.text.from_utf8_lossy(mcp_process_stream_bytes(cl, cfg))
+        assert out_cl.starts_with("Content-Length:")
+        assert out_cl.contains("\"id\":\"req-1\"")
+
+        let bad_then_ok = "{broken\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n"
+        let out_nl = std.text.from_utf8_lossy(mcp_process_stream_bytes(bad_then_ok, cfg))
+        assert out_nl.contains("-32700")
+        assert out_nl.contains("\"id\":2")
+    }
+}
+
+test "full_torture_suite_passes_100_percent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
         let rep = run_torture_suite()?
         assert rep.ok
-        assert rep.passed == 5
-        assert rep.total == 5
+        assert rep.passed == 9
+        assert rep.total == 9
     }
 }

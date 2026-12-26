@@ -46,8 +46,10 @@ pub fn send_encrypted_locked(
 
 priv enum StreamWork {
     Exec { stream_id: u32, payload: Vec<u8> },
+    FilteredExec { stream_id: u32, payload: Vec<u8> },
     SyncManifest { stream_id: u32, flags: u16, payload: Vec<u8> },
     SyncBundle { stream_id: u32, flags: u16, payload: Vec<u8> },
+    PtyForward { stream_id: u32, ch: std.sync.Channel<PtyEvent> },
 }
 
 priv fn exit_to_u8(ex: std.sys.Exit) -> u8 {
@@ -76,7 +78,7 @@ priv fn send_chunks_locked(
     }
 }
 
-priv fn send_best_effort(
+pub fn send_best_effort(
     fd: std.os.Fd,
     tx_lock: view Mutex<CipherState>,
     frame_type: u8,
@@ -92,7 +94,7 @@ priv fn send_best_effort(
     }
 }
 
-priv fn send_chunks_best_effort(
+pub fn send_chunks_best_effort(
     fd: std.os.Fd,
     tx_lock: view Mutex<CipherState>,
     frame_type: u8,
@@ -306,14 +308,115 @@ priv fn run_sync_bundle_work(
     let _ = send_best_effort(fd, tx_lock, FT_SYNC_BUNDLE_RESP, 0u16, stream_id, wire)
 }
 
+priv fn drop_stream_work(move item: StreamWork) {
+    match move item {
+        .Exec { .. } => (),
+        .FilteredExec { .. } => (),
+        .SyncManifest { .. } => (),
+        .SyncBundle { .. } => (),
+        .PtyForward { ch, .. } => std.sync.Channel.release(move ch),
+    }
+}
+
+priv fn send_stream_work(work_ch: std.sync.Channel<StreamWork>, move item: StreamWork) {
+    match work_ch.try_send(move item) {
+        .Ok(_) => (),
+        .Err(.Full { item: dropped }) => drop_stream_work(move dropped),
+        .Err(.Closed { item: dropped }) => drop_stream_work(move dropped),
+    }
+}
+
+priv struct AttachedPtyEntry {
+    stream_id: u32,
+    session_name: str,
+    sub_id: u64,
+}
+
+priv fn forward_pty_events(
+    fd: std.os.Fd,
+    tx_lock: view Mutex<CipherState>,
+    stream_id: u32,
+    move ch: std.sync.Channel<PtyEvent>,
+    last_activity_ns: Atomic<u64>,
+) needs { std.sys.Net } {
+    defer std.sync.Channel.release(move ch)
+    while true {
+        let ev_res: Result<PtyEvent, std.sync.ChannelClosed> = try { ch.recv()? }
+        let .Ok(ev) = ev_res else { break }
+        last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
+        match move ev {
+            .Data { bytes } => {
+                if !send_chunks_best_effort(fd, tx_lock, FT_PTY_DATA, stream_id, bytes) {
+                    break
+                }
+            }
+            .Exited { code } => {
+                let p: [u8; 1] = [code]
+                let _ = send_best_effort(fd, tx_lock, FT_PTY_EXIT, 0u16, stream_id, p)
+                break
+            }
+            .Killed => {
+                let p: [u8; 1] = [137u8]
+                let _ = send_best_effort(fd, tx_lock, FT_PTY_EXIT, 0u16, stream_id, p)
+                break
+            }
+        }
+    }
+}
+
+priv fn find_attached_pty_name(attached: [AttachedPtyEntry], stream_id: u32) -> Option<str> {
+    for e in attached {
+        if e.stream_id == stream_id {
+            return .Some(e.session_name.clone())
+        }
+    }
+    .None
+}
+
+priv fn detach_attached_pty_stream(
+    pty_mgr: view Mutex<PtyManager>,
+    mut attached: Vec<AttachedPtyEntry>,
+    stream_id: u32,
+) {
+    let found: Option<u64> = .None
+    for i in 0..attached.len() {
+        if attached[i].stream_id == stream_id {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        if (try { attached.pop()? }) is .Ok(last) {
+            let removed = if idx < attached.len() {
+                std.mem.replace(mut attached[idx], move last)
+            } else {
+                move last
+            }
+            pty_mgr_detach(pty_mgr, removed.session_name, removed.sub_id)
+        }
+    }
+}
+
+priv fn detach_all_attached_ptys(
+    pty_mgr: view Mutex<PtyManager>,
+    mut attached: Vec<AttachedPtyEntry>,
+) {
+    while !attached.is_empty() {
+        if (try { attached.pop()? }) is .Ok(e) {
+            pty_mgr_detach(pty_mgr, e.session_name, e.sub_id)
+        }
+    }
+}
+
 /// Handles one client TCP connection from initial Ed25519+X25519 handshake through multiplexed streams.
 pub fn handle_daemon_connection(
     move fd: std.os.Fd,
     auth_keys: [AuthorizedKey],
     replay: view Mutex<ReplayCache>,
+    pty_mgr: view Mutex<PtyManager>,
     last_activity_ns: Atomic<u64>,
     conn_count: Atomic<u64>,
-) needs { std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } {
     defer std.sys.Net.close_quiet(move fd)
     let nb_ok = try {
         std.sys.Net.set_nonblocking(fd, false)?
@@ -340,6 +443,7 @@ pub fn handle_daemon_connection(
 
     // Fixed stream worker pool per authenticated connection: zero unbounded Task growth & 12x parallel multiplexing!
     let work_ch = std.sync.Channel.new<StreamWork>(0)
+    let attached_ptys: Vec<AttachedPtyEntry> = Vec.new()
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(STREAM_WORK_WORKERS)
         for _ in 0..STREAM_WORK_WORKERS {
@@ -348,15 +452,21 @@ pub fn handle_daemon_connection(
                     let item_res: Result<StreamWork, std.sync.ChannelClosed> = try { work_ch.recv()? }
                     let .Ok(item) = item_res else { break }
                     last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
-                    match item {
+                    match move item {
                         .Exec { stream_id, payload } => {
                             execute_stream_request(fd, tx_lock, stream_id, payload)
+                        }
+                        .FilteredExec { stream_id, payload } => {
+                            execute_filtered_stream_request(fd, tx_lock, stream_id, payload)
                         }
                         .SyncManifest { stream_id, flags, payload } => {
                             run_sync_manifest_work(fd, tx_lock, stream_id, flags, payload)
                         }
                         .SyncBundle { stream_id, flags, payload } => {
                             run_sync_bundle_work(fd, tx_lock, stream_id, flags, payload)
+                        }
+                        .PtyForward { stream_id, ch } => {
+                            forward_pty_events(fd, tx_lock, stream_id, move ch, last_activity_ns)
                         }
                     }
                     last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
@@ -386,31 +496,131 @@ pub fn handle_daemon_connection(
                     break
                 }
             } else if ftype == FT_EXEC_REQ {
-                let _ = work_ch.try_send(StreamWork.Exec { stream_id: sid, payload: move frame.payload })
+                send_stream_work(work_ch, StreamWork.Exec { stream_id: sid, payload: move frame.payload })
+            } else if ftype == FT_EXEC_FILTERED_REQ {
+                send_stream_work(work_ch, StreamWork.FilteredExec { stream_id: sid, payload: move frame.payload })
             } else if ftype == FT_SYNC_MANIFEST_REQ {
-                let _ = work_ch.try_send(StreamWork.SyncManifest {
+                send_stream_work(work_ch, StreamWork.SyncManifest {
                     stream_id: sid,
                     flags: frame.flags,
                     payload: move frame.payload,
                 })
             } else if ftype == FT_SYNC_BUNDLE_REQ {
-                let _ = work_ch.try_send(StreamWork.SyncBundle {
+                send_stream_work(work_ch, StreamWork.SyncBundle {
                     stream_id: sid,
                     flags: frame.flags,
                     payload: move frame.payload,
                 })
+            } else if ftype == FT_PTY_OPEN_REQ {
+                let req_res: Result<PtyOpenReq, BsshError> = try { decode_pty_open_req(frame.payload)? }
+                match req_res {
+                    .Ok(req) => {
+                        let (resp, handle_opt) = pty_mgr_open_or_attach(pty_mgr, req)
+                        let _ = send_best_effort(fd, tx_lock, FT_PTY_OPEN_RESP, 0u16, sid, encode_pty_open_resp(resp))
+                        match move handle_opt {
+                            .Some(h) => {
+                                let PtyAttachHandle { session_name, sub_id, ch, replay: rep } = move h
+                                if !rep.is_empty() {
+                                    let _ = send_chunks_best_effort(fd, tx_lock, FT_PTY_DATA, sid, rep)
+                                }
+                                attached_ptys.push(AttachedPtyEntry { stream_id: sid, session_name, sub_id })
+                                match work_ch.try_send(StreamWork.PtyForward { stream_id: sid, ch: move ch }) {
+                                    .Ok(_) => (),
+                                    .Err(.Full { item }) => drop_stream_work(move item),
+                                    .Err(.Closed { item }) => drop_stream_work(move item),
+                                }
+                            }
+                            .None => (),
+                        }
+                    }
+                    .Err(e) => {
+                        let err_resp = PtyOpenResp {
+                            ok: false,
+                            name: "",
+                            pid: 0,
+                            rows: 0u16,
+                            cols: 0u16,
+                            created: false,
+                            replay_bytes: 0,
+                            err_msg: "$e",
+                        }
+                        let _ = send_best_effort(fd, tx_lock, FT_PTY_OPEN_RESP, 0u16, sid, encode_pty_open_resp(err_resp))
+                    }
+                }
+            } else if ftype == FT_PTY_ATTACH_REQ {
+                let req_res: Result<PtyAttachReq, BsshError> = try { decode_pty_attach_req(frame.payload)? }
+                match req_res {
+                    .Ok(req) => {
+                        let (resp, handle_opt) = pty_mgr_attach(pty_mgr, req)
+                        let _ = send_best_effort(fd, tx_lock, FT_PTY_ATTACH_RESP, 0u16, sid, encode_pty_attach_resp(resp))
+                        match move handle_opt {
+                            .Some(h) => {
+                                let PtyAttachHandle { session_name, sub_id, ch, replay: rep } = move h
+                                if !rep.is_empty() {
+                                    let _ = send_chunks_best_effort(fd, tx_lock, FT_PTY_DATA, sid, rep)
+                                }
+                                attached_ptys.push(AttachedPtyEntry { stream_id: sid, session_name, sub_id })
+                                match work_ch.try_send(StreamWork.PtyForward { stream_id: sid, ch: move ch }) {
+                                    .Ok(_) => (),
+                                    .Err(.Full { item }) => drop_stream_work(move item),
+                                    .Err(.Closed { item }) => drop_stream_work(move item),
+                                }
+                            }
+                            .None => (),
+                        }
+                    }
+                    .Err(e) => {
+                        let err_resp = PtyAttachResp {
+                            ok: false,
+                            name: "",
+                            pid: 0,
+                            rows: 0u16,
+                            cols: 0u16,
+                            alive: false,
+                            exit_code: 0u8,
+                            replay_bytes: 0,
+                            err_msg: "$e",
+                        }
+                        let _ = send_best_effort(fd, tx_lock, FT_PTY_ATTACH_RESP, 0u16, sid, encode_pty_attach_resp(err_resp))
+                    }
+                }
+            } else if ftype == FT_PTY_DATA {
+                if find_attached_pty_name(attached_ptys, sid) is .Some(sname) {
+                    let _ = pty_mgr_write_input(pty_mgr, sname, frame.payload)
+                }
+            } else if ftype == FT_PTY_RESIZE {
+                if find_attached_pty_name(attached_ptys, sid) is .Some(sname) {
+                    if (try { decode_pty_resize(frame.payload)? }) is .Ok(rz) {
+                        let _ = pty_mgr_resize(pty_mgr, sname, rz.rows, rz.cols)
+                    }
+                }
+            } else if ftype == FT_PTY_DETACH {
+                detach_attached_pty_stream(pty_mgr, mut attached_ptys, sid)
+            } else if ftype == FT_PTY_LIST_REQ {
+                let sessions = pty_mgr_list(pty_mgr)
+                let _ = send_best_effort(fd, tx_lock, FT_PTY_LIST_RESP, 0u16, sid, encode_pty_list_resp(PtyListResp { sessions }))
+            } else if ftype == FT_PTY_KILL_REQ {
+                let resp = match (try { decode_pty_kill_req(frame.payload)? }) {
+                    .Ok(kr) => pty_mgr_kill(pty_mgr, kr.name),
+                    .Err(e) => PtyKillResp { ok: false, killed_pid: 0, err_msg: "$e" },
+                }
+                let _ = send_best_effort(fd, tx_lock, FT_PTY_KILL_RESP, 0u16, sid, encode_pty_kill_resp(resp))
             } else {
                 let _ = send_best_effort(fd, tx_lock, FT_ERROR, 0u16, sid, "unknown frame type")
                 break
             }
         }
 
+        // Detach all PTY subscribers cleanly on disconnect — remote PTY sessions stay 100% alive!
+        detach_all_attached_ptys(pty_mgr, mut attached_ptys)
         std.sync.Channel.close(work_ch)
         for w in move workers {
             std.tasks.Task.join_ok(move w)
         }
     }
-    std.sync.Channel.release(move work_ch)
+    std.sync.Channel.close_drain(move work_ch) { move item =>
+        drop_stream_work(move item)
+    }
 }
 
 /// Runs the daemon accept loop on an already-bound listener until `stop_flag` becomes true or `idle_timeout_s` elapses.
@@ -420,7 +630,7 @@ pub fn serve_daemon_listener(
     idle_timeout_s: u64,
     stop_flag: Atomic<bool>,
     conn_count: Atomic<u64>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
     defer std.sys.Net.close_quiet(move listener)
     try { std.sys.Net.set_nonblocking(listener, true)? } catch { e => fail io_err(e) }
 
@@ -434,11 +644,21 @@ pub fn serve_daemon_listener(
 
     let replay = Mutex.new(ReplayCache.new(8192))
     defer { let _ = Mutex.into_inner(move replay) }
+    let pty_mgr = Mutex.new(PtyManager.new())
+    defer {
+        PtyManager.destroy(Mutex.into_inner(move pty_mgr))
+    }
+    let pump_stop = Atomic.new(false)
     let last_activity_ns = Atomic.new(std.perf.now_ns())
     let active_conns = Atomic.new(0u64)
     let conn_ch = std.sync.Channel.new<std.os.Fd>(0)
 
     scope {
+        // Single lightweight PTY pump task servicing all persistent PTY sessions across disconnects
+        let pty_pump = fork {
+            run_pty_pump(pty_mgr, pump_stop)
+        }
+
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(DAEMON_CONN_WORKERS)
         for _ in 0..DAEMON_CONN_WORKERS {
             let t = fork {
@@ -446,7 +666,7 @@ pub fn serve_daemon_listener(
                     let got: Result<std.os.Fd, std.sync.ChannelClosed> = try { conn_ch.recv()? }
                     let .Ok(cfd) = got else { break }
                     let _ = active_conns.fetch_add(1, std.sync.Ordering.Relaxed)
-                    handle_daemon_connection(move cfd, auth_keys, replay, last_activity_ns, conn_count)
+                    handle_daemon_connection(move cfd, auth_keys, replay, pty_mgr, last_activity_ns, conn_count)
                     let _ = active_conns.fetch_sub(1, std.sync.Ordering.Relaxed)
                 }
             }
@@ -493,11 +713,13 @@ pub fn serve_daemon_listener(
         for w in move workers {
             std.tasks.Task.join_ok(move w)
         }
+        pump_stop.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move pty_pump)
     }
     std.sync.Channel.close_drain(move conn_ch) { move cfd => std.sys.Net.close_quiet(move cfd) }
 }
 
-pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let addr = parse_listen_addr(cfg.listen, cfg.allow_public)?
     let auth_keys = load_authorized_keys(cfg.authorized_keys_path)?
 

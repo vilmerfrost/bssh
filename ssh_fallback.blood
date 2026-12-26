@@ -1,0 +1,564 @@
+namespace bssh
+
+pub struct SshHostBlock {
+    pub patterns: Vec<str>,
+    pub hostname: str,
+    pub user: str,
+    pub port: u16,
+    pub identity_files: Vec<str>,
+    pub proxy_jump: str,
+    pub control_master: str,
+    pub control_path: str,
+    pub control_persist: str,
+    pub forward_agent: str,
+}
+
+pub struct SshConfig {
+    pub blocks: Vec<SshHostBlock>,
+}
+
+@derive(std.Json)
+pub struct ResolvedSshHost {
+    pub alias: str,
+    pub hostname: str,
+    pub user: str,
+    pub port: u16,
+    pub identity_file: str,
+    pub proxy_jump: str,
+    pub control_master: str,
+    pub control_path: str,
+    pub control_persist: str,
+    pub matched: bool,
+}
+
+pub struct SshFallbackResult {
+    pub exit_code: u8,
+    pub timed_out: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub err_msg: str,
+}
+
+priv fn ascii_to_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 {
+        let first = t.byte(0)
+        let last = t.byte(t.len() - 1)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return t[1..(t.len() - 1)].clone()
+        }
+    }
+    t
+}
+
+/// Splits an SSH config line into `(keyword_lower, rest_value)` supporting `Key Value` and `Key=Value`.
+priv fn split_ssh_directive(line: str) -> Option<(str, str)> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return .None
+    }
+    let n = trimmed.len()
+    let i: u64 = 0
+    while i < n {
+        let b = trimmed.byte(i)
+        if b == 32u8 || b == 9u8 || b == 61u8 {
+            break
+        }
+        i = i + 1
+    }
+    if i == 0 || i >= n {
+        return .None
+    }
+    let key = ascii_to_lower(trimmed[0..i])
+    let j = i
+    // Skip whitespace and at most one '='
+    let saw_eq = false
+    while j < n {
+        let b = trimmed.byte(j)
+        if b == 32u8 || b == 9u8 {
+            j = j + 1
+        } else if b == 61u8 && !saw_eq {
+            saw_eq = true
+            j = j + 1
+        } else {
+            break
+        }
+    }
+    if j >= n {
+        return .None
+    }
+    // Strip trailing inline comment outside quotes
+    let val_raw = trimmed[j..n]
+    let in_q = false
+    let cut = val_raw.len()
+    for k in 0..val_raw.len() {
+        let b = val_raw.byte(k)
+        if b == 34u8 {
+            in_q = !in_q
+        } else if b == 35u8 && !in_q {
+            cut = k
+            break
+        }
+    }
+    let val = val_raw[0..cut].trim()
+    if val.is_empty() {
+        return .None
+    }
+    .Some((key, val))
+}
+
+priv fn split_host_patterns(val: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = val.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (val.byte(i) == 32u8 || val.byte(i) == 9u8) {
+            i = i + 1
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        let in_q = false
+        while i < n {
+            let b = val.byte(i)
+            if b == 34u8 {
+                in_q = !in_q
+            } else if !in_q && (b == 32u8 || b == 9u8) {
+                break
+            }
+            i = i + 1
+        }
+        let tok = strip_quotes(val[start..i])
+        if !tok.is_empty() {
+            out.push(move tok)
+        }
+    }
+    out
+}
+
+priv fn empty_host_block(move patterns: Vec<str>) -> SshHostBlock {
+    SshHostBlock {
+        patterns,
+        hostname: "",
+        user: "",
+        port: 0u16,
+        identity_files: Vec.new(),
+        proxy_jump: "",
+        control_master: "",
+        control_path: "",
+        control_persist: "",
+        forward_agent: "",
+    }
+}
+
+/// Pure read-only parser for standard OpenSSH config text.
+pub fn parse_ssh_config(text: str) -> SshConfig {
+    let blocks: Vec<SshHostBlock> = Vec.new()
+    let has_current = false
+    let current = empty_host_block(move Vec.new())
+    let in_unsupported_match = false
+
+    let lines = text.lines()
+    for line in lines {
+        let .Some(pair) = split_ssh_directive(line) else {
+            continue
+        }
+        let key = pair.0
+        let val = pair.1
+
+        if key == "host" {
+            if has_current {
+                blocks.push(move current)
+            }
+            let pats = split_host_patterns(val)
+            current = empty_host_block(move pats)
+            has_current = true
+            in_unsupported_match = false
+            continue
+        }
+        if key == "match" {
+            if has_current {
+                blocks.push(move current)
+                current = empty_host_block(move Vec.new())
+                has_current = false
+            }
+            in_unsupported_match = true
+            continue
+        }
+        if in_unsupported_match {
+            continue
+        }
+        if !has_current {
+            // Top-level directives before first Host apply globally like `Host *`
+            let wildcard: Vec<str> = ["*"]
+            current = empty_host_block(move wildcard)
+            has_current = true
+        }
+
+        let clean_val = strip_quotes(val)
+        if key == "hostname" && current.hostname.is_empty() {
+            current.hostname = clean_val
+        } else if key == "user" && current.user.is_empty() {
+            current.user = clean_val
+        } else if key == "port" && current.port == 0u16 {
+            let p_opt: Option<u64> = try {
+                .Some(std.num.parse_u64(clean_val)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if p_opt is .Some(p) && p > 0 && p <= 65535 {
+                current.port = p.to_u16()
+            }
+        } else if key == "identityfile" {
+            current.identity_files.push(clean_val)
+        } else if key == "proxyjump" && current.proxy_jump.is_empty() {
+            current.proxy_jump = clean_val
+        } else if key == "controlmaster" && current.control_master.is_empty() {
+            current.control_master = clean_val
+        } else if key == "controlpath" && current.control_path.is_empty() {
+            current.control_path = clean_val
+        } else if key == "controlpersist" && current.control_persist.is_empty() {
+            current.control_persist = clean_val
+        } else if key == "forwardagent" && current.forward_agent.is_empty() {
+            current.forward_agent = clean_val
+        }
+    }
+
+    if has_current {
+        blocks.push(move current)
+    }
+    SshConfig { blocks }
+}
+
+/// Evaluates OpenSSH `Host` pattern list (positive `*`/`?` globs + `!negated` exclusions).
+pub fn ssh_host_patterns_match(patterns: [str], alias: str) -> bool {
+    let matched_pos = false
+    for pat in patterns {
+        if pat.starts_with("!") && pat.len() > 1 {
+            let neg = pat[1..pat.len()]
+            if glob_match(neg, alias) {
+                return false
+            }
+        } else if glob_match(pat, alias) {
+            matched_pos = true
+        }
+    }
+    matched_pos
+}
+
+/// Expands leading `~/` using `home_dir` (pure string operation, zero filesystem mutation).
+pub fn expand_tilde_with_home(path: str, home_dir: str) -> str {
+    if home_dir.is_empty() {
+        return path.clone()
+    }
+    if path == "~" {
+        return home_dir.clone()
+    }
+    if path.starts_with("~/") {
+        let rest = path[2..path.len()].clone()
+        return std.path.join(home_dir, rest)
+    }
+    path.clone()
+}
+
+/// Resolves an SSH host alias using standard OpenSSH first-match-wins precedence.
+pub fn resolve_ssh_host_with_home(cfg: SshConfig, alias: str, home_dir: str) -> ResolvedSshHost {
+    let hostname = ""
+    let user = ""
+    let port: u16 = 0u16
+    let identity_file = ""
+    let proxy_jump = ""
+    let control_master = ""
+    let control_path = ""
+    let control_persist = ""
+    let matched = false
+
+    for blk in cfg.blocks {
+        if !ssh_host_patterns_match(blk.patterns, alias) {
+            continue
+        }
+        matched = true
+        if hostname.is_empty() && !blk.hostname.is_empty() {
+            hostname = blk.hostname.clone()
+        }
+        if user.is_empty() && !blk.user.is_empty() {
+            user = blk.user.clone()
+        }
+        if port == 0u16 && blk.port != 0u16 {
+            port = blk.port
+        }
+        if identity_file.is_empty() && !blk.identity_files.is_empty() {
+            identity_file = expand_tilde_with_home(blk.identity_files[0], home_dir)
+        }
+        if proxy_jump.is_empty() && !blk.proxy_jump.is_empty() {
+            proxy_jump = blk.proxy_jump.clone()
+        }
+        if control_master.is_empty() && !blk.control_master.is_empty() {
+            control_master = blk.control_master.clone()
+        }
+        if control_path.is_empty() && !blk.control_path.is_empty() {
+            control_path = expand_tilde_with_home(blk.control_path, home_dir)
+        }
+        if control_persist.is_empty() && !blk.control_persist.is_empty() {
+            control_persist = blk.control_persist.clone()
+        }
+    }
+
+    ResolvedSshHost {
+        alias: alias.clone(),
+        hostname: if hostname.is_empty() { alias.clone() } else { hostname },
+        user,
+        port: if port == 0u16 { 22u16 } else { port },
+        identity_file,
+        proxy_jump,
+        control_master,
+        control_path,
+        control_persist,
+        matched,
+    }
+}
+
+priv fn has_wildcard_chars(s: str) -> bool {
+    s.contains("*") || s.contains("?") || s.starts_with("!")
+}
+
+/// Lists all concrete (non-wildcard) host aliases declared in `cfg`, resolved with first-match-wins.
+/// Read-only metadata ONLY — never reads any key files!
+pub fn list_ssh_hosts_with_home(cfg: SshConfig, home_dir: str) -> Vec<ResolvedSshHost> {
+    let seen: Set<str> = Set.new()
+    let aliases: Vec<str> = Vec.new()
+    for blk in cfg.blocks {
+        for pat in blk.patterns {
+            if !has_wildcard_chars(pat) && !seen.contains(pat) {
+                seen.insert(pat.clone())
+                aliases.push(pat.clone())
+            }
+        }
+    }
+    let out: Vec<ResolvedSshHost> = Vec.with_capacity(aliases.len())
+    for alias in aliases {
+        out.push(resolve_ssh_host_with_home(cfg, alias, home_dir))
+    }
+    out
+}
+
+/// Resolves the SSH config path (explicit `--ssh-config PATH`, or read-only `~/.ssh/config`).
+pub fn default_ssh_config_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        std.path.join(home, ".ssh/config")
+    } else {
+        ""
+    }
+}
+
+/// Reads and parses an SSH config file read-only (never creates or modifies any file!).
+pub fn load_ssh_config_readonly(config_path: str) -> SshConfig needs { std.sys.Env, std.sys.Fs } fails { BsshError } {
+    let path = if config_path.is_empty() {
+        default_ssh_config_path()
+    } else {
+        config_path.clone()
+    }
+    if path.is_empty() {
+        return SshConfig { blocks: Vec.new() }
+    }
+    let exists = try { std.sys.Fs.exists(path)? } catch { e => fail io_err(e) }
+    if !exists {
+        if config_path.is_empty() {
+            return SshConfig { blocks: Vec.new() }
+        }
+        fail BsshError.Config { msg: "ssh config not found: $path" }
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail BsshError.Io { msg: "cannot read ssh config: $p" },
+        std.Malformed { .. } => fail BsshError.Config { msg: "ssh config is not valid UTF-8: $path" },
+    }
+    parse_ssh_config(text)
+}
+
+pub fn resolve_ssh_host(cfg: SshConfig, alias: str) -> ResolvedSshHost needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    resolve_ssh_host_with_home(cfg, alias, home)
+}
+
+pub fn list_ssh_hosts(cfg: SshConfig) -> Vec<ResolvedSshHost> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    list_ssh_hosts_with_home(cfg, home)
+}
+
+/// Builds a safe single-quoted POSIX shell command string for remote `ssh` execution.
+pub fn shell_quote_arg(arg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(arg.len() + 4)
+    out.push_byte(39u8) // '
+    for i in 0..arg.len() {
+        let b = arg.byte(i)
+        if b == 39u8 {
+            out.push_str("'\"'\"'")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(39u8) // '
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+pub fn format_remote_shell_cmd(cwd: str, argv: [str]) -> str {
+    let parts: Vec<str> = Vec.with_capacity(argv.len())
+    for a in argv {
+        parts.push(shell_quote_arg(a))
+    }
+    let joined = std.text.join(parts, " ")
+    if cwd.is_empty() {
+        joined
+    } else {
+        let qcwd = shell_quote_arg(cwd)
+        "cd $qcwd && $joined"
+    }
+}
+
+pub struct SshFallbackRequest {
+    pub target: str,
+    pub ssh_config_path: str = "",
+    pub key_override: str = "",
+    pub cwd: str = "",
+    pub timeout_ms: u64 = 0,
+    pub mux_dir: str = "",
+}
+
+/// Builds clean `ControlMaster` multiplexed `ssh` fallback argv for a resolved host.
+pub fn build_ssh_fallback_args(
+    host: ResolvedSshHost,
+    req: SshFallbackRequest,
+    argv: [str],
+) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    if !req.ssh_config_path.is_empty() {
+        args.push("-F")
+        args.push(req.ssh_config_path.clone())
+    }
+    let cpath = if !host.control_path.is_empty() {
+        host.control_path.clone()
+    } else {
+        let base_dir = if req.mux_dir.is_empty() { "/tmp/bssh_ssh_mux" } else { req.mux_dir }
+        std.path.join(base_dir, "cm_%C.sock")
+    }
+    let cmaster = if !host.control_master.is_empty() { host.control_master.clone() } else { "auto" }
+    let cpersist = if !host.control_persist.is_empty() { host.control_persist.clone() } else { "300" }
+
+    args.push("-o")
+    args.push("ControlMaster=$cmaster")
+    args.push("-o")
+    args.push("ControlPersist=$cpersist")
+    args.push("-o")
+    args.push("ControlPath=$cpath")
+    args.push("-o")
+    args.push("BatchMode=yes")
+
+    if host.port != 0u16 && host.port != 22u16 {
+        args.push("-p")
+        args.push("${host.port}")
+    }
+    let key_file = if !req.key_override.is_empty() { req.key_override.clone() } else { host.identity_file.clone() }
+    if !key_file.is_empty() {
+        args.push("-i")
+        args.push(key_file)
+    }
+    if !host.proxy_jump.is_empty() {
+        args.push("-J")
+        args.push(host.proxy_jump.clone())
+    }
+
+    let dest = if !host.user.is_empty() {
+        "${host.user}@${host.hostname}"
+    } else {
+        host.hostname.clone()
+    }
+    args.push(dest)
+    args.push("--")
+    args.push(format_remote_shell_cmd(req.cwd, argv))
+    args
+}
+
+/// Executes a remote command via `ControlMaster` multiplexed `ssh` fallback.
+/// Respects `BSSH_OFF=1` and NEVER modifies `~/.ssh/`.
+pub fn run_ssh_fallback_exec(
+    req: SshFallbackRequest,
+    argv: [str],
+) -> SshFallbackResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BsshError } {
+    check_killswitch()?
+    let cfg = load_ssh_config_readonly(req.ssh_config_path)?
+    let host = resolve_ssh_host(cfg, req.target)
+    let eff_mux = if req.mux_dir.is_empty() { "/tmp/bssh_ssh_mux" } else { req.mux_dir.clone() }
+    let _ = try {
+        std.sys.Fs.make_dir_all(eff_mux)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let ssh_args = build_ssh_fallback_args(
+        host,
+        SshFallbackRequest {
+            target: req.target.clone(),
+            ssh_config_path: req.ssh_config_path.clone(),
+            key_override: req.key_override.clone(),
+            cwd: req.cwd.clone(),
+            timeout_ms: req.timeout_ms,
+            mux_dir: eff_mux,
+        },
+        argv,
+    )
+    let cmd = std.sys.Command {
+        program: "ssh",
+        args: move ssh_args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: req.timeout_ms * 1_000_000u64,
+    }
+    let out_res: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
+    match out_res {
+        .Err(ioe) => {
+            if ioe.kind is .TimedOut {
+                SshFallbackResult {
+                    exit_code: 124u8,
+                    timed_out: true,
+                    stdout: Vec.new(),
+                    stderr: Vec.new(),
+                    err_msg: "ssh fallback timed out",
+                }
+            } else {
+                fail io_err(ioe)
+            }
+        }
+        .Ok(out) => {
+            let code: u8 = match out.status {
+                .Code { code: c } => c,
+                .Signal { number } => std.num.min(128u64 + number.to_u64(), 255u64).to_u8(),
+                .Unknown => 1u8,
+            }
+            SshFallbackResult {
+                exit_code: code,
+                timed_out: false,
+                stdout: std.bytes.of_str(out.stdout),
+                stderr: std.bytes.of_str(out.stderr),
+                err_msg: "",
+            }
+        }
+    }
+}
