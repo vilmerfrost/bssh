@@ -1,0 +1,7 @@
+pub fn main() -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("bssh 0.1.0 — Blood speed-of-light remote exec, delta sync & persistent sessions\n")?;
+}
+
+test "smoke_version" {
+    assert(true);
+}

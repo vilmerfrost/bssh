@@ -1,0 +1,5 @@
+Package {
+    name: "bssh"
+    version: "0.1.0"
+    entry: "bssh.main"
+}
