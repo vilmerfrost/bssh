@@ -116,7 +116,7 @@ priv fn write_help() needs { std.sys.Stdio } fails { BsshError } {
     write_stdout(usage_text())?
     write_stdout("Usage:\n")?
     write_stdout("  bssh keygen --out PATH [--comment TEXT] [--json]\n")?
-    write_stdout("  bssh daemon --listen 127.0.0.1:PORT --authorized-keys PATH [--pid-file PATH] [--idle-timeout-s N] [--allow-public]\n")?
+    write_stdout("  bssh daemon --listen 127.0.0.1:PORT --authorized-keys PATH [--web-listen 127.0.0.1:PORT] [--web-token PATH | --web-token-env VAR] [--pid-file PATH] [--idle-timeout-s N] [--allow-public]\n")?
     write_stdout("  bssh exec ADDR --key PATH [--cwd PATH] [--timeout-ms N] [--mux-sock PATH] [--ssh-config PATH] [--fallback-ssh] [--json] -- CMD [ARGS...]\n")?
     write_stdout("  bssh run ADDR --key PATH [--sync LOCAL:REMOTE] [--sync-delete] [--filter] [--cwd PATH] [--timeout-ms N] [--mux-sock PATH] [--ssh-config PATH] [--fallback-ssh] [--json] -- CMD [ARGS...]\n")?
     write_stdout("  bssh shell ADDR --key PATH [--session NAME] [--shell PATH] [--cwd PATH] [--rows N] [--cols N]\n")?
@@ -186,12 +186,15 @@ priv fn cmd_keygen(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sy
     0u8
 }
 
-priv fn cmd_daemon(args: [str]) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn cmd_daemon(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let listen = ""
     let authorized_keys_path = ""
     let pid_file = ""
     let idle_timeout_s: u64 = 0
     let allow_public = false
+    let web_listen = ""
+    let web_token_path = ""
+    let web_token_env = ""
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
@@ -206,6 +209,12 @@ priv fn cmd_daemon(args: [str]) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys
             idle_timeout_s = parse_u64_flag(v, "--idle-timeout-s")?
         } else if a == "--allow-public" {
             allow_public = true
+        } else if a == "--web-listen" {
+            web_listen = need_val(args, mut i, "--web-listen")?
+        } else if a == "--web-token" {
+            web_token_path = need_val(args, mut i, "--web-token")?
+        } else if a == "--web-token-env" {
+            web_token_env = need_val(args, mut i, "--web-token-env")?
         } else {
             fail BsshError.Config { msg: "unknown daemon flag: $a" }
         }
@@ -223,6 +232,9 @@ priv fn cmd_daemon(args: [str]) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys
         pid_file,
         idle_timeout_s,
         allow_public,
+        web_listen,
+        web_token_path,
+        web_token_env,
     })?
     0u8
 }

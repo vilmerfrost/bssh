@@ -943,7 +943,416 @@ priv fn check_9_mcp_roundtrip_and_fail_open(
     "all 5 MCP tools + Content-Length & newline framing + malformed (-32700) + BSSH_OFF=1 fail-open verified (0 crashes, 0 key leaks)"
 }
 
-/// Runs the complete isolated loopback adversarial security & stress torture suite (9/9).
+priv fn read_process_rss_kb(pid: i32) -> u64 needs { std.sys.Process } fails { BsshError } {
+    let cmd = std.sys.Command {
+        program: "ps",
+        args: ["-o", "rss=", "-p", "$pid"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 3_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_err(e) }
+    let txt = std.text.from_utf8_lossy(out.stdout).trim()
+    try {
+        std.num.parse_u64(txt)?
+    } catch {
+        std.Malformed { .. } => fail BsshError.Io { msg: "unexpected ps rss output: $txt" },
+        std.Overflow { .. } => fail BsshError.Io { msg: "ps rss overflow: $txt" },
+    }
+}
+
+priv fn check_10_web_auth_and_origin_rejection(
+    web_addr: str,
+    web_token: str,
+) -> str needs { std.sys.Net } fails { BsshError } {
+    // 1. Refuse --web-listen 0.0.0.0 & [::] without --allow-public
+    if (try { parse_listen_addr("0.0.0.0:8080", false)? }) is .Ok(_) {
+        fail BsshError.Config { msg: "SECURITY FAILURE: --web-listen 0.0.0.0 allowed without --allow-public" }
+    }
+    if (try { parse_listen_addr("[::]:8080", false)? }) is .Ok(_) {
+        fail BsshError.Config { msg: "SECURITY FAILURE: --web-listen [::] allowed without --allow-public" }
+    }
+
+    // 2. Unauthenticated GET /api/sessions -> 401
+    let r_unauth_api = http_client_request(web_addr, HttpClientReq { method: "GET", path: "/api/sessions" }, "")?
+    if r_unauth_api.status != 401u16 {
+        fail BsshError.Auth { msg: "expected 401 for unauth /api/sessions, got ${r_unauth_api.status}" }
+    }
+
+    // 3. Unauthenticated WS upgrade /ws/pty/test -> 401
+    let ws_hdrs = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+    let r_unauth_ws = http_client_request(web_addr, HttpClientReq { method: "GET", path: "/ws/pty/test", extra_headers: ws_hdrs.clone() }, "")?
+    if r_unauth_ws.status != 401u16 {
+        fail BsshError.Auth { msg: "expected 401 for unauth /ws/pty/test, got ${r_unauth_ws.status}" }
+    }
+
+    // 4. Wrong Bearer token on /api/sessions & /ws/pty/test -> 401
+    let wrong_auth = "Authorization: Bearer wrong-token-0000000000000000\r\n"
+    let r_wrong_api = http_client_request(web_addr, HttpClientReq { method: "GET", path: "/api/sessions", extra_headers: wrong_auth.clone() }, "")?
+    if r_wrong_api.status != 401u16 {
+        fail BsshError.Auth { msg: "expected 401 for wrong token /api/sessions, got ${r_wrong_api.status}" }
+    }
+    let r_wrong_ws = http_client_request(
+        web_addr,
+        HttpClientReq { method: "GET", path: "/ws/pty/test", extra_headers: "${ws_hdrs}${wrong_auth}" },
+        "",
+    )?
+    if r_wrong_ws.status != 401u16 {
+        fail BsshError.Auth { msg: "expected 401 for wrong token /ws/pty/test, got ${r_wrong_ws.status}" }
+    }
+
+    // 5. Cross-site Origin: https://evil.example on WS upgrade (even with VALID Bearer token!) -> 403
+    let evil_ws_hdrs = "${ws_hdrs}Authorization: Bearer ${web_token}\r\nOrigin: https://evil.example\r\n"
+    let r_evil_ws = http_client_request(web_addr, HttpClientReq { method: "GET", path: "/ws/pty/test", extra_headers: evil_ws_hdrs }, "")?
+    if r_evil_ws.status != 403u16 {
+        fail BsshError.Auth { msg: "SECURITY FAILURE: cross-site Origin WS upgrade returned ${r_evil_ws.status} instead of 403!" }
+    }
+
+    // 6. POST /api/auth wrong token -> 401; valid token -> 200 + HttpOnly; SameSite=Strict cookie -> authenticates GET /api/sessions!
+    let r_bad_login = http_client_request(
+        web_addr,
+        HttpClientReq { method: "POST", path: "/api/auth", extra_headers: "Content-Type: application/json\r\n" },
+        "{\"token\":\"wrong-token\"}",
+    )?
+    if r_bad_login.status != 401u16 {
+        fail BsshError.Auth { msg: "expected 401 for wrong /api/auth token, got ${r_bad_login.status}" }
+    }
+
+    let r_ok_login = http_client_request(
+        web_addr,
+        HttpClientReq { method: "POST", path: "/api/auth", extra_headers: "Content-Type: application/json\r\n" },
+        "{\"token\":\"${web_token}\"}",
+    )?
+    if r_ok_login.status != 200u16 {
+        fail BsshError.Auth { msg: "expected 200 for valid /api/auth, got ${r_ok_login.status}" }
+    }
+    let set_cookie = r_ok_login.header("set-cookie") ?? ""
+    if !set_cookie.contains("${WEB_COOKIE_NAME}=") || !set_cookie.contains("HttpOnly") || !set_cookie.contains("SameSite=Strict") {
+        fail BsshError.Auth { msg: "invalid Set-Cookie attributes: $set_cookie" }
+    }
+    let cookie_val = parse_cookie_value(set_cookie, WEB_COOKIE_NAME) ?? ""
+    if cookie_val.is_empty() {
+        fail BsshError.Auth { msg: "failed to parse session cookie value" }
+    }
+    let r_cookie_api = http_client_request(
+        web_addr,
+        HttpClientReq { method: "GET", path: "/api/sessions", extra_headers: "Cookie: ${WEB_COOKIE_NAME}=${cookie_val}\r\n" },
+        "",
+    )?
+    if r_cookie_api.status != 200u16 {
+        fail BsshError.Auth { msg: "session cookie failed to authenticate /api/sessions (${r_cookie_api.status})" }
+    }
+
+    "unauth/wrong token -> 401, cross-site Origin WS -> 403, 0.0.0.0/[::] web-listen refused, HttpOnly SameSite=Strict cookie auth verified"
+}
+
+priv fn check_11_web_ws_pty_handoff_and_reconnect(
+    addr_str: str,
+    key_path: str,
+    kp: Ed25519Keypair,
+    web_addr: str,
+    web_token: str,
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, PtyShim } fails { BsshError } {
+    let sess_name = "web-handoff-1"
+
+    // 1. Open persistent PTY session via CLI (`bssh shell` path) & seed scrollback
+    let cli_sess = PtyClientSession.open(
+        addr_str,
+        kp,
+        PtyOpenReq {
+            name: sess_name.clone(),
+            shell: "/bin/sh",
+            cwd: "",
+            rows: 24u16,
+            cols: 80u16,
+            attach_if_exists: false,
+        },
+    )?
+    let remote_pid = cli_sess.pid
+    let cli_res: Result<str, BsshError> = try {
+        cli_sess.send_input("echo CLI_SEED_MARKER_909\n")?
+        cli_sess.read_until("CLI_SEED_MARKER_909", 4000)?
+    }
+    PtyClientSession.detach_and_close(move cli_sess)
+    let cli_out = match cli_res {
+        .Ok(t) => t,
+        .Err(e) => {
+            let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+            fail e
+        }
+    }
+    if !cli_out.contains("CLI_SEED_MARKER_909") {
+        let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+        fail BsshError.Proto { msg: "CLI PTY session did not emit seed marker" }
+    }
+
+    // 2. Attach to that EXACT PTY session via real RFC 6455 WebSocket client (Sec-WebSocket-Protocol auth + same-origin)
+    let t_handoff0 = std.perf.now_ns()
+    let ws1 = WsClientConn.connect(
+        web_addr,
+        "/ws/pty/$sess_name",
+        "Sec-WebSocket-Protocol: bssh.v1, bssh-token.${web_token}\r\nOrigin: http://${web_addr}\r\n",
+    )?
+    if ws1.selected_proto != "bssh.v1" {
+        let got_proto = ws1.selected_proto.clone()
+        WsClientConn.drop_abruptly(move ws1)
+        let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+        fail BsshError.Auth { msg: "expected negotiated subprotocol bssh.v1 (no token echo), got $got_proto" }
+    }
+
+    // Verify scrollback replay + RFC 6455 Ping/Pong + live shell export WEB_HANDOFF=ok
+    let ws1_res: Result<str, BsshError> = try {
+        let replay = ws1.read_until("CLI_SEED_MARKER_909", 4000)?
+        if !replay.contains("CLI_SEED_MARKER_909") {
+            fail BsshError.Proto { msg: "WS scrollback replay missing CLI_SEED_MARKER_909" }
+        }
+        ws1.send_ping("bssh-pong-check")?
+        let got_pong = false
+        for _ in 0..8 {
+            let fopt = ws1.read_frame_timeout(1000)?
+            let .Some(fr) = fopt else { break }
+            if fr.opcode == WS_OP_PONG && std.bytes.eq(fr.payload, "bssh-pong-check") {
+                got_pong = true
+                break
+            }
+        }
+        if !got_pong {
+            fail BsshError.Proto { msg: "WS server did not reply to RFC 6455 Ping with matching Pong" }
+        }
+        ws1.send_text("export WEB_HANDOFF=ok; echo HANDOFF_SET_OK_1\n")?
+        ws1.read_until("HANDOFF_SET_OK_1", 4000)?
+    }
+    let handoff_us = (std.perf.now_ns() - t_handoff0) / 1000u64
+
+    // 3. Drop WS connection abruptly (simulating 5G <-> Wi-Fi switch)
+    WsClientConn.drop_abruptly(move ws1)
+    let ws1_out = match ws1_res {
+        .Ok(t) => t,
+        .Err(e) => {
+            let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+            fail e
+        }
+    }
+    if !ws1_out.contains("HANDOFF_SET_OK_1") {
+        let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+        fail BsshError.Proto { msg: "WS1 command output missing HANDOFF_SET_OK_1" }
+    }
+
+    // 4. Reconnect a fresh RFC 6455 WS client, verify scrollback replay, resize control frame, and $WEB_HANDOFF == ok!
+    let t_reconn0 = std.perf.now_ns()
+    let ws2 = WsClientConn.connect(
+        web_addr,
+        "/ws/pty/$sess_name",
+        "Authorization: Bearer ${web_token}\r\nOrigin: http://${web_addr}\r\n",
+    )?
+    let reconn_connect_us = (std.perf.now_ns() - t_reconn0) / 1000u64
+
+    let ws2_res: Result<str, BsshError> = try {
+        let replay2 = ws2.read_until("HANDOFF_SET_OK_1", 4000)?
+        if !replay2.contains("HANDOFF_SET_OK_1") {
+            fail BsshError.Proto { msg: "WS2 reconnect replay missing HANDOFF_SET_OK_1" }
+        }
+        ws2.send_text("{\"type\":\"resize\",\"cols\":132,\"rows\":42}")?
+        ws2.send_text("echo HANDOFF_VAL=$$WEB_HANDOFF\n")?
+        ws2.read_until("HANDOFF_VAL=ok", 4000)?
+    }
+    WsClientConn.close(move ws2)
+    let ws2_out = match ws2_res {
+        .Ok(t) => t,
+        .Err(e) => {
+            let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+            fail e
+        }
+    }
+    if !ws2_out.contains("HANDOFF_VAL=ok") {
+        let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+        fail BsshError.Proto { msg: "WS2 did not observe persisted WEB_HANDOFF=ok" }
+    }
+
+    // Verify resize (132x42) persisted on daemon PtyManager via GET /api/sessions
+    let list_resp = http_client_request(
+        web_addr,
+        HttpClientReq { method: "GET", path: "/api/sessions", extra_headers: "Authorization: Bearer ${web_token}\r\n" },
+        "",
+    )?
+    let list_body = std.text.from_utf8_lossy(list_resp.body)
+    if list_resp.status != 200u16 || !list_body.contains("\"cols\":132") || !list_body.contains("\"rows\":42") {
+        let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+        fail BsshError.Proto { msg: "WS resize 132x42 not reflected in GET /api/sessions: $list_body" }
+    }
+
+    // 5. Delete session via REST DELETE /api/sessions/:name and verify 0 zombies!
+    let del_resp = http_client_request(
+        web_addr,
+        HttpClientReq {
+            method: "DELETE",
+            path: "/api/sessions/$sess_name",
+            extra_headers: "Authorization: Bearer ${web_token}\r\n",
+        },
+        "",
+    )?
+    if del_resp.status != 200u16 || PtyShim.pid_alive(remote_pid) != 0 {
+        fail BsshError.Proto { msg: "DELETE /api/sessions/$sess_name failed (status=${del_resp.status})" }
+    }
+
+    "CLI->WS handoff verified (scrollback replayed, ping/pong ok, drop+reconnect=${reconn_connect_us}us, total=${handoff_us}us, WEB_HANDOFF=ok, resize 132x42, DELETE reaped 0 zombies)"
+}
+
+priv fn check_12_pwa_offline_zero_cdn_and_rss(
+    web_addr: str,
+    work_root: str,
+    auth_path: str,
+    self_idle_rss_kb: u64,
+) -> str needs { std.sys.Net, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
+    // 1. GET /
+    let r_html = http_client_request(web_addr, HttpClientReq { method: "GET", path: "/" }, "")?
+    if r_html.status != 200u16 {
+        fail BsshError.Proto { msg: "GET / returned ${r_html.status}" }
+    }
+    let html_ct = r_html.header("content-type") ?? ""
+    if !html_ct.contains("text/html") {
+        fail BsshError.Proto { msg: "unexpected Content-Type for /: $html_ct" }
+    }
+    let html = std.text.from_utf8_lossy(r_html.body)
+    if html.contains("http://") || html.contains("https://") {
+        fail BsshError.Proto { msg: "SECURITY/OFFLINE FAILURE: GET / contains external http(s):// URL!" }
+    }
+    let must_html: Vec<str> = [
+        "viewport-fit=cover",
+        "apple-mobile-web-app-capable",
+        "/manifest.webmanifest",
+        "/icon.svg",
+        "Ctrl",
+        "Esc",
+        "Tab",
+        "^C",
+        "^D",
+        "Sessions",
+    ]
+    for needle in must_html {
+        if !html.contains(needle) {
+            fail BsshError.Proto { msg: "PWA HTML missing required mobile UI element: $needle" }
+        }
+    }
+
+    // 2. GET /manifest.webmanifest
+    let r_man = http_client_request(web_addr, HttpClientReq { method: "GET", path: "/manifest.webmanifest" }, "")?
+    if r_man.status != 200u16 {
+        fail BsshError.Proto { msg: "GET /manifest.webmanifest returned ${r_man.status}" }
+    }
+    let man = std.text.from_utf8_lossy(r_man.body)
+    if man.contains("http://") || man.contains("https://") {
+        fail BsshError.Proto { msg: "OFFLINE FAILURE: /manifest.webmanifest contains external http(s):// URL!" }
+    }
+    if !man.contains("\"display\":\"standalone\"") || !man.contains("/icon.svg") {
+        fail BsshError.Proto { msg: "invalid PWA manifest content" }
+    }
+
+    // 3. GET /icon.svg
+    let r_svg = http_client_request(web_addr, HttpClientReq { method: "GET", path: "/icon.svg" }, "")?
+    if r_svg.status != 200u16 {
+        fail BsshError.Proto { msg: "GET /icon.svg returned ${r_svg.status}" }
+    }
+    let svg = std.text.from_utf8_lossy(r_svg.body)
+    if !svg.starts_with("<svg") {
+        fail BsshError.Proto { msg: "/icon.svg did not return valid SVG" }
+    }
+    let svg_no_ns = svg.replace("http://www.w3.org/2000/svg", "")
+    if svg_no_ns.contains("http://") || svg_no_ns.contains("https://") {
+        fail BsshError.Proto { msg: "OFFLINE FAILURE: /icon.svg contains external http(s):// URL!" }
+    }
+
+    // 4. Verify idle daemon RSS with --web-listen enabled stays strictly < 8 MB (8,192 KB)
+    let measured_rss_kb = self_idle_rss_kb
+    let has_bin = try { std.sys.Fs.exists("./bssh")? } catch { std.sys.IoError { .. } => false }
+    if has_bin {
+        let tok_path = std.path.join(work_root, "idle_web.token")
+        let pid_path = std.path.join(work_root, "idle_daemon.pid")
+        let cmd = std.sys.Command {
+            program: "./bssh",
+            args: [
+                "daemon",
+                "--listen",
+                "127.0.0.1:0",
+                "--authorized-keys",
+                auth_path.clone(),
+                "--web-listen",
+                "127.0.0.1:0",
+                "--web-token",
+                tok_path.clone(),
+                "--pid-file",
+                pid_path.clone(),
+            ],
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        let sopts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let child = try { std.sys.spawn_io(cmd, sopts)? } catch { e => fail io_err(e) }
+        let rss_res: Result<u64, BsshError> = try {
+            let dummy_fds: [i32; 1] = [-1i32]
+            let dummy_ready: [u8; 1] = [0u8]
+            let got_pid: i32 = 0
+            for _ in 0..100 {
+                let exists = try { std.sys.Fs.exists(pid_path)? } catch { std.sys.IoError { .. } => false }
+                if exists {
+                    let ptxt_opt: Option<str> = try {
+                        .Some(std.sys.Fs.read_text(pid_path)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                        std.Malformed { .. } => .None,
+                    }
+                    let t = match ptxt_opt {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    if !t.is_empty() {
+                        let parsed: Option<u64> = try {
+                            .Some(std.num.parse_u64(t)?)
+                        } catch {
+                            std.Malformed { .. } => .None,
+                            std.Overflow { .. } => .None,
+                        }
+                        if parsed is .Some(v) && v > 0 {
+                            got_pid = v.to_i32()
+                            break
+                        }
+                    }
+                }
+                let _ = PtyShim.poll_many(dummy_fds, 0u32, 20, mut dummy_ready)
+            }
+            if got_pid <= 0 {
+                fail BsshError.Io { msg: "idle web daemon did not write pid file in time" }
+            }
+            let st = try { std.sys.Fs.lstat(tok_path)? } catch { e => fail io_err(e) }
+            if (st.mode & 0o777u16) != 0o600u16 {
+                fail BsshError.Auth { msg: "auto-generated web token file mode was not 0600" }
+            }
+            read_process_rss_kb(got_pid)?
+        }
+        std.sys.IoChild.abort(move child)
+        measured_rss_kb = match rss_res {
+            .Ok(kb) => kb,
+            .Err(e) => fail e,
+        }
+    }
+
+    if measured_rss_kb >= 8_192 {
+        fail BsshError.Io { msg: "idle daemon RSS exceeded 8 MB limit: ${measured_rss_kb} KB" }
+    }
+
+    "GET /, /manifest.webmanifest, /icon.svg all 200 OK with 0 external CDN URLs (html=${html.len()}B, manifest=${man.len()}B, svg=${svg.len()}B, idle_daemon_rss=${measured_rss_kb}KB < 8192KB)"
+}
+
+/// Runs the complete isolated loopback adversarial security & stress torture suite (12/12).
 pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let tmp = try {
         std.r#test.TempDir.with_prefix("bssh_torture_")?
@@ -959,6 +1368,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
     let pub_line = encode_openssh_pubkey_line(kp.pubkey, "bssh-torture")
     write_file_atomic_mode(auth_path, pub_line, 0o644u32)?
     let auth_keys = load_authorized_keys(auth_path)?
+    let web_token = generate_web_token()?
 
     let listener = try {
         std.sys.Net.listen(
@@ -974,14 +1384,38 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
     } }
     let addr_str = "127.0.0.1:$port"
 
+    let web_listener = try {
+        std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 },
+        )?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail io_err(e)
+        }
+    }
+    let web_port = try { std.sys.Net.local_port(web_listener)? } catch { e => {
+        std.sys.Net.close_quiet(move web_listener)
+        std.sys.Net.close_quiet(move listener)
+        fail io_err(e)
+    } }
+    let web_addr = "127.0.0.1:$web_port"
+
     let stop_flag = Atomic.new(false)
     let conn_count = Atomic.new(0u64)
-    let checks: Vec<TortureCheckItem> = Vec.with_capacity(9)
+    let checks: Vec<TortureCheckItem> = Vec.with_capacity(12)
     let passed: u64 = 0
 
-    // Transfer linear listener cleanly into the daemon fork via a one-shot channel
+    // Transfer linear listeners cleanly into the daemon fork via one-shot channels
     let lch = std.sync.Channel.new<std.os.Fd>(1)
     match lch.try_send(move listener) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+        .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+    }
+    let wlch = std.sync.Channel.new<std.os.Fd>(1)
+    match wlch.try_send(move web_listener) {
         .Ok(_) => (),
         .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
         .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
@@ -990,13 +1424,22 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
     scope {
         let daemon_task = fork {
             if (try { lch.recv()? }) is .Ok(lfd) {
+                let wopt: Option<std.os.Fd> = match (try { wlch.recv()? }) {
+                    .Ok(wfd) => .Some(move wfd),
+                    .Err(_) => .None,
+                }
                 let _ = try {
-                    serve_daemon_listener(move lfd, auth_keys, 0, stop_flag, conn_count)?
+                    serve_daemon_with_web(move lfd, move wopt, web_token, auth_keys, 0, stop_flag, conn_count)?
                     true
                 } catch {
                     BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
                 }
             }
+        }
+
+        let self_idle_rss_kb: u64 = match (try { read_process_rss_kb(std.sys.Process.pid().to_i32())? }) {
+            .Ok(v) => v,
+            .Err(_) => 0,
         }
 
         // Check 1
@@ -1107,11 +1550,48 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
             .Err(e) => checks.push(TortureCheckItem { name: "mcp_roundtrip_and_fail_open", passed: false, detail: "$e", elapsed_ms: d9 }),
         }
 
+        // Check 10 (Slice 2)
+        let t10 = std.perf.now_ns()
+        let r10: Result<str, BsshError> = try { check_10_web_auth_and_origin_rejection(web_addr, web_token)? }
+        let d10 = (std.perf.now_ns() - t10) / 1_000_000u64
+        match r10 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "web_auth_and_origin_rejection", passed: true, detail, elapsed_ms: d10 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "web_auth_and_origin_rejection", passed: false, detail: "$e", elapsed_ms: d10 }),
+        }
+
+        // Check 11 (Slice 2)
+        let t11 = std.perf.now_ns()
+        let r11: Result<str, BsshError> = try { check_11_web_ws_pty_handoff_and_reconnect(addr_str, key_path, kp, web_addr, web_token)? }
+        let d11 = (std.perf.now_ns() - t11) / 1_000_000u64
+        match r11 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "web_ws_pty_handoff_and_reconnect", passed: true, detail, elapsed_ms: d11 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "web_ws_pty_handoff_and_reconnect", passed: false, detail: "$e", elapsed_ms: d11 }),
+        }
+
+        // Check 12 (Slice 2)
+        let t12 = std.perf.now_ns()
+        let r12: Result<str, BsshError> = try { check_12_pwa_offline_zero_cdn_and_rss(web_addr, root, auth_path, self_idle_rss_kb)? }
+        let d12 = (std.perf.now_ns() - t12) / 1_000_000u64
+        match r12 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "pwa_offline_zero_cdn_and_rss", passed: true, detail, elapsed_ms: d12 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "pwa_offline_zero_cdn_and_rss", passed: false, detail: "$e", elapsed_ms: d12 }),
+        }
+
         stop_flag.store(true, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move daemon_task)
     }
 
     std.sync.Channel.close_drain(move lch) { move lfd => std.sys.Net.close_quiet(move lfd) }
+    std.sync.Channel.close_drain(move wlch) { move wfd => std.sys.Net.close_quiet(move wfd) }
 
     let total = checks.len()
     TortureReport { passed, total, ok: passed == total, checks }

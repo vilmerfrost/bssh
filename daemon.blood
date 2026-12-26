@@ -10,6 +10,9 @@ pub struct DaemonConfig {
     pub pid_file: str,
     pub idle_timeout_s: u64,
     pub allow_public: bool,
+    pub web_listen: str = "",
+    pub web_token_path: str = "",
+    pub web_token_env: str = "",
 }
 
 /// Validates and parses `--listen ADDR`, refusing `0.0.0.0` or `::` unless `allow_public` is explicitly true.
@@ -623,16 +626,52 @@ pub fn handle_daemon_connection(
     }
 }
 
-/// Runs the daemon accept loop on an already-bound listener until `stop_flag` becomes true or `idle_timeout_s` elapses.
-pub fn serve_daemon_listener(
+priv enum DaemonConnWork {
+    Bssh { fd: std.os.Fd },
+    Web { fd: std.os.Fd },
+}
+
+priv fn close_daemon_conn_work(move item: DaemonConnWork) needs { std.sys.Net } {
+    match move item {
+        .Bssh { fd } => std.sys.Net.close_quiet(move fd),
+        .Web { fd } => std.sys.Net.close_quiet(move fd),
+    }
+}
+
+priv fn close_opt_fd(move fd_opt: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move fd_opt {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+/// Runs the daemon accept loop on an already-bound listener (plus optional `--web-listen` PWA/WebSocket bridge)
+/// until `stop_flag` becomes true or `idle_timeout_s` elapses. Both planes share the exact same `PtyManager`.
+pub fn serve_daemon_with_web(
     move listener: std.os.Fd,
+    move web_listener: Option<std.os.Fd>,
+    web_token: str,
     auth_keys: Vec<AuthorizedKey>,
     idle_timeout_s: u64,
     stop_flag: Atomic<bool>,
     conn_count: Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
     defer std.sys.Net.close_quiet(move listener)
+    let web_fds: Vec<std.os.Fd> = Vec.with_capacity(1)
+    match move web_listener {
+        .Some(wfd) => web_fds.push(move wfd),
+        .None => (),
+    }
+    defer {
+        for wfd in move web_fds {
+            std.sys.Net.close_quiet(move wfd)
+        }
+    }
+
     try { std.sys.Net.set_nonblocking(listener, true)? } catch { e => fail io_err(e) }
+    if !web_fds.is_empty() {
+        try { std.sys.Net.set_nonblocking(web_fds[0], true)? } catch { e => fail io_err(e) }
+    }
 
     let poller = try { std.sys.Poll.open()? } catch { e => fail io_err(e) }
     defer { let _ = close_poller_best_effort(mut poller) }
@@ -640,6 +679,13 @@ pub fn serve_daemon_listener(
         std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     } catch {
         e => fail io_err(e)
+    }
+    if !web_fds.is_empty() {
+        try {
+            std.sys.Poll.register_fd(mut poller, web_fds[0].borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+        } catch {
+            e => fail io_err(e)
+        }
     }
 
     let replay = Mutex.new(ReplayCache.new(8192))
@@ -651,10 +697,10 @@ pub fn serve_daemon_listener(
     let pump_stop = Atomic.new(false)
     let last_activity_ns = Atomic.new(std.perf.now_ns())
     let active_conns = Atomic.new(0u64)
-    let conn_ch = std.sync.Channel.new<std.os.Fd>(0)
+    let conn_ch = std.sync.Channel.new<DaemonConnWork>(0)
 
     scope {
-        // Single lightweight PTY pump task servicing all persistent PTY sessions across disconnects
+        // Single lightweight PTY pump task servicing all persistent PTY sessions across CLI & Mobile PWA disconnects
         let pty_pump = fork {
             run_pty_pump(pty_mgr, pump_stop)
         }
@@ -663,10 +709,17 @@ pub fn serve_daemon_listener(
         for _ in 0..DAEMON_CONN_WORKERS {
             let t = fork {
                 while true {
-                    let got: Result<std.os.Fd, std.sync.ChannelClosed> = try { conn_ch.recv()? }
-                    let .Ok(cfd) = got else { break }
+                    let got: Result<DaemonConnWork, std.sync.ChannelClosed> = try { conn_ch.recv()? }
+                    let .Ok(work) = got else { break }
                     let _ = active_conns.fetch_add(1, std.sync.Ordering.Relaxed)
-                    handle_daemon_connection(move cfd, auth_keys, replay, pty_mgr, last_activity_ns, conn_count)
+                    match move work {
+                        .Bssh { fd } => {
+                            handle_daemon_connection(move fd, auth_keys, replay, pty_mgr, last_activity_ns, conn_count)
+                        }
+                        .Web { fd } => {
+                            handle_web_connection(move fd, web_token, pty_mgr, last_activity_ns)
+                        }
+                    }
                     let _ = active_conns.fetch_sub(1, std.sync.Ordering.Relaxed)
                 }
             }
@@ -680,15 +733,16 @@ pub fn serve_daemon_listener(
                 std.sys.Poll.wait(mut poller, mut events, .Some(poll_ns))?
             }
             if n_res is .Ok(n) && n > 0 {
+                // Drain encrypted bssh listener
                 while true {
                     let acc: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(listener)? }
                     match acc {
                         .Ok(cfd) => {
                             last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
-                            match conn_ch.try_send(move cfd) {
+                            match conn_ch.try_send(DaemonConnWork.Bssh { fd: move cfd }) {
                                 .Ok(_) => (),
-                                .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
-                                .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                                .Err(.Full { item }) => close_daemon_conn_work(move item),
+                                .Err(.Closed { item }) => close_daemon_conn_work(move item),
                             }
                         }
                         .Err(ioe) => {
@@ -696,6 +750,28 @@ pub fn serve_daemon_listener(
                                 break
                             }
                             break
+                        }
+                    }
+                }
+                // Drain optional web PWA / WebSocket listener
+                if !web_fds.is_empty() {
+                    while true {
+                        let acc: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(web_fds[0])? }
+                        match acc {
+                            .Ok(cfd) => {
+                                last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
+                                match conn_ch.try_send(DaemonConnWork.Web { fd: move cfd }) {
+                                    .Ok(_) => (),
+                                    .Err(.Full { item }) => close_daemon_conn_work(move item),
+                                    .Err(.Closed { item }) => close_daemon_conn_work(move item),
+                                }
+                            }
+                            .Err(ioe) => {
+                                if ioe.kind is .WouldBlock {
+                                    break
+                                }
+                                break
+                            }
                         }
                     }
                 }
@@ -716,12 +792,38 @@ pub fn serve_daemon_listener(
         pump_stop.store(true, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move pty_pump)
     }
-    std.sync.Channel.close_drain(move conn_ch) { move cfd => std.sys.Net.close_quiet(move cfd) }
+    std.sync.Channel.close_drain(move conn_ch) { move item => close_daemon_conn_work(move item) }
 }
 
-pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+/// Runs the daemon accept loop on an already-bound listener until `stop_flag` becomes true or `idle_timeout_s` elapses.
+pub fn serve_daemon_listener(
+    move listener: std.os.Fd,
+    auth_keys: Vec<AuthorizedKey>,
+    idle_timeout_s: u64,
+    stop_flag: Atomic<bool>,
+    conn_count: Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    serve_daemon_with_web(move listener, .None, "", auth_keys, idle_timeout_s, stop_flag, conn_count)?
+}
+
+pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let addr = parse_listen_addr(cfg.listen, cfg.allow_public)?
     let auth_keys = load_authorized_keys(cfg.authorized_keys_path)?
+
+    let web_addr_opt: Option<std.sys.SocketAddr> = if !cfg.web_listen.is_empty() {
+        .Some(parse_listen_addr(cfg.web_listen, cfg.allow_public)?)
+    } else {
+        .None
+    }
+    let web_token = ""
+    let web_tok_generated = false
+    let web_tok_src = ""
+    if web_addr_opt is .Some(_) {
+        let (tok, gen, src) = resolve_web_token(cfg.web_token_path, cfg.web_token_env)?
+        web_token = tok
+        web_tok_generated = gen
+        web_tok_src = src
+    }
 
     let listener = try {
         std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 })?
@@ -733,12 +835,45 @@ pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Net, std.sys.Poll, std.sys.
         fail io_err(e)
     } }
 
+    let web_listener: Option<std.os.Fd> = match web_addr_opt {
+        .Some(waddr) => {
+            let wfd_res: Result<std.os.Fd, std.sys.IoError> = try {
+                std.sys.Net.listen(waddr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 })?
+            }
+            match move wfd_res {
+                .Ok(wfd) => {
+                    let wport_res: Result<u16, std.sys.IoError> = try { std.sys.Net.local_port(wfd)? }
+                    match wport_res {
+                        .Ok(wport) => {
+                            std.sys.Stdio.eprintln("bssh web bridge listening on http://${waddr.ip().text()}:$wport (token=$web_tok_src)")
+                            if web_tok_generated && web_tok_src == "ephemeral" {
+                                std.sys.Stdio.eprintln("bssh web token (printed once): $web_token")
+                            }
+                            .Some(move wfd)
+                        }
+                        .Err(e) => {
+                            std.sys.Net.close_quiet(move wfd)
+                            std.sys.Net.close_quiet(move listener)
+                            fail io_err(e)
+                        }
+                    }
+                }
+                .Err(e) => {
+                    std.sys.Net.close_quiet(move listener)
+                    fail io_err(e)
+                }
+            }
+        }
+        .None => .None,
+    }
+
     if !cfg.pid_file.is_empty() {
         let pid = std.sys.Process.pid()
         let pid_res: Result<(), BsshError> = try {
             write_file_atomic_mode(cfg.pid_file, "$pid\n", 0o644u32)?
         }
         if pid_res is .Err(e) {
+            close_opt_fd(move web_listener)
             std.sys.Net.close_quiet(move listener)
             fail e
         }
@@ -748,5 +883,8 @@ pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Net, std.sys.Poll, std.sys.
 
     let stop_flag = Atomic.new(false)
     let conn_count = Atomic.new(0u64)
-    serve_daemon_listener(move listener, auth_keys, cfg.idle_timeout_s, stop_flag, conn_count)?
+    match move web_listener {
+        .Some(wfd) => serve_daemon_with_web(move listener, .Some(move wfd), web_token, auth_keys, cfg.idle_timeout_s, stop_flag, conn_count)?,
+        .None => serve_daemon_listener(move listener, auth_keys, cfg.idle_timeout_s, stop_flag, conn_count)?,
+    }
 }

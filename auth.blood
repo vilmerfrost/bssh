@@ -545,3 +545,65 @@ pub fn verify_auth_challenge(pubkey: [u8; 32], transcript: [u8; 32], sig: [u8; 6
     let msg = build_auth_message(transcript, pubkey)
     std.crypto.ed25519_verify_bytes(pubkey, msg, sig) is .Valid
 }
+
+/// Generates a cryptographically random 32-byte (64 lowercase hex char) bearer token for the web bridge.
+pub fn generate_web_token() -> str needs { std.sys.Random } fails { BsshError } {
+    let raw = random_bytes_32()?
+    std.enc.hex_32(raw)
+}
+
+/// Constant-time equality check for web authentication tokens & session cookies.
+pub fn ct_token_eq(expected: str, candidate: str) -> bool {
+    if expected.is_empty() || candidate.is_empty() {
+        return false
+    }
+    std.crypto.ct_eq(expected, candidate)
+}
+
+/// Derives an HttpOnly session cookie value from the configured web bearer token via HMAC-SHA256.
+pub fn derive_web_session_cookie(token: str) -> str {
+    let mac = std.crypto.hmac_sha256(token, "bssh-web-session-cookie-v1")
+    std.enc.hex_32(mac)
+}
+
+/// Resolves the daemon web bridge token from `--web-token-env`, `--web-token PATH` (loading or creating 0600),
+/// or auto-generating an ephemeral 32-byte random hex token.
+pub fn resolve_web_token(
+    token_path: str,
+    token_env: str,
+) -> (str, bool, str) needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { BsshError } {
+    if !token_env.is_empty() && !token_path.is_empty() {
+        fail BsshError.Config { msg: "specify only one of --web-token or --web-token-env" }
+    }
+    if !token_env.is_empty() {
+        let .Some(raw) = std.sys.Env.var(token_env) else {
+            fail BsshError.Config { msg: "web token environment variable not set: $token_env" }
+        }
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            fail BsshError.Config { msg: "web token environment variable is empty: $token_env" }
+        }
+        return (trimmed, false, "env:$token_env")
+    }
+    if !token_path.is_empty() {
+        let exists = try { std.sys.Fs.exists(token_path)? } catch { e => fail io_err(e) }
+        if exists {
+            let text = try {
+                std.sys.Fs.read_text(token_path)?
+            } catch {
+                std.sys.IoError { path: p, .. } => fail BsshError.Io { msg: "cannot read web token file: $p" },
+                std.Malformed { .. } => fail BsshError.Config { msg: "web token file is not valid UTF-8" },
+            }
+            let trimmed = text.trim()
+            if trimmed.is_empty() {
+                fail BsshError.Config { msg: "web token file is empty: $token_path" }
+            }
+            return (trimmed, false, "file:$token_path")
+        }
+        let tok = generate_web_token()?
+        write_file_atomic_mode(token_path, "$tok\n", 0o600u32)?
+        return (tok, true, "saved:$token_path")
+    }
+    let tok = generate_web_token()?
+    (tok, true, "ephemeral")
+}
