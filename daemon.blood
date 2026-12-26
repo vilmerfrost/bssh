@@ -1,0 +1,530 @@
+namespace bssh
+
+pub const DAEMON_CONN_WORKERS: u64 = 12
+pub const STREAM_WORK_WORKERS: u64 = 12
+pub const EXEC_CHUNK_BYTES: u64 = 65_536
+
+pub struct DaemonConfig {
+    pub listen: str,
+    pub authorized_keys_path: str,
+    pub pid_file: str,
+    pub idle_timeout_s: u64,
+    pub allow_public: bool,
+}
+
+/// Validates and parses `--listen ADDR`, refusing `0.0.0.0` or `::` unless `allow_public` is explicitly true.
+pub fn parse_listen_addr(addr_str: str, allow_public: bool) -> std.sys.SocketAddr fails { BsshError } {
+    let addr = try {
+        std.sys.SocketAddr.parse(addr_str)?
+    } catch {
+        std.Malformed { .. } => fail BsshError.Config { msg: "invalid listen address: $addr_str (expected ip:port, e.g. 127.0.0.1:2222)" }
+    }
+    let is_public_wildcard = match addr {
+        .V4 { ip, .. } => ip == std.sys.Ipv4Addr.UNSPECIFIED,
+        .V6 { ip, .. } => ip == std.sys.Ipv6Addr.UNSPECIFIED,
+    }
+    if is_public_wildcard && !allow_public {
+        fail BsshError.Config {
+            msg: "refusing to bind public wildcard $addr_str without --allow-public (use 127.0.0.1:PORT or a private/VPN IP)"
+        }
+    }
+    addr
+}
+
+pub fn send_encrypted_locked(
+    fd: std.os.Fd,
+    tx_lock: view Mutex<CipherState>,
+    frame_type: u8,
+    flags: u16,
+    stream_id: u32,
+    payload: [u8],
+) needs { std.sys.Net } fails { BsshError } {
+    tx_lock.with { mut tx =>
+        write_encrypted_frame(fd, mut tx, frame_type, flags, stream_id, payload)?
+    }
+}
+
+priv enum StreamWork {
+    Exec { stream_id: u32, payload: Vec<u8> },
+    SyncManifest { stream_id: u32, flags: u16, payload: Vec<u8> },
+    SyncBundle { stream_id: u32, flags: u16, payload: Vec<u8> },
+}
+
+priv fn exit_to_u8(ex: std.sys.Exit) -> u8 {
+    match ex {
+        .Code { code } => code,
+        .Signal { number } => {
+            let v = 128u64 + number.to_u64()
+            std.num.min(v, 255u64).to_u8()
+        }
+        .Unknown => 1u8,
+    }
+}
+
+priv fn send_chunks_locked(
+    fd: std.os.Fd,
+    tx_lock: view Mutex<CipherState>,
+    frame_type: u8,
+    stream_id: u32,
+    data: [u8],
+) needs { std.sys.Net } fails { BsshError } {
+    let off: u64 = 0
+    while off < data.len() {
+        let end = std.num.min(off + EXEC_CHUNK_BYTES, data.len())
+        send_encrypted_locked(fd, tx_lock, frame_type, 0u16, stream_id, data[off..end])?
+        off = end
+    }
+}
+
+priv fn send_best_effort(
+    fd: std.os.Fd,
+    tx_lock: view Mutex<CipherState>,
+    frame_type: u8,
+    flags: u16,
+    stream_id: u32,
+    payload: [u8],
+) -> bool needs { std.sys.Net } {
+    try {
+        send_encrypted_locked(fd, tx_lock, frame_type, flags, stream_id, payload)?
+        true
+    } catch {
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+    }
+}
+
+priv fn send_chunks_best_effort(
+    fd: std.os.Fd,
+    tx_lock: view Mutex<CipherState>,
+    frame_type: u8,
+    stream_id: u32,
+    data: [u8],
+) -> bool needs { std.sys.Net } {
+    try {
+        send_chunks_locked(fd, tx_lock, frame_type, stream_id, data)?
+        true
+    } catch {
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+    }
+}
+
+priv fn close_poller_best_effort(mut p: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.close(mut p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn execute_stream_request(
+    fd: std.os.Fd,
+    tx_lock: view Mutex<CipherState>,
+    stream_id: u32,
+    payload: [u8],
+) needs { std.sys.Net, std.sys.Process } {
+    let start_ns = std.perf.now_ns()
+    let req_res: Result<ExecReq, BsshError> = try { decode_exec_req(payload)? }
+    let .Ok(req) = req_res else {
+        let ex = ExecExit { code: 126u8, timed_out: false, elapsed_us: 0, err_msg: "malformed exec request" }
+        let _ = send_best_effort(fd, tx_lock, FT_EXEC_EXIT, 0u16, stream_id, encode_exec_exit(ex))
+        return
+    }
+
+    let cmd = std.sys.Command {
+        program: req.argv[0].clone(),
+        args: if req.argv.len() > 1 { req.argv.slice(1, req.argv.len()) } else { Vec.new() },
+        cwd: req.cwd.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: req.timeout_ms * 1_000_000u64,
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+
+    let child_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        std.sys.spawn_io(cmd, spawn_opts)?
+    }
+    let .Ok(child) = child_res else {
+        let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
+        let ex = ExecExit {
+            code: 127u8,
+            timed_out: false,
+            elapsed_us,
+            err_msg: "failed to spawn ${req.argv[0]}",
+        }
+        let _ = send_best_effort(fd, tx_lock, FT_EXEC_EXIT, 0u16, stream_id, encode_exec_exit(ex))
+        return
+    }
+
+    let out_buf = std.bytes.Bytes.with_capacity(8192)
+    let err_buf = std.bytes.Bytes.with_capacity(4096)
+    let timed_out = false
+    let net_broken = false
+
+    // Stream stdout chunks directly while draining stderr non-blockingly to prevent pipe deadlock
+    while true {
+        out_buf.clear()
+        let rd_res: Result<u64, std.sys.IoError> = try { child.read_stdout_some(mut out_buf)? }
+        match rd_res {
+            .Ok(n) => {
+                if n > 0 {
+                    let sres: Result<(), BsshError> = try {
+                        send_chunks_locked(fd, tx_lock, FT_EXEC_STDOUT, stream_id, out_buf)?
+                    }
+                    if sres is .Err(_) {
+                        net_broken = true
+                        break
+                    }
+                }
+                // Non-blocking stderr drain
+                err_buf.clear()
+                let erd: Result<u64, std.sys.IoError> = try { child.read_stderr_within(mut err_buf, 0)? }
+                if erd is .Ok(en) && en > 0 {
+                    if !send_chunks_best_effort(fd, tx_lock, FT_EXEC_STDERR, stream_id, err_buf) {
+                        net_broken = true
+                        break
+                    }
+                }
+                if n == 0 {
+                    break
+                }
+            }
+            .Err(ioe) => {
+                if ioe.kind is .TimedOut {
+                    timed_out = true
+                }
+                break
+            }
+        }
+    }
+
+    // Drain remaining stderr if not timed out / broken
+    if !timed_out && !net_broken {
+        while true {
+            err_buf.clear()
+            let erd_res: Result<u64, std.sys.IoError> = try { child.read_stderr_some(mut err_buf)? }
+            match erd_res {
+                .Ok(n) => {
+                    if n == 0 {
+                        break
+                    }
+                    let sres: Result<(), BsshError> = try {
+                        send_chunks_locked(fd, tx_lock, FT_EXEC_STDERR, stream_id, err_buf)?
+                    }
+                    if sres is .Err(_) {
+                        net_broken = true
+                        break
+                    }
+                }
+                .Err(ioe) => {
+                    if ioe.kind is .TimedOut {
+                        timed_out = true
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    let exit_code: u8 = if timed_out || net_broken {
+        std.sys.IoChild.abort(move child)
+        if timed_out { 124u8 } else { 1u8 }
+    } else {
+        let ex_res: Result<std.sys.Exit, std.sys.IoError> = try {
+            std.sys.IoChild.close_exit(move child)?
+        }
+        match ex_res {
+            .Ok(ex) => exit_to_u8(ex),
+            .Err(ioe) => {
+                if ioe.kind is .TimedOut {
+                    timed_out = true
+                    124u8
+                } else {
+                    1u8
+                }
+            }
+        }
+    }
+
+    if !net_broken {
+        let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
+        let ex_msg = ExecExit {
+            code: exit_code,
+            timed_out,
+            elapsed_us,
+            err_msg: if timed_out { "command timed out" } else { "" },
+        }
+        let _ = send_best_effort(fd, tx_lock, FT_EXEC_EXIT, 0u16, stream_id, encode_exec_exit(ex_msg))
+    }
+}
+
+priv fn run_sync_manifest_work(
+    fd: std.os.Fd,
+    tx_lock: view Mutex<CipherState>,
+    stream_id: u32,
+    flags: u16,
+    payload: [u8],
+) needs { std.sys.Net, std.sys.Fs } {
+    let resp = try {
+        let req = decode_sync_manifest_req(payload, flags)?
+        daemon_handle_sync_manifest(req)?
+    } catch {
+        e => SyncManifestResp {
+            needed_paths: Vec.new(),
+            files_deleted: 0,
+            bytes_saved: 0,
+            err_msg: "$e",
+        }
+    }
+    let wire = encode_sync_manifest_resp(resp)
+    let _ = send_best_effort(fd, tx_lock, FT_SYNC_MANIFEST_RESP, 0u16, stream_id, wire)
+}
+
+priv fn run_sync_bundle_work(
+    fd: std.os.Fd,
+    tx_lock: view Mutex<CipherState>,
+    stream_id: u32,
+    flags: u16,
+    payload: [u8],
+) needs { std.sys.Net, std.sys.Fs } {
+    let resp = try {
+        let req = decode_sync_bundle_req(payload, flags)?
+        daemon_handle_sync_bundle(req)?
+    } catch {
+        e => SyncBundleResp {
+            files_written: 0,
+            bytes_written: 0,
+            err_msg: "$e",
+        }
+    }
+    let wire = encode_sync_bundle_resp(resp)
+    let _ = send_best_effort(fd, tx_lock, FT_SYNC_BUNDLE_RESP, 0u16, stream_id, wire)
+}
+
+/// Handles one client TCP connection from initial Ed25519+X25519 handshake through multiplexed streams.
+pub fn handle_daemon_connection(
+    move fd: std.os.Fd,
+    auth_keys: [AuthorizedKey],
+    replay: view Mutex<ReplayCache>,
+    last_activity_ns: Atomic<u64>,
+    conn_count: Atomic<u64>,
+) needs { std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move fd)
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(fd, false)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb_ok {
+        return
+    }
+    let _ = conn_count.fetch_add(1, std.sync.Ordering.Relaxed)
+    last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
+
+    let rbuf = std.bytes.Bytes.with_capacity(4096)
+    let hs_res: Result<(CipherState, CipherState), BsshError> = try {
+        server_handshake(fd, mut rbuf, auth_keys, replay)?
+    }
+    let .Ok(pair) = hs_res else {
+        return
+    }
+    let tx_lock = Mutex.new(pair.0)
+    defer { let _ = Mutex.into_inner(move tx_lock) }
+    let rx = pair.1
+
+    // Fixed stream worker pool per authenticated connection: zero unbounded Task growth & 12x parallel multiplexing!
+    let work_ch = std.sync.Channel.new<StreamWork>(0)
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(STREAM_WORK_WORKERS)
+        for _ in 0..STREAM_WORK_WORKERS {
+            let t = fork {
+                while true {
+                    let item_res: Result<StreamWork, std.sync.ChannelClosed> = try { work_ch.recv()? }
+                    let .Ok(item) = item_res else { break }
+                    last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
+                    match item {
+                        .Exec { stream_id, payload } => {
+                            execute_stream_request(fd, tx_lock, stream_id, payload)
+                        }
+                        .SyncManifest { stream_id, flags, payload } => {
+                            run_sync_manifest_work(fd, tx_lock, stream_id, flags, payload)
+                        }
+                        .SyncBundle { stream_id, flags, payload } => {
+                            run_sync_bundle_work(fd, tx_lock, stream_id, flags, payload)
+                        }
+                    }
+                    last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
+                }
+            }
+            workers.push(move t)
+        }
+
+        // Connection reader loop
+        while true {
+            let fr_res: Result<Frame, BsshError> = try {
+                read_encrypted_frame(fd, mut rbuf, mut rx)?
+            }
+            let .Ok(frame) = fr_res else {
+                break
+            }
+            last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
+            let ftype = frame.frame_type
+            let sid = frame.stream_id
+            if ftype == FT_CLOSE {
+                break
+            } else if ftype == FT_PING {
+                let sres: Result<(), BsshError> = try {
+                    send_encrypted_locked(fd, tx_lock, FT_PONG, 0u16, sid, frame.payload)?
+                }
+                if sres is .Err(_) {
+                    break
+                }
+            } else if ftype == FT_EXEC_REQ {
+                let _ = work_ch.try_send(StreamWork.Exec { stream_id: sid, payload: move frame.payload })
+            } else if ftype == FT_SYNC_MANIFEST_REQ {
+                let _ = work_ch.try_send(StreamWork.SyncManifest {
+                    stream_id: sid,
+                    flags: frame.flags,
+                    payload: move frame.payload,
+                })
+            } else if ftype == FT_SYNC_BUNDLE_REQ {
+                let _ = work_ch.try_send(StreamWork.SyncBundle {
+                    stream_id: sid,
+                    flags: frame.flags,
+                    payload: move frame.payload,
+                })
+            } else {
+                let _ = send_best_effort(fd, tx_lock, FT_ERROR, 0u16, sid, "unknown frame type")
+                break
+            }
+        }
+
+        std.sync.Channel.close(work_ch)
+        for w in move workers {
+            std.tasks.Task.join_ok(move w)
+        }
+    }
+    std.sync.Channel.release(move work_ch)
+}
+
+/// Runs the daemon accept loop on an already-bound listener until `stop_flag` becomes true or `idle_timeout_s` elapses.
+pub fn serve_daemon_listener(
+    move listener: std.os.Fd,
+    auth_keys: Vec<AuthorizedKey>,
+    idle_timeout_s: u64,
+    stop_flag: Atomic<bool>,
+    conn_count: Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    defer std.sys.Net.close_quiet(move listener)
+    try { std.sys.Net.set_nonblocking(listener, true)? } catch { e => fail io_err(e) }
+
+    let poller = try { std.sys.Poll.open()? } catch { e => fail io_err(e) }
+    defer { let _ = close_poller_best_effort(mut poller) }
+    try {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    } catch {
+        e => fail io_err(e)
+    }
+
+    let replay = Mutex.new(ReplayCache.new(8192))
+    defer { let _ = Mutex.into_inner(move replay) }
+    let last_activity_ns = Atomic.new(std.perf.now_ns())
+    let active_conns = Atomic.new(0u64)
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(0)
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(DAEMON_CONN_WORKERS)
+        for _ in 0..DAEMON_CONN_WORKERS {
+            let t = fork {
+                while true {
+                    let got: Result<std.os.Fd, std.sync.ChannelClosed> = try { conn_ch.recv()? }
+                    let .Ok(cfd) = got else { break }
+                    let _ = active_conns.fetch_add(1, std.sync.Ordering.Relaxed)
+                    handle_daemon_connection(move cfd, auth_keys, replay, last_activity_ns, conn_count)
+                    let _ = active_conns.fetch_sub(1, std.sync.Ordering.Relaxed)
+                }
+            }
+            workers.push(move t)
+        }
+
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        let poll_ns: u64 = 50_000_000u64 // 50 ms wakeup for clean stop/idle checks (zero latency when sockets arrive!)
+        while !stop_flag.load(std.sync.Ordering.Acquire) {
+            let n_res: Result<u64, std.sys.IoError> = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(poll_ns))?
+            }
+            if n_res is .Ok(n) && n > 0 {
+                while true {
+                    let acc: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(listener)? }
+                    match acc {
+                        .Ok(cfd) => {
+                            last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
+                            match conn_ch.try_send(move cfd) {
+                                .Ok(_) => (),
+                                .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                                .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                            }
+                        }
+                        .Err(ioe) => {
+                            if ioe.kind is .WouldBlock {
+                                break
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            if idle_timeout_s > 0 && active_conns.load(std.sync.Ordering.Relaxed) == 0 {
+                let now = std.perf.now_ns()
+                let last = last_activity_ns.load(std.sync.Ordering.Relaxed)
+                if now >= last && (now - last) >= idle_timeout_s * 1_000_000_000u64 {
+                    break
+                }
+            }
+        }
+
+        std.sync.Channel.close(conn_ch)
+        for w in move workers {
+            std.tasks.Task.join_ok(move w)
+        }
+    }
+    std.sync.Channel.close_drain(move conn_ch) { move cfd => std.sys.Net.close_quiet(move cfd) }
+}
+
+pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+    let addr = parse_listen_addr(cfg.listen, cfg.allow_public)?
+    let auth_keys = load_authorized_keys(cfg.authorized_keys_path)?
+
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 })?
+    } catch {
+        e => fail io_err(e)
+    }
+    let bound_port = try { std.sys.Net.local_port(listener)? } catch { e => {
+        std.sys.Net.close_quiet(move listener)
+        fail io_err(e)
+    } }
+
+    if !cfg.pid_file.is_empty() {
+        let pid = std.sys.Process.pid()
+        let pid_res: Result<(), BsshError> = try {
+            write_file_atomic_mode(cfg.pid_file, "$pid\n", 0o644u32)?
+        }
+        if pid_res is .Err(e) {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+
+    std.sys.Stdio.eprintln("bssh daemon listening on ${addr.ip().text()}:$bound_port (${auth_keys.len()} authorized ed25519 keys)")
+
+    let stop_flag = Atomic.new(false)
+    let conn_count = Atomic.new(0u64)
+    serve_daemon_listener(move listener, auth_keys, cfg.idle_timeout_s, stop_flag, conn_count)?
+}

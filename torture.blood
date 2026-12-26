@@ -1,0 +1,644 @@
+namespace bssh
+
+@derive(std.Json)
+pub struct TortureCheckItem {
+    pub name: str,
+    pub passed: bool,
+    pub detail: str,
+    pub elapsed_ms: u64,
+}
+
+@derive(std.Json)
+pub struct TortureReport {
+    pub passed: u64,
+    pub total: u64,
+    pub ok: bool,
+    pub checks: Vec<TortureCheckItem>,
+}
+
+priv layer BsshOffEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "BSSH_OFF" { .Some("1") } else { .None }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "BSSH_OFF" {
+            let b = std.bytes.Bytes.with_capacity(1)
+            b.push_byte(49u8)
+            .Some(move b)
+        } else {
+            .None
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "localhost" }
+}
+
+priv fn send_raw_best_effort(fd: std.os.Fd, bytes: [u8]) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn close_tmp_best_effort(move tmp: std.r#test.TempDir) -> bool needs { std.sys.Fs } {
+    try {
+        std.r#test.TempDir.close(move tmp)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn check_1_auth_and_exec(addr: str, kp: Ed25519Keypair) -> str needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { BsshError } {
+    let conn = ClientConn.connect(addr, kp)?
+    let res: Result<str, BsshError> = try {
+        // Case A: exit 0 + stdout
+        let r0 = conn.exec_direct(ExecReq {
+            cwd: "",
+            timeout_ms: 5000,
+            argv: ["/bin/sh", "-c", "printf 'hello-bssh-stdout\n'"],
+        }, false)?
+        if r0.exit_code != 0u8 || !std.bytes.eq(r0.stdout, "hello-bssh-stdout\n") || !r0.stderr.is_empty() {
+            fail BsshError.Proto { msg: "exit 0 check failed: code=${r0.exit_code}" }
+        }
+
+        // Case B: exit 1 + stderr
+        let r1 = conn.exec_direct(ExecReq {
+            cwd: "",
+            timeout_ms: 5000,
+            argv: ["/bin/sh", "-c", "printf 'err-stream-1\n' >&2; exit 1"],
+        }, false)?
+        if r1.exit_code != 1u8 || !r1.stdout.is_empty() || !std.bytes.eq(r1.stderr, "err-stream-1\n") {
+            fail BsshError.Proto { msg: "exit 1 check failed: code=${r1.exit_code}" }
+        }
+
+        // Case C: exit 42 + both stdout & stderr
+        let r42 = conn.exec_direct(ExecReq {
+            cwd: "",
+            timeout_ms: 5000,
+            argv: ["/bin/sh", "-c", "printf 'out42'; printf 'err42' >&2; exit 42"],
+        }, false)?
+        if r42.exit_code != 42u8 || !std.bytes.eq(r42.stdout, "out42") || !std.bytes.eq(r42.stderr, "err42") {
+            fail BsshError.Proto { msg: "exit 42 check failed: code=${r42.exit_code}" }
+        }
+
+        "Ed25519+X25519+AEAD verified; stdout/stderr + exit codes 0, 1, 42 exact"
+    }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(msg) => msg,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn check_2_crypto_adversarial(addr_str: str, valid_kp: Ed25519Keypair) -> str needs { std.sys.Net, std.sys.Random } fails { BsshError } {
+    let addr = parse_remote_addr(addr_str)?
+
+    // (a) Wrong Ed25519 key -> MUST reject
+    let rogue_kp = generate_ed25519_keypair()?
+    let rogue_res: Result<ClientConn, BsshError> = try { ClientConn.connect(addr_str, rogue_kp)? }
+    match move rogue_res {
+        .Ok(c) => {
+            ClientConn.close(move c)
+            fail BsshError.Auth { msg: "SECURITY FAILURE: rogue Ed25519 key was accepted!" }
+        }
+        .Err(_) => (),
+    }
+
+    // (b) Tampered AEAD ciphertext bit-flip -> MUST reject
+    let c_tamper = ClientConn.connect(addr_str, valid_kp)?
+    let ClientConn { fd: tfd, rbuf: trbuf, tx: ttx, rx: trx, next_stream: _ } = move c_tamper
+    let tamper_ok = false
+    let sealed_res: Result<Vec<u8>, BsshError> = try { seal_frame(mut ttx, FT_PING, 0u16, 1u32, "12345678")? }
+    if sealed_res is .Ok(mut_wire) {
+        // Flip 1 bit in the encrypted payload byte (after 16-byte header)
+        mut_wire[16] = mut_wire[16] ^ 0x01u8
+        let _ = send_raw_best_effort(tfd, mut_wire)
+        let resp_res: Result<Frame, BsshError> = try { read_encrypted_frame(tfd, mut trbuf, mut trx)? }
+        if resp_res is .Err(_) {
+            tamper_ok = true
+        }
+    }
+    std.sys.Net.close_quiet(move tfd)
+    if !tamper_ok {
+        fail BsshError.Crypto { msg: "SECURITY FAILURE: tampered AEAD ciphertext was not rejected!" }
+    }
+
+    // (c) Tampered AEAD header/AAD bit-flip -> MUST reject
+    let c_aad = ClientConn.connect(addr_str, valid_kp)?
+    let ClientConn { fd: afd, rbuf: arbuf, tx: atx, rx: arx, next_stream: _ } = move c_aad
+    let aad_ok = false
+    let aad_wire_res: Result<Vec<u8>, BsshError> = try { seal_frame(mut atx, FT_PING, 0u16, 1u32, "12345678")? }
+    if aad_wire_res is .Ok(mut_wire) {
+        // Flip 1 bit in stream_id byte inside the 16-byte header (AAD)
+        mut_wire[11] = mut_wire[11] ^ 0x01u8
+        let _ = send_raw_best_effort(afd, mut_wire)
+        let resp_res: Result<Frame, BsshError> = try { read_encrypted_frame(afd, mut arbuf, mut arx)? }
+        if resp_res is .Err(_) {
+            aad_ok = true
+        }
+    }
+    std.sys.Net.close_quiet(move afd)
+    if !aad_ok {
+        fail BsshError.Crypto { msg: "SECURITY FAILURE: tampered header AAD was not rejected!" }
+    }
+
+    // (d1) Replayed handshake CLIENT_HELLO nonce -> MUST reject
+    let fixed_ephem_priv = random_bytes_32()?
+    let fixed_ephem_pub = std.crypto.x25519_public(fixed_ephem_priv)
+    let fixed_nonce = random_bytes_32()?
+    let hello = std.bytes.Bytes.with_capacity(64)
+    hello.push_bytes(fixed_ephem_pub)
+    hello.push_bytes(fixed_nonce)
+
+    let fd1 = try { std.sys.Net.connect(addr, .None)? } catch { e => fail io_err(e) }
+    let rbuf1 = std.bytes.Bytes.with_capacity(128)
+    let hs1_res: Result<([u8; 16], ParsedHeader, Vec<u8>), BsshError> = try {
+        write_plain_frame(fd1, FT_CLIENT_HELLO, 0u16, 0u32, hello)?
+        read_raw_frame(fd1, mut rbuf1)?
+    }
+    std.sys.Net.close_quiet(move fd1)
+    if hs1_res is .Err(e) {
+        fail e
+    }
+
+    let fd2 = try { std.sys.Net.connect(addr, .None)? } catch { e => fail io_err(e) }
+    let rbuf2 = std.bytes.Bytes.with_capacity(128)
+    let replay_hs_rejected = false
+    let hs2_res: Result<([u8; 16], ParsedHeader, Vec<u8>), BsshError> = try {
+        write_plain_frame(fd2, FT_CLIENT_HELLO, 0u16, 0u32, hello)?
+        read_raw_frame(fd2, mut rbuf2)?
+    }
+    if hs2_res is .Err(_) {
+        replay_hs_rejected = true
+    }
+    std.sys.Net.close_quiet(move fd2)
+    if !replay_hs_rejected {
+        fail BsshError.Auth { msg: "SECURITY FAILURE: replayed handshake nonce was not rejected!" }
+    }
+
+    // (d2) Replayed encrypted frame (same seq nonce twice) -> MUST reject
+    let c_rep = ClientConn.connect(addr_str, valid_kp)?
+    let ClientConn { fd: rfd, rbuf: rrbuf, tx: rtx, rx: rrx, next_stream: _ } = move c_rep
+    let replay_frame_rejected = false
+    let wire_rep_res: Result<Vec<u8>, BsshError> = try { seal_frame(mut rtx, FT_PING, 0u16, 1u32, "ping0001")? }
+    if wire_rep_res is .Ok(wire_rep) {
+        // Send valid frame #1 -> should get PONG
+        let _ = send_raw_best_effort(rfd, wire_rep)
+        let first_ok = (try { read_encrypted_frame(rfd, mut rrbuf, mut rrx)? }) is .Ok(_)
+        if first_ok {
+            // Replay EXACT same wire bytes (duplicate nonce/seq) -> daemon MUST reject & disconnect!
+            let _ = send_raw_best_effort(rfd, wire_rep)
+            let second_res: Result<Frame, BsshError> = try { read_encrypted_frame(rfd, mut rrbuf, mut rrx)? }
+            if second_res is .Err(_) {
+                replay_frame_rejected = true
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move rfd)
+    if !replay_frame_rejected {
+        fail BsshError.Crypto { msg: "SECURITY FAILURE: replayed encrypted frame was not rejected!" }
+    }
+
+    // (e) Unauthenticated EXEC_REQ frame sent before handshake -> MUST reject
+    let fd_unauth = try { std.sys.Net.connect(addr, .None)? } catch { e => fail io_err(e) }
+    let rbuf_unauth = std.bytes.Bytes.with_capacity(128)
+    let fake_exec = encode_exec_req(ExecReq { cwd: "", timeout_ms: 1000, argv: ["/bin/echo", "pwned"] })
+    let unauth_rejected = false
+    let unauth_res: Result<([u8; 16], ParsedHeader, Vec<u8>), BsshError> = try {
+        write_plain_frame(fd_unauth, FT_EXEC_REQ, 0u16, 1u32, fake_exec)?
+        read_raw_frame(fd_unauth, mut rbuf_unauth)?
+    }
+    if unauth_res is .Err(_) {
+        unauth_rejected = true
+    }
+    std.sys.Net.close_quiet(move fd_unauth)
+    if !unauth_rejected {
+        fail BsshError.Auth { msg: "SECURITY FAILURE: unauthenticated EXEC_REQ was not rejected!" }
+    }
+
+    // (f) Oversized frame length (> MAX_FRAME_LEN) -> MUST reject immediately
+    let fd_big = try { std.sys.Net.connect(addr, .None)? } catch { e => fail io_err(e) }
+    let rbuf_big = std.bytes.Bytes.with_capacity(128)
+    let bad_hdr = encode_header(FT_CLIENT_HELLO, 0u16, 0u32, MAX_FRAME_LEN + 1024u32)
+    let big_rejected = false
+    let big_res: Result<([u8; 16], ParsedHeader, Vec<u8>), BsshError> = try {
+        try { std.sys.Net.send(fd_big, bad_hdr)? } catch { e => fail io_err(e) }
+        read_raw_frame(fd_big, mut rbuf_big)?
+    }
+    if big_res is .Err(_) {
+        big_rejected = true
+    }
+    std.sys.Net.close_quiet(move fd_big)
+    if !big_rejected {
+        fail BsshError.Proto { msg: "SECURITY FAILURE: oversized frame was not rejected!" }
+    }
+
+    "7/7 adversarial attacks rejected (rogue key, ciphertext bit-flip, AAD flip, handshake replay, frame replay, unauth exec, oversized frame)"
+}
+
+priv fn check_3_multiplexed_10x(addr_str: str, kp: Ed25519Keypair) -> str needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { BsshError } {
+    let conn = ClientConn.connect(addr_str, kp)?
+    let ClientConn { fd, rbuf: init_rbuf, tx, rx, next_stream: _ } = move conn
+    defer std.sys.Net.close_quiet(move fd)
+
+    let tx_lock = Mutex.new(tx)
+    defer { let _ = Mutex.into_inner(move tx_lock) }
+    let rbuf_box = Mutex.new(move init_rbuf)
+    defer { let _ = Mutex.into_inner(move rbuf_box) }
+    let slots = Mutex.new(Vec.new<StreamSlot>())
+    defer {
+        let leftover = Mutex.into_inner(move slots)
+        for slot in move leftover {
+            let StreamSlot { stream_id: _, sink } = move slot
+            std.sync.Sink.release(move sink)
+        }
+    }
+
+    let ok_count = Atomic.new(0u64)
+    let big_bytes = Atomic.new(0u64)
+
+    scope {
+        let reader = fork {
+            let rbuf = rbuf_box.with { mut b => std.mem.replace(mut b, std.bytes.Bytes.new()) }
+            let local_rx = rx
+            while true {
+                let fr_res: Result<Frame, BsshError> = try { read_encrypted_frame(fd, mut rbuf, mut local_rx)? }
+                let .Ok(frame) = fr_res else { break }
+                dispatch_demux_frame(slots, move frame)
+            }
+            close_all_demux_streams(slots)
+        }
+
+        // Launch 10 concurrent multiplexed exec streams over the SAME single encrypted TCP connection!
+        let stream_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(10)
+        for idx in 0..10u64 {
+            let sid = (idx + 1).to_u32()
+            let t = fork {
+                let ch = register_stream(slots, sid)
+                defer {
+                    unregister_stream(slots, sid)
+                    std.sync.Channel.release(move ch)
+                }
+                let is_big = idx == 0
+                let expected_code = if is_big { 0u8 } else { ((idx % 7) + 1).to_u8() }
+                let req = if is_big {
+                    // 1 MiB exact stdout stream (16 * 65536 = 1,048,576 bytes)
+                    ExecReq {
+                        cwd: "",
+                        timeout_ms: 15000,
+                        argv: ["/bin/dd", "if=/dev/zero", "bs=65536", "count=16"],
+                    }
+                } else {
+                    ExecReq {
+                        cwd: "",
+                        timeout_ms: 10000,
+                        argv: ["/bin/sh", "-c", "printf 'mux-stream-$idx-ok'; exit $expected_code"],
+                    }
+                }
+                let wire = encode_exec_req(req)
+                let sres: Result<(), BsshError> = try {
+                    send_encrypted_locked(fd, tx_lock, FT_EXEC_REQ, 0u16, sid, wire)?
+                }
+                if sres is .Ok(_) {
+                    let out = std.bytes.Bytes.with_capacity(if is_big { 1_048_576 } else { 64 })
+                    let got_exit: Option<u8> = .None
+                    while true {
+                        let fr_res: Result<Frame, std.sync.ChannelClosed> = try { ch.recv()? }
+                        let .Ok(frame) = fr_res else { break }
+                        if frame.frame_type == FT_EXEC_STDOUT {
+                            out.push_bytes(frame.payload)
+                        } else if frame.frame_type == FT_EXEC_EXIT {
+                            if (try { decode_exec_exit(frame.payload)? }) is .Ok(ex) {
+                                got_exit = .Some(ex.code)
+                            }
+                            break
+                        }
+                    }
+
+                    if got_exit is .Some(code) && code == expected_code {
+                        if is_big {
+                            if out.len() == 1_048_576 {
+                                let all_zero = true
+                                let v = out.view_of()
+                                for b in v {
+                                    if b != 0u8 {
+                                        all_zero = false
+                                        break
+                                    }
+                                }
+                                if all_zero {
+                                    big_bytes.store(out.len(), std.sync.Ordering.Relaxed)
+                                    let _ = ok_count.fetch_add(1, std.sync.Ordering.Relaxed)
+                                }
+                            }
+                        } else {
+                            let expected_str = "mux-stream-$idx-ok"
+                            if std.bytes.eq(out, expected_str) {
+                                let _ = ok_count.fetch_add(1, std.sync.Ordering.Relaxed)
+                            }
+                        }
+                    }
+                }
+            }
+            stream_tasks.push(move t)
+        }
+
+        for st in move stream_tasks {
+            std.tasks.Task.join_ok(move st)
+        }
+        let _ = try {
+            send_encrypted_locked(fd, tx_lock, FT_CLOSE, 0u16, 0u32, "")?
+            true
+        } catch {
+            BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+        }
+        let _ = try {
+            std.sys.Net.shutdown_write(fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.tasks.Task.join_ok(move reader)
+    }
+
+    let passed = ok_count.load(std.sync.Ordering.Relaxed)
+    let got_big = big_bytes.load(std.sync.Ordering.Relaxed)
+    if passed != 10 || got_big != 1_048_576 {
+        fail BsshError.Proto { msg: "multiplex stress failed: passed=$passed/10 big_bytes=$got_big" }
+    }
+    "10/10 concurrent multiplexed exec streams passed (incl. 1,048,576B stdout stream, 0 corruption)"
+}
+
+priv fn check_4_delta_sync_500(addr_str: str, kp: Ed25519Keypair, work_root: str) -> str needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    let src_dir = std.path.join(work_root, "sync_src")
+    let dst_dir = std.path.join(work_root, "sync_dst")
+    try {
+        std.sys.Fs.make_dir_all(src_dir)?
+        std.sys.Fs.make_dir_all(std.path.join(src_dir, "bin"))?
+        std.sys.Fs.make_dir_all(std.path.join(src_dir, "build"))?
+        std.sys.Fs.make_dir_all(std.path.join(src_dir, ".git"))?
+    } catch {
+        e => fail io_err(e)
+    }
+
+    // Create .gitignore, secret-fenced files, git metadata, executable script, and 498 regular files (+ .gitignore + bin/run.sh = 500 legitimate files)
+    write_file_atomic_mode(std.path.join(src_dir, ".gitignore"), "*.log\nbuild/\n", 0o644u32)?
+    write_file_atomic_mode(std.path.join(src_dir, "bin/run.sh"), "#!/bin/sh\necho ok\n", 0o755u32)?
+    write_file_atomic_mode(std.path.join(src_dir, ".env"), "SECRET_TOKEN=never_leak\n", 0o600u32)?
+    write_file_atomic_mode(std.path.join(src_dir, "server.pem"), "FAKE-PEM-MATERIAL\n", 0o600u32)?
+    write_file_atomic_mode(std.path.join(src_dir, "id_rsa"), "FAKE-PRIVATE-KEY\n", 0o600u32)?
+    write_file_atomic_mode(std.path.join(src_dir, "tls.key"), "FAKE-TLS-KEY\n", 0o600u32)?
+    write_file_atomic_mode(std.path.join(src_dir, "debug.log"), "ignored log\n", 0o644u32)?
+    write_file_atomic_mode(std.path.join(src_dir, "build/out.bin"), "ignored build\n", 0o644u32)?
+    write_file_atomic_mode(std.path.join(src_dir, ".git/HEAD"), "ref: refs/heads/main\n", 0o644u32)?
+
+    for d in 0..10u64 {
+        let sub = std.path.join(src_dir, "pkg_$d")
+        try { std.sys.Fs.make_dir_all(sub)? } catch { e => fail io_err(e) }
+    }
+    for i in 0..498u64 {
+        let d = i % 10
+        let fpath = std.path.join(src_dir, "pkg_$d/mod_$i.txt")
+        write_file_atomic_mode(fpath, "module-$i content payload line 0123456789abcdef\n", 0o644u32)?
+    }
+
+    let conn = ClientConn.connect(addr_str, kp)?
+    let res: Result<str, BsshError> = try {
+        // 1. Cold sync of 500 files
+        let cold = conn.sync_dir(src_dir, dst_dir, SyncOptions { delete_extra: false, dry_run: false })?
+        if cold.files_scanned != 500 || cold.files_transferred != 500 || cold.secret_fenced != 4 {
+            fail BsshError.Sync {
+                msg: "cold sync mismatch: scanned=${cold.files_scanned} transferred=${cold.files_transferred} fenced=${cold.secret_fenced}"
+            }
+        }
+
+        // Verify zero secret leaks & zero gitignore/.git leaks
+        let forbidden: Vec<str> = [".env", "server.pem", "id_rsa", "tls.key", "debug.log", "build/out.bin", ".git/HEAD"]
+        for bad in forbidden {
+            let p = std.path.join(dst_dir, bad)
+            let leaked = try { std.sys.Fs.exists(p)? } catch { e => fail io_err(e) }
+            if leaked {
+                fail BsshError.Sync { msg: "SECURITY FAILURE: forbidden/secret file leaked to remote: $bad" }
+            }
+        }
+
+        // Verify +x executable bit preserved on bin/run.sh
+        let remote_script = std.path.join(dst_dir, "bin/run.sh")
+        let st = try { std.sys.Fs.lstat(remote_script)? } catch { e => fail io_err(e) }
+        if (st.mode & 0o111u16) == 0u16 {
+            fail BsshError.Sync { msg: "executable bit (+x) was NOT preserved on bin/run.sh" }
+        }
+
+        // 2. Edit EXACTLY 2 files -> incremental delta sync MUST transfer ONLY 2 files and skip 498!
+        let f1 = std.path.join(src_dir, "pkg_0/mod_0.txt")
+        let f2 = std.path.join(src_dir, "pkg_5/mod_255.txt")
+        write_file_atomic_mode(f1, "UPDATED-FILE-ONE-DELTA\n", 0o644u32)?
+        write_file_atomic_mode(f2, "UPDATED-FILE-TWO-DELTA\n", 0o644u32)?
+
+        let delta = conn.sync_dir(src_dir, dst_dir, SyncOptions { delete_extra: false, dry_run: false })?
+        if delta.files_scanned != 500 || delta.files_transferred != 2 || delta.files_skipped != 498 {
+            fail BsshError.Sync {
+                msg: "delta sync mismatch: scanned=${delta.files_scanned} transferred=${delta.files_transferred} skipped=${delta.files_skipped}"
+            }
+        }
+        let r1 = try {
+            std.sys.Fs.read_text(std.path.join(dst_dir, "pkg_0/mod_0.txt"))?
+        } catch {
+            std.sys.IoError { path: p, .. } => fail BsshError.Io { msg: "read r1 failed: $p" },
+            std.Malformed { .. } => fail BsshError.Sync { msg: "r1 invalid utf8" },
+        }
+        let r2 = try {
+            std.sys.Fs.read_text(std.path.join(dst_dir, "pkg_5/mod_255.txt"))?
+        } catch {
+            std.sys.IoError { path: p, .. } => fail BsshError.Io { msg: "read r2 failed: $p" },
+            std.Malformed { .. } => fail BsshError.Sync { msg: "r2 invalid utf8" },
+        }
+        if r1 != "UPDATED-FILE-ONE-DELTA\n" || r2 != "UPDATED-FILE-TWO-DELTA\n" {
+            fail BsshError.Sync { msg: "delta updated file contents mismatch on remote" }
+        }
+
+        // 3. Delete 1 local file -> sync --delete removes it on remote
+        let del_src = std.path.join(src_dir, "pkg_1/mod_1.txt")
+        try { std.sys.Fs.remove(del_src)? } catch { e => fail io_err(e) }
+        let del_rep = conn.sync_dir(src_dir, dst_dir, SyncOptions { delete_extra: true, dry_run: false })?
+        if del_rep.files_deleted != 1 || del_rep.files_transferred != 0 {
+            fail BsshError.Sync { msg: "sync --delete mismatch: deleted=${del_rep.files_deleted} transferred=${del_rep.files_transferred}" }
+        }
+        let still_there = try { std.sys.Fs.exists(std.path.join(dst_dir, "pkg_1/mod_1.txt"))? } catch { e => fail io_err(e) }
+        if still_there {
+            fail BsshError.Sync { msg: "deleted file still exists on remote" }
+        }
+
+        "cold 500/500 (${cold.elapsed_ms}ms), delta 2/500 skipped 498 (${delta.elapsed_ms}ms), +x preserved, --delete verified, 0/4 secrets leaked"
+    }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(msg) => msg,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn check_5_killswitch_and_bind(addr_str: str, key_path: str, conn_count: Atomic<u64>) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+    // (a) Refuse 0.0.0.0 without --allow-public
+    let pub_refused = (try { parse_listen_addr("0.0.0.0:2222", false)? }) is .Err(_)
+    if !pub_refused {
+        fail BsshError.Config { msg: "SECURITY FAILURE: 0.0.0.0 bind allowed without --allow-public!" }
+    }
+    let pub_v6_refused = (try { parse_listen_addr("[::]:2222", false)? }) is .Err(_)
+    if !pub_v6_refused {
+        fail BsshError.Config { msg: "SECURITY FAILURE: [::] bind allowed without --allow-public!" }
+    }
+    let pub_explicit_ok = (try { parse_listen_addr("0.0.0.0:2222", true)? }) is .Ok(_)
+    if !pub_explicit_ok {
+        fail BsshError.Config { msg: "0.0.0.0 with --allow-public should be permitted" }
+    }
+
+    // (b) BSSH_OFF=1 clean opt-out with ZERO daemon connections made
+    let before_conns = conn_count.load(std.sync.Ordering.Relaxed)
+    let bypassed = provide { BsshOffEnv } {
+        let r: Result<ExecResult, BsshError> = try {
+            run_exec_command(addr_str, key_path, "", ExecReq { cwd: "", timeout_ms: 1000, argv: ["/bin/echo", "nope"] }, false)?
+        }
+        match r {
+            .Err(BsshError.Bypassed { .. }) => true,
+            _ => false,
+        }
+    }
+    let after_conns = conn_count.load(std.sync.Ordering.Relaxed)
+    if !bypassed || before_conns != after_conns {
+        fail BsshError.Config { msg: "BSSH_OFF=1 killswitch failed (bypassed=$bypassed conns $before_conns->$after_conns)" }
+    }
+
+    "BSSH_OFF=1 bypassed with 0 daemon connections; 0.0.0.0 & [::] refused without --allow-public"
+}
+
+/// Runs the complete isolated loopback adversarial security & stress torture suite.
+pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+    let tmp = try {
+        std.r#test.TempDir.with_prefix("bssh_torture_")?
+    } catch {
+        e => fail io_err(e)
+    }
+    let root = tmp.path().clone()
+    defer { let _ = close_tmp_best_effort(move tmp) }
+    let key_path = std.path.join(root, "id_ed25519_test")
+    let auth_path = std.path.join(root, "authorized_keys")
+
+    let kp = write_keypair_files(key_path, "bssh-torture")?
+    let pub_line = encode_openssh_pubkey_line(kp.pubkey, "bssh-torture")
+    write_file_atomic_mode(auth_path, pub_line, 0o644u32)?
+    let auth_keys = load_authorized_keys(auth_path)?
+
+    let listener = try {
+        std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 },
+        )?
+    } catch {
+        e => fail io_err(e)
+    }
+    let port = try { std.sys.Net.local_port(listener)? } catch { e => {
+        std.sys.Net.close_quiet(move listener)
+        fail io_err(e)
+    } }
+    let addr_str = "127.0.0.1:$port"
+
+    let stop_flag = Atomic.new(false)
+    let conn_count = Atomic.new(0u64)
+    let checks: Vec<TortureCheckItem> = Vec.with_capacity(5)
+    let passed: u64 = 0
+
+    // Transfer linear listener cleanly into the daemon fork via a one-shot channel
+    let lch = std.sync.Channel.new<std.os.Fd>(1)
+    match lch.try_send(move listener) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+        .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+    }
+
+    scope {
+        let daemon_task = fork {
+            if (try { lch.recv()? }) is .Ok(lfd) {
+                let _ = try {
+                    serve_daemon_listener(move lfd, auth_keys, 0, stop_flag, conn_count)?
+                    true
+                } catch {
+                    BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+                }
+            }
+        }
+
+        // Check 1
+        let t1 = std.perf.now_ns()
+        let r1: Result<str, BsshError> = try { check_1_auth_and_exec(addr_str, kp)? }
+        let d1 = (std.perf.now_ns() - t1) / 1_000_000u64
+        match r1 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "auth_and_exec_fidelity", passed: true, detail, elapsed_ms: d1 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "auth_and_exec_fidelity", passed: false, detail: "$e", elapsed_ms: d1 }),
+        }
+
+        // Check 2
+        let t2 = std.perf.now_ns()
+        let r2: Result<str, BsshError> = try { check_2_crypto_adversarial(addr_str, kp)? }
+        let d2 = (std.perf.now_ns() - t2) / 1_000_000u64
+        match r2 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "crypto_adversarial_rejection", passed: true, detail, elapsed_ms: d2 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "crypto_adversarial_rejection", passed: false, detail: "$e", elapsed_ms: d2 }),
+        }
+
+        // Check 3
+        let t3 = std.perf.now_ns()
+        let r3: Result<str, BsshError> = try { check_3_multiplexed_10x(addr_str, kp)? }
+        let d3 = (std.perf.now_ns() - t3) / 1_000_000u64
+        match r3 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "multiplexed_concurrency_10x", passed: true, detail, elapsed_ms: d3 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "multiplexed_concurrency_10x", passed: false, detail: "$e", elapsed_ms: d3 }),
+        }
+
+        // Check 4
+        let t4 = std.perf.now_ns()
+        let r4: Result<str, BsshError> = try { check_4_delta_sync_500(addr_str, kp, root)? }
+        let d4 = (std.perf.now_ns() - t4) / 1_000_000u64
+        match r4 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "delta_sync_500_and_secret_fence", passed: true, detail, elapsed_ms: d4 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "delta_sync_500_and_secret_fence", passed: false, detail: "$e", elapsed_ms: d4 }),
+        }
+
+        // Check 5
+        let t5 = std.perf.now_ns()
+        let r5: Result<str, BsshError> = try { check_5_killswitch_and_bind(addr_str, key_path, conn_count)? }
+        let d5 = (std.perf.now_ns() - t5) / 1_000_000u64
+        match r5 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "killswitch_and_bind_guard", passed: true, detail, elapsed_ms: d5 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "killswitch_and_bind_guard", passed: false, detail: "$e", elapsed_ms: d5 }),
+        }
+
+        stop_flag.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move daemon_task)
+    }
+
+    std.sync.Channel.close_drain(move lch) { move lfd => std.sys.Net.close_quiet(move lfd) }
+
+    let total = checks.len()
+    TortureReport { passed, total, ok: passed == total, checks }
+}

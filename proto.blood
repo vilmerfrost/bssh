@@ -1,0 +1,554 @@
+namespace bssh
+
+pub const PROTO_VERSION: u8 = 1u8
+pub const HEADER_LEN: u64 = 16
+pub const AEAD_TAG_LEN: u64 = 16
+pub const MAX_FRAME_LEN: u32 = 4_194_304u32
+
+pub const FLAG_ENCRYPTED: u16 = 0x0001u16
+pub const FLAG_COMPRESSED: u16 = 0x0002u16
+
+// Handshake frames (unencrypted, stream_id = 0)
+pub const FT_CLIENT_HELLO: u8 = 0x01u8
+pub const FT_SERVER_CHALLENGE: u8 = 0x02u8
+
+// Auth frames (encrypted with derived session keys, stream_id = 0)
+pub const FT_CLIENT_AUTH: u8 = 0x03u8
+pub const FT_AUTH_OK: u8 = 0x04u8
+pub const FT_AUTH_ERR: u8 = 0x05u8
+
+// Authenticated session frames (MUST be AEAD-encrypted)
+pub const FT_PING: u8 = 0x10u8
+pub const FT_PONG: u8 = 0x11u8
+
+pub const FT_EXEC_REQ: u8 = 0x20u8
+pub const FT_EXEC_STDOUT: u8 = 0x21u8
+pub const FT_EXEC_STDERR: u8 = 0x22u8
+pub const FT_EXEC_EXIT: u8 = 0x23u8
+
+pub const FT_SYNC_MANIFEST_REQ: u8 = 0x30u8
+pub const FT_SYNC_MANIFEST_RESP: u8 = 0x31u8
+pub const FT_SYNC_BUNDLE_REQ: u8 = 0x32u8
+pub const FT_SYNC_BUNDLE_RESP: u8 = 0x33u8
+
+pub const FT_ERROR: u8 = 0x7Fu8
+pub const FT_CLOSE: u8 = 0xFFu8
+
+pub struct Frame {
+    pub version: u8,
+    pub frame_type: u8,
+    pub flags: u16,
+    pub stream_id: u32,
+    pub payload: Vec<u8>,
+}
+
+@derive(Copy)
+pub struct CipherState {
+    pub key: [u8; 32],
+    pub iv: [u8; 12],
+    pub seq: u64,
+}
+
+pub fn CipherState.new(key: [u8; 32], iv: [u8; 12]) -> CipherState {
+    CipherState { key, iv, seq: 0 }
+}
+
+pub fn derive_nonce(iv: [u8; 12], seq: u64) -> [u8; 12] {
+    let out = iv
+    out[4] = out[4] ^ ((seq >> 56u64) & 0xFFu64).to_u8()
+    out[5] = out[5] ^ ((seq >> 48u64) & 0xFFu64).to_u8()
+    out[6] = out[6] ^ ((seq >> 40u64) & 0xFFu64).to_u8()
+    out[7] = out[7] ^ ((seq >> 32u64) & 0xFFu64).to_u8()
+    out[8] = out[8] ^ ((seq >> 24u64) & 0xFFu64).to_u8()
+    out[9] = out[9] ^ ((seq >> 16u64) & 0xFFu64).to_u8()
+    out[10] = out[10] ^ ((seq >> 8u64) & 0xFFu64).to_u8()
+    out[11] = out[11] ^ (seq & 0xFFu64).to_u8()
+    out
+}
+
+pub fn encode_header(frame_type: u8, flags: u16, stream_id: u32, payload_len: u32) -> [u8; 16] {
+    let h: [u8; 16] = [0u8; 16]
+    h[0] = 0x42u8 // 'B'
+    h[1] = 0x53u8 // 'S'
+    h[2] = 0x53u8 // 'S'
+    h[3] = 0x48u8 // 'H'
+    h[4] = PROTO_VERSION
+    h[5] = frame_type
+    h[6] = ((flags >> 8u16) & 0xFFu16).to_u8()
+    h[7] = (flags & 0xFFu16).to_u8()
+    h[8] = ((stream_id >> 24u32) & 0xFFu32).to_u8()
+    h[9] = ((stream_id >> 16u32) & 0xFFu32).to_u8()
+    h[10] = ((stream_id >> 8u32) & 0xFFu32).to_u8()
+    h[11] = (stream_id & 0xFFu32).to_u8()
+    h[12] = ((payload_len >> 24u32) & 0xFFu32).to_u8()
+    h[13] = ((payload_len >> 16u32) & 0xFFu32).to_u8()
+    h[14] = ((payload_len >> 8u32) & 0xFFu32).to_u8()
+    h[15] = (payload_len & 0xFFu32).to_u8()
+    h
+}
+
+@derive(Copy)
+pub struct ParsedHeader {
+    pub version: u8,
+    pub frame_type: u8,
+    pub flags: u16,
+    pub stream_id: u32,
+    pub length: u32,
+}
+
+pub fn parse_header(h: [u8; 16]) -> ParsedHeader fails { BsshError } {
+    if h[0] != 0x42u8 || h[1] != 0x53u8 || h[2] != 0x53u8 || h[3] != 0x48u8 {
+        fail BsshError.Proto { msg: "invalid frame magic" }
+    }
+    let version = h[4]
+    if version != PROTO_VERSION {
+        fail BsshError.Proto { msg: "unsupported protocol version $version" }
+    }
+    let frame_type = h[5]
+    let flags = std.bytes.load_u16_be(h, 6)
+    let stream_id = std.bytes.load_u32_be(h, 8)
+    let length = std.bytes.load_u32_be(h, 12)
+    if length > MAX_FRAME_LEN {
+        fail BsshError.Proto { msg: "oversized frame length $length > $MAX_FRAME_LEN" }
+    }
+    ParsedHeader { version, frame_type, flags, stream_id, length }
+}
+
+priv fn build_aad(header: [u8; 16], seq: u64) -> [u8; 24] {
+    let aad: [u8; 24] = [0u8; 24]
+    for i in 0..16u64 {
+        aad[i] = header[i]
+    }
+    aad[16] = ((seq >> 56u64) & 0xFFu64).to_u8()
+    aad[17] = ((seq >> 48u64) & 0xFFu64).to_u8()
+    aad[18] = ((seq >> 40u64) & 0xFFu64).to_u8()
+    aad[19] = ((seq >> 32u64) & 0xFFu64).to_u8()
+    aad[20] = ((seq >> 24u64) & 0xFFu64).to_u8()
+    aad[21] = ((seq >> 16u64) & 0xFFu64).to_u8()
+    aad[22] = ((seq >> 8u64) & 0xFFu64).to_u8()
+    aad[23] = (seq & 0xFFu64).to_u8()
+    aad
+}
+
+/// Seals a frame with ChaCha20-Poly1305 using monotonic sequence nonce and header+seq AAD.
+pub fn seal_frame(
+    mut state: CipherState,
+    frame_type: u8,
+    flags: u16,
+    stream_id: u32,
+    plain: [u8],
+) -> Vec<u8> fails { BsshError } {
+    if state.seq == std.u64.MAX {
+        fail BsshError.Crypto { msg: "nonce sequence exhausted" }
+    }
+    if plain.len() + AEAD_TAG_LEN > MAX_FRAME_LEN.to_u64() {
+        fail BsshError.Proto { msg: "frame payload exceeds MAX_FRAME_LEN" }
+    }
+    let wire_flags = flags | FLAG_ENCRYPTED
+    let wire_len = (plain.len() + AEAD_TAG_LEN).to_u32()
+    let header = encode_header(frame_type, wire_flags, stream_id, wire_len)
+    let aad = build_aad(header, state.seq)
+    let nonce = derive_nonce(state.iv, state.seq)
+
+    let out = std.bytes.Bytes.with_capacity(HEADER_LEN + wire_len.to_u64())
+    out.push_bytes(header)
+    try {
+        std.crypto.chacha20_poly1305_seal(state.key, nonce, aad, plain, mut out)?
+    } catch {
+        e => fail BsshError.Crypto { msg: "aead seal failed: $e" }
+    }
+    state.seq = state.seq + 1
+    out.into_vec()
+}
+
+/// Opens and authenticates an encrypted wire frame (rejects tampered ciphertext, tag, header, or replayed seq).
+pub fn open_frame(
+    mut state: CipherState,
+    header: [u8; 16],
+    wire_payload: [u8],
+) -> Frame fails { BsshError } {
+    if state.seq == std.u64.MAX {
+        fail BsshError.Crypto { msg: "nonce sequence exhausted" }
+    }
+    let ph = parse_header(header)?
+    if (ph.flags & FLAG_ENCRYPTED) == 0u16 {
+        fail BsshError.Proto { msg: "rejected unencrypted frame on encrypted channel" }
+    }
+    if wire_payload.len() != ph.length.to_u64() {
+        fail BsshError.Proto { msg: "wire payload length mismatch" }
+    }
+    if wire_payload.len() < AEAD_TAG_LEN {
+        fail BsshError.Proto { msg: "truncated encrypted payload" }
+    }
+    let aad = build_aad(header, state.seq)
+    let nonce = derive_nonce(state.iv, state.seq)
+    let plain = std.bytes.Bytes.with_capacity(wire_payload.len() - AEAD_TAG_LEN)
+    try {
+        std.crypto.chacha20_poly1305_open(state.key, nonce, aad, wire_payload, mut plain)?
+    } catch {
+        e => fail BsshError.Crypto { msg: "aead open failed (tampered or replayed frame): $e" }
+    }
+    state.seq = state.seq + 1
+    Frame {
+        version: ph.version,
+        frame_type: ph.frame_type,
+        flags: ph.flags,
+        stream_id: ph.stream_id,
+        payload: plain.into_vec(),
+    }
+}
+
+/// Encodes an unencrypted frame (used strictly for initial handshake frames `CLIENT_HELLO` and `SERVER_CHALLENGE`).
+pub fn encode_plain_frame(frame_type: u8, flags: u16, stream_id: u32, payload: [u8]) -> Vec<u8> fails { BsshError } {
+    if payload.len() > MAX_FRAME_LEN.to_u64() {
+        fail BsshError.Proto { msg: "plain frame exceeds MAX_FRAME_LEN" }
+    }
+    let header = encode_header(frame_type, flags, stream_id, payload.len().to_u32())
+    let out = std.bytes.Bytes.with_capacity(HEADER_LEN + payload.len())
+    out.push_bytes(header)
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+pub fn recv_exact_into(fd: std.os.Fd, mut rbuf: std.bytes.Bytes, want: u64) needs { std.sys.Net } fails { BsshError } {
+    while rbuf.len() < want {
+        let got = try {
+            std.sys.Net.recv(fd, mut rbuf)?
+        } catch {
+            e => fail io_err(e)
+        }
+        if got == 0 {
+            fail BsshError.Proto { msg: "unexpected EOF from peer" }
+        }
+    }
+}
+
+pub fn read_raw_frame(fd: std.os.Fd, mut rbuf: std.bytes.Bytes) -> ([u8; 16], ParsedHeader, Vec<u8>) needs { std.sys.Net } fails { BsshError } {
+    recv_exact_into(fd, mut rbuf, HEADER_LEN)?
+    let header: [u8; 16] = [0u8; 16]
+    let hv = rbuf.view_range(0, HEADER_LEN)
+    for i in 0..16u64 {
+        header[i] = hv[i]
+    }
+    let ph = parse_header(header)?
+    rbuf.consume(HEADER_LEN)
+
+    let plen = ph.length.to_u64()
+    if plen == 0 {
+        return (header, ph, Vec.new())
+    }
+    recv_exact_into(fd, mut rbuf, plen)?
+    let payload = std.bytes.Bytes.with_capacity(plen)
+    payload.push_bytes(rbuf.view_range(0, plen))
+    rbuf.consume(plen)
+    (header, ph, payload.into_vec())
+}
+
+pub fn write_plain_frame(
+    fd: std.os.Fd,
+    frame_type: u8,
+    flags: u16,
+    stream_id: u32,
+    payload: [u8],
+) needs { std.sys.Net } fails { BsshError } {
+    let wire = encode_plain_frame(frame_type, flags, stream_id, payload)?
+    try {
+        std.sys.Net.send(fd, wire)?
+    } catch {
+        e => fail io_err(e)
+    }
+}
+
+pub fn write_encrypted_frame(
+    fd: std.os.Fd,
+    mut tx: CipherState,
+    frame_type: u8,
+    flags: u16,
+    stream_id: u32,
+    payload: [u8],
+) needs { std.sys.Net } fails { BsshError } {
+    let wire = seal_frame(mut tx, frame_type, flags, stream_id, payload)?
+    try {
+        std.sys.Net.send(fd, wire)?
+    } catch {
+        e => fail io_err(e)
+    }
+}
+
+pub fn read_encrypted_frame(
+    fd: std.os.Fd,
+    mut rbuf: std.bytes.Bytes,
+    mut rx: CipherState,
+) -> Frame needs { std.sys.Net } fails { BsshError } {
+    let (header, _ph, wire_payload) = read_raw_frame(fd, mut rbuf)?
+    open_frame(mut rx, header, wire_payload)?
+}
+
+/// Client side of ephemeral X25519 + HKDF-SHA256 + Ed25519 challenge-response handshake.
+pub fn client_handshake(
+    fd: std.os.Fd,
+    mut rbuf: std.bytes.Bytes,
+    kp: Ed25519Keypair,
+) -> (CipherState, CipherState) needs { std.sys.Net, std.sys.Random } fails { BsshError } {
+    let c_ephem_priv = random_bytes_32()?
+    let c_ephem_pub = std.crypto.x25519_public(c_ephem_priv)
+    let c_nonce = random_bytes_32()?
+
+    // 1. Send CLIENT_HELLO (64 bytes: c_ephem_pub || c_nonce)
+    let hello = std.bytes.Bytes.with_capacity(64)
+    hello.push_bytes(c_ephem_pub)
+    hello.push_bytes(c_nonce)
+    write_plain_frame(fd, FT_CLIENT_HELLO, 0u16, 0u32, hello)?
+
+    // 2. Receive SERVER_CHALLENGE (64 bytes: s_ephem_pub || s_challenge)
+    let (_hdr, ph, chal_payload) = read_raw_frame(fd, mut rbuf)?
+    if ph.frame_type != FT_SERVER_CHALLENGE || ph.stream_id != 0u32 {
+        fail BsshError.Auth { msg: "expected SERVER_CHALLENGE, got frame type ${ph.frame_type}" }
+    }
+    if chal_payload.len() != 64 {
+        fail BsshError.Auth { msg: "invalid SERVER_CHALLENGE payload length" }
+    }
+    let s_ephem_pub = slice_to_32(chal_payload[0..32])?
+    let s_challenge = slice_to_32(chal_payload[32..64])?
+
+    // 3. Derive directional ChaCha20-Poly1305 session keys & IVs
+    let keys = derive_session_keys(
+        c_ephem_priv,
+        s_ephem_pub,
+        c_ephem_pub,
+        c_nonce,
+        s_ephem_pub,
+        s_challenge,
+    )?
+    let tx = CipherState.new(keys.c2s_key, keys.c2s_iv)
+    let rx = CipherState.new(keys.s2c_key, keys.s2c_iv)
+
+    // 4. Send encrypted CLIENT_AUTH (128 bytes: pubkey || s_challenge || ed25519_sig)
+    let sig = sign_auth_challenge(kp, keys.transcript)
+    let auth_body = std.bytes.Bytes.with_capacity(128)
+    auth_body.push_bytes(kp.pubkey)
+    auth_body.push_bytes(s_challenge)
+    auth_body.push_bytes(sig)
+    write_encrypted_frame(fd, mut tx, FT_CLIENT_AUTH, 0u16, 0u32, auth_body)?
+
+    // 5. Receive encrypted AUTH_OK or AUTH_ERR
+    let resp = read_encrypted_frame(fd, mut rbuf, mut rx)?
+    if resp.frame_type == FT_AUTH_OK {
+        return (tx, rx)
+    }
+    if resp.frame_type == FT_AUTH_ERR {
+        let msg = std.text.from_utf8_lossy(resp.payload)
+        fail BsshError.Auth { msg: "authentication rejected: $msg" }
+    }
+    fail BsshError.Auth { msg: "unexpected auth response frame ${resp.frame_type}" }
+}
+
+priv fn try_send_auth_err(fd: std.os.Fd, mut tx: CipherState, msg: str) -> bool needs { std.sys.Net } {
+    try {
+        write_encrypted_frame(fd, mut tx, FT_AUTH_ERR, 0u16, 0u32, msg)?
+        true
+    } catch {
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+    }
+}
+
+/// Server side of ephemeral X25519 + HKDF-SHA256 + Ed25519 challenge-response handshake.
+pub fn server_handshake(
+    fd: std.os.Fd,
+    mut rbuf: std.bytes.Bytes,
+    auth_keys: [AuthorizedKey],
+    replay: view Mutex<ReplayCache>,
+) -> (CipherState, CipherState) needs { std.sys.Net, std.sys.Random } fails { BsshError } {
+    // 1. Must receive CLIENT_HELLO first; reject any command/other frame immediately!
+    let (_hdr, ph, hello_payload) = read_raw_frame(fd, mut rbuf)?
+    if ph.frame_type != FT_CLIENT_HELLO || ph.stream_id != 0u32 {
+        fail BsshError.Auth { msg: "rejected unauthenticated frame type ${ph.frame_type}" }
+    }
+    if hello_payload.len() != 64 {
+        fail BsshError.Auth { msg: "invalid CLIENT_HELLO length" }
+    }
+    let c_ephem_pub = slice_to_32(hello_payload[0..32])?
+    let c_nonce = slice_to_32(hello_payload[32..64])?
+
+    // Reject replayed client nonces
+    let fresh_client_nonce = replay.with { mut rc => rc.check_and_insert(c_nonce) }
+    if !fresh_client_nonce {
+        fail BsshError.Auth { msg: "replayed client handshake nonce" }
+    }
+
+    // 2. Generate ephemeral X25519 keypair + fresh server challenge, send SERVER_CHALLENGE
+    let s_ephem_priv = random_bytes_32()?
+    let s_ephem_pub = std.crypto.x25519_public(s_ephem_priv)
+    let s_challenge = random_bytes_32()?
+    let fresh_chal = replay.with { mut rc => rc.check_and_insert(s_challenge) }
+    if !fresh_chal {
+        fail BsshError.Crypto { msg: "duplicate server challenge" }
+    }
+
+    let chal_body = std.bytes.Bytes.with_capacity(64)
+    chal_body.push_bytes(s_ephem_pub)
+    chal_body.push_bytes(s_challenge)
+    write_plain_frame(fd, FT_SERVER_CHALLENGE, 0u16, 0u32, chal_body)?
+
+    // 3. Derive session keys
+    let keys = derive_session_keys(
+        s_ephem_priv,
+        c_ephem_pub,
+        c_ephem_pub,
+        c_nonce,
+        s_ephem_pub,
+        s_challenge,
+    )?
+    let rx = CipherState.new(keys.c2s_key, keys.c2s_iv)
+    let tx = CipherState.new(keys.s2c_key, keys.s2c_iv)
+
+    // 4. Receive encrypted CLIENT_AUTH (reject unencrypted or non-auth frames!)
+    let auth_frame = read_encrypted_frame(fd, mut rbuf, mut rx)?
+    if auth_frame.frame_type != FT_CLIENT_AUTH || auth_frame.stream_id != 0u32 {
+        fail BsshError.Auth { msg: "expected CLIENT_AUTH, got frame type ${auth_frame.frame_type}" }
+    }
+    if auth_frame.payload.len() != 128 {
+        fail BsshError.Auth { msg: "invalid CLIENT_AUTH payload length" }
+    }
+    let client_pub = slice_to_32(auth_frame.payload[0..32])?
+    let echoed_chal = slice_to_32(auth_frame.payload[32..64])?
+    let sig = slice_to_64(auth_frame.payload[64..128])?
+
+    if !std.crypto.ct_eq_fixed(echoed_chal, s_challenge) {
+        let _ = try_send_auth_err(fd, mut tx, "challenge mismatch")
+        fail BsshError.Auth { msg: "challenge mismatch" }
+    }
+    if !is_authorized_pubkey(auth_keys, client_pub) {
+        let _ = try_send_auth_err(fd, mut tx, "unauthorized ed25519 key")
+        fail BsshError.Auth { msg: "unauthorized ed25519 key" }
+    }
+    if !verify_auth_challenge(client_pub, keys.transcript, sig) {
+        let _ = try_send_auth_err(fd, mut tx, "invalid ed25519 signature")
+        fail BsshError.Auth { msg: "invalid ed25519 signature" }
+    }
+
+    // 5. Send encrypted AUTH_OK
+    write_encrypted_frame(fd, mut tx, FT_AUTH_OK, 0u16, 0u32, "ok")?
+    (tx, rx)
+}
+
+// --- Binary Payload Serialization Helpers ---
+
+pub fn push_lp_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_be(s.len().to_u32())
+    b.push_str(s)
+}
+
+pub fn push_lp_bytes(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u32_be(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+pub fn read_lp_bytes(data: [u8], mut pos: u64) -> [u8] from { data } fails { BsshError } {
+    if pos + 4 > data.len() {
+        fail BsshError.Proto { msg: "truncated length-prefixed field" }
+    }
+    let n = std.bytes.load_u32_be(data, pos).to_u64()
+    pos = pos + 4
+    if n > data.len() - pos {
+        fail BsshError.Proto { msg: "length-prefixed field out of bounds" }
+    }
+    let start = pos
+    pos = pos + n
+    data[start..pos]
+}
+
+pub fn read_lp_str(data: [u8], mut pos: u64) -> str fails { BsshError } {
+    let raw = read_lp_bytes(data, mut pos)?
+    try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail BsshError.Proto { msg: "invalid utf-8 in protocol string" }
+    }
+}
+
+pub fn read_u8_at(data: [u8], mut pos: u64) -> u8 fails { BsshError } {
+    if pos >= data.len() {
+        fail BsshError.Proto { msg: "truncated u8" }
+    }
+    let v = data[pos]
+    pos = pos + 1
+    v
+}
+
+pub fn read_u32_at(data: [u8], mut pos: u64) -> u32 fails { BsshError } {
+    if pos + 4 > data.len() {
+        fail BsshError.Proto { msg: "truncated u32" }
+    }
+    let v = std.bytes.load_u32_be(data, pos)
+    pos = pos + 4
+    v
+}
+
+pub fn read_u64_at(data: [u8], mut pos: u64) -> u64 fails { BsshError } {
+    if pos + 8 > data.len() {
+        fail BsshError.Proto { msg: "truncated u64" }
+    }
+    let v = std.bytes.load_u64_be(data, pos)
+    pos = pos + 8
+    v
+}
+
+// --- Exec Request / Exit Encoding ---
+
+pub struct ExecReq {
+    pub cwd: str,
+    pub timeout_ms: u64,
+    pub argv: Vec<str>,
+}
+
+pub struct ExecExit {
+    pub code: u8,
+    pub timed_out: bool,
+    pub elapsed_us: u64,
+    pub err_msg: str,
+}
+
+pub fn encode_exec_req(req: ExecReq) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64)
+    push_lp_str(mut b, req.cwd)
+    b.push_u64_be(req.timeout_ms)
+    b.push_u32_be(req.argv.len().to_u32())
+    for arg in req.argv {
+        push_lp_str(mut b, arg)
+    }
+    b.into_vec()
+}
+
+pub fn decode_exec_req(data: [u8]) -> ExecReq fails { BsshError } {
+    let pos: u64 = 0
+    let cwd = read_lp_str(data, mut pos)?
+    let timeout_ms = read_u64_at(data, mut pos)?
+    let argc = read_u32_at(data, mut pos)?.to_u64()
+    if argc == 0 || argc > 4096 {
+        fail BsshError.Proto { msg: "invalid argv count $argc" }
+    }
+    let argv: Vec<str> = Vec.with_capacity(argc)
+    for _ in 0..argc {
+        argv.push(read_lp_str(data, mut pos)?)
+    }
+    ExecReq { cwd, timeout_ms, argv }
+}
+
+pub fn encode_exec_exit(ex: ExecExit) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32)
+    b.push_byte(ex.code)
+    b.push_byte(if ex.timed_out { 1u8 } else { 0u8 })
+    b.push_u64_be(ex.elapsed_us)
+    push_lp_str(mut b, ex.err_msg)
+    b.into_vec()
+}
+
+pub fn decode_exec_exit(data: [u8]) -> ExecExit fails { BsshError } {
+    let pos: u64 = 0
+    let code = read_u8_at(data, mut pos)?
+    let timed_out = read_u8_at(data, mut pos)? != 0u8
+    let elapsed_us = read_u64_at(data, mut pos)?
+    let err_msg = read_lp_str(data, mut pos)?
+    ExecExit { code, timed_out, elapsed_us, err_msg }
+}

@@ -1,0 +1,861 @@
+namespace bssh
+
+pub const MUX_WORKERS: u64 = 12
+
+pub fn check_killswitch() needs { std.sys.Env } fails { BsshError } {
+    if std.sys.Env.var("BSSH_OFF") is .Some(v) {
+        let t = v.trim()
+        if t == "1" || t == "true" || t == "TRUE" || t == "yes" {
+            fail BsshError.Bypassed { reason: "BSSH_OFF=$t" }
+        }
+    }
+}
+
+pub fn parse_remote_addr(addr_str: str) -> std.sys.SocketAddr fails { BsshError } {
+    try {
+        std.sys.SocketAddr.parse(addr_str)?
+    } catch {
+        std.Malformed { .. } => fail BsshError.Config { msg: "invalid target address: $addr_str (expected ip:port)" }
+    }
+}
+
+/// Parses `<addr>:<remote_dir>` such as `127.0.0.1:2222:/tmp/dest` or `[::1]:2222:/tmp/dest`.
+pub fn parse_sync_target(spec: str) -> (str, str) fails { BsshError } {
+    // Find the ':' separating host:port from remote_dir:
+    // For IPv4 `127.0.0.1:2222:/path`, it's the 2nd ':'.
+    // For IPv6 `[::1]:2222:/path`, find `]:` then next `:`.
+    if spec.starts_with("[") {
+        let close_res: Result<u64, std.NotFound> = try { spec.find("]:")? }
+        let .Ok(cidx) = close_res else {
+            fail BsshError.Config { msg: "invalid sync target: $spec" }
+        }
+        let colon_res: Result<u64, std.NotFound> = try { spec.find_from(":", cidx + 2)? }
+        let .Ok(sep) = colon_res else {
+            fail BsshError.Config { msg: "invalid sync target (missing :remote_dir): $spec" }
+        }
+        let addr = spec[0..sep].clone()
+        let dir = spec[(sep + 1)..spec.len()].clone()
+        if addr.is_empty() || dir.is_empty() {
+            fail BsshError.Config { msg: "invalid sync target: $spec" }
+        }
+        return (addr, dir)
+    }
+    let c1_res: Result<u64, std.NotFound> = try { spec.find(":")? }
+    let .Ok(c1) = c1_res else {
+        fail BsshError.Config { msg: "invalid sync target (expected ip:port:/remote/dir): $spec" }
+    }
+    let c2_res: Result<u64, std.NotFound> = try { spec.find_from(":", c1 + 1)? }
+    let .Ok(c2) = c2_res else {
+        fail BsshError.Config { msg: "invalid sync target (expected ip:port:/remote/dir): $spec" }
+    }
+    let addr = spec[0..c2].clone()
+    let dir = spec[(c2 + 1)..spec.len()].clone()
+    if addr.is_empty() || dir.is_empty() {
+        fail BsshError.Config { msg: "invalid sync target: $spec" }
+    }
+    (addr, dir)
+}
+
+pub struct ExecResult {
+    pub exit_code: u8,
+    pub timed_out: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub remote_elapsed_us: u64,
+    pub total_elapsed_us: u64,
+    pub err_msg: str,
+}
+
+pub struct PingStats {
+    pub count: u64,
+    pub min_us: u64,
+    pub median_us: u64,
+    pub p95_us: u64,
+    pub max_us: u64,
+    pub avg_us: u64,
+    pub samples_us: Vec<u64>,
+}
+
+// --- Direct Authenticated Encrypted Connection ---
+
+pub linear struct ClientConn {
+    pub fd: std.os.Fd,
+    pub rbuf: std.bytes.Bytes,
+    pub tx: CipherState,
+    pub rx: CipherState,
+    pub next_stream: u32,
+}
+
+pub fn ClientConn.connect(
+    addr_str: str,
+    kp: Ed25519Keypair,
+) -> ClientConn needs { std.sys.Net, std.sys.Random } fails { BsshError } {
+    let addr = parse_remote_addr(addr_str)?
+    let fd = try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        e => fail io_err(e)
+    }
+    let rbuf = std.bytes.Bytes.with_capacity(4096)
+    let hs: Result<(CipherState, CipherState), BsshError> = try {
+        client_handshake(fd, mut rbuf, kp)?
+    }
+    match hs {
+        .Ok(pair) => ClientConn {
+            fd: move fd,
+            rbuf: move rbuf,
+            tx: pair.0,
+            rx: pair.1,
+            next_stream: 1u32,
+        },
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn try_send_close(fd: std.os.Fd, mut tx: CipherState) -> bool needs { std.sys.Net } {
+    try {
+        write_encrypted_frame(fd, mut tx, FT_CLOSE, 0u16, 0u32, "")?
+        true
+    } catch {
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+    }
+}
+
+priv fn try_remove_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn try_make_dir_all(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn try_shutdown_write(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.shutdown_write(fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn try_close_poller(mut p: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.close(mut p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn try_send_locked_close(fd: std.os.Fd, tx_lock: view Mutex<CipherState>) -> bool needs { std.sys.Net } {
+    try {
+        send_encrypted_locked(fd, tx_lock, FT_CLOSE, 0u16, 0u32, "")?
+        true
+    } catch {
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+    }
+}
+
+pub fn ClientConn.close(move c: ClientConn) needs { std.sys.Net } {
+    let ClientConn { fd, rbuf: _, tx, rx: _, next_stream: _ } = move c
+    let _ = try_send_close(fd, mut tx)
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn ClientConn.ping_once(mut c: ClientConn) -> u64 needs { std.sys.Net } fails { BsshError } {
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    let t0 = std.perf.now_ns()
+    let payload = std.bytes.Bytes.with_capacity(8)
+    payload.push_u64_be(t0)
+    write_encrypted_frame(c.fd, mut c.tx, FT_PING, 0u16, sid, payload)?
+    let resp = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+    let t1 = std.perf.now_ns()
+    if resp.frame_type != FT_PONG || resp.stream_id != sid {
+        fail BsshError.Proto { msg: "unexpected ping response frame ${resp.frame_type}" }
+    }
+    (t1 - t0) / 1000u64
+}
+
+pub fn ClientConn.exec_direct(
+    mut c: ClientConn,
+    req: ExecReq,
+    stream_to_stdio: bool,
+) -> ExecResult needs { std.sys.Net, std.sys.Stdio } fails { BsshError } {
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    let t0 = std.perf.now_ns()
+    let wire = encode_exec_req(req)
+    write_encrypted_frame(c.fd, mut c.tx, FT_EXEC_REQ, 0u16, sid, wire)?
+
+    let stdout_buf = std.bytes.Bytes.with_capacity(1024)
+    let stderr_buf = std.bytes.Bytes.with_capacity(256)
+    while true {
+        let frame = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+        if frame.frame_type == FT_EXEC_STDOUT {
+            if stream_to_stdio {
+                try { std.sys.Stdio.write_out(frame.payload)? } catch { e => fail io_err(e) }
+            } else {
+                stdout_buf.push_bytes(frame.payload)
+            }
+        } else if frame.frame_type == FT_EXEC_STDERR {
+            if stream_to_stdio {
+                try { std.sys.Stdio.write_err_bytes(frame.payload)? } catch { e => fail io_err(e) }
+            } else {
+                stderr_buf.push_bytes(frame.payload)
+            }
+        } else if frame.frame_type == FT_EXEC_EXIT {
+            let ex = decode_exec_exit(frame.payload)?
+            let t1 = std.perf.now_ns()
+            return ExecResult {
+                exit_code: ex.code,
+                timed_out: ex.timed_out,
+                stdout: stdout_buf.into_vec(),
+                stderr: stderr_buf.into_vec(),
+                remote_elapsed_us: ex.elapsed_us,
+                total_elapsed_us: (t1 - t0) / 1000u64,
+                err_msg: ex.err_msg,
+            }
+        } else if frame.frame_type == FT_ERROR {
+            let msg = std.text.from_utf8_lossy(frame.payload)
+            fail BsshError.Proto { msg: "remote error: $msg" }
+        } else {
+            fail BsshError.Proto { msg: "unexpected frame during exec: ${frame.frame_type}" }
+        }
+    }
+    fail BsshError.Proto { msg: "exec stream ended without exit frame" }
+}
+
+pub fn ClientConn.sync_dir(
+    mut c: ClientConn,
+    local_dir: str,
+    remote_dir: str,
+    opts: SyncOptions,
+) -> SyncReport needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    let t0 = std.perf.now_ns()
+    let scan = scan_local_dir(local_dir)?
+    let files_scanned = scan.entries.len()
+    let total_raw_bytes: u64 = 0
+    let entry_map: Map<str, bool> = Map.new()
+    for ent in scan.entries {
+        total_raw_bytes = total_raw_bytes + ent.size
+        entry_map.insert(ent.rel_path.clone(), ent.is_exec)
+    }
+
+    // 1. Send compact content-addressed manifest
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    let (mflags, mpayload) = encode_sync_manifest_req(SyncManifestReq {
+        remote_dir: remote_dir.clone(),
+        delete_flag: opts.delete_extra,
+        dry_run: opts.dry_run,
+        entries: move scan.entries,
+    })
+    write_encrypted_frame(c.fd, mut c.tx, FT_SYNC_MANIFEST_REQ, mflags, sid, mpayload)?
+    let mresp_frame = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+    if mresp_frame.frame_type != FT_SYNC_MANIFEST_RESP {
+        fail BsshError.Sync { msg: "unexpected sync manifest response frame ${mresp_frame.frame_type}" }
+    }
+    let mresp = decode_sync_manifest_resp(mresp_frame.payload)?
+    if !mresp.err_msg.is_empty() {
+        fail BsshError.Sync { msg: "remote sync error: ${mresp.err_msg}" }
+    }
+
+    let files_transferred: u64 = 0
+    let bytes_transferred: u64 = 0
+    let files_skipped = files_scanned - mresp.needed_paths.len()
+
+    // 2. Pack ONLY changed/new files into zstd-compressed single flight(s)
+    if !opts.dry_run && !mresp.needed_paths.is_empty() {
+        let batch: Vec<SyncFileBlob> = Vec.new()
+        let batch_raw: u64 = 0
+        for rel in mresp.needed_paths {
+            let full = std.path.join(local_dir, rel)
+            let data = try { std.sys.Fs.read(full)? } catch { e => fail io_err(e) }
+            let is_exec = entry_map.lookup(rel) ?? false
+            let dlen = data.len()
+            if !batch.is_empty() && batch_raw + dlen > SYNC_BATCH_TARGET_RAW {
+                let bsid = c.next_stream
+                c.next_stream = c.next_stream + 1u32
+                let (bflags, bpayload) = encode_sync_bundle_req(SyncBundleReq {
+                    remote_dir: remote_dir.clone(),
+                    files: move batch,
+                })
+                let wire_len = bpayload.len()
+                write_encrypted_frame(c.fd, mut c.tx, FT_SYNC_BUNDLE_REQ, bflags, bsid, bpayload)?
+                let bresp_frame = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+                if bresp_frame.frame_type != FT_SYNC_BUNDLE_RESP {
+                    fail BsshError.Sync { msg: "unexpected sync bundle response frame" }
+                }
+                let bresp = decode_sync_bundle_resp(bresp_frame.payload)?
+                if !bresp.err_msg.is_empty() {
+                    fail BsshError.Sync { msg: "remote write error: ${bresp.err_msg}" }
+                }
+                files_transferred = files_transferred + bresp.files_written
+                bytes_transferred = bytes_transferred + wire_len
+                batch = Vec.new()
+                batch_raw = 0
+            }
+            batch_raw = batch_raw + dlen
+            batch.push(SyncFileBlob { rel_path: rel.clone(), is_exec, data: move data })
+        }
+        if !batch.is_empty() {
+            let bsid = c.next_stream
+            c.next_stream = c.next_stream + 1u32
+            let (bflags, bpayload) = encode_sync_bundle_req(SyncBundleReq {
+                remote_dir: remote_dir.clone(),
+                files: move batch,
+            })
+            let wire_len = bpayload.len()
+            write_encrypted_frame(c.fd, mut c.tx, FT_SYNC_BUNDLE_REQ, bflags, bsid, bpayload)?
+            let bresp_frame = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+            if bresp_frame.frame_type != FT_SYNC_BUNDLE_RESP {
+                fail BsshError.Sync { msg: "unexpected sync bundle response frame" }
+            }
+            let bresp = decode_sync_bundle_resp(bresp_frame.payload)?
+            if !bresp.err_msg.is_empty() {
+                fail BsshError.Sync { msg: "remote write error: ${bresp.err_msg}" }
+            }
+            files_transferred = files_transferred + bresp.files_written
+            bytes_transferred = bytes_transferred + wire_len
+        }
+    }
+
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    SyncReport {
+        files_scanned,
+        files_transferred,
+        files_skipped,
+        files_deleted: mresp.files_deleted,
+        secret_fenced: scan.secret_fenced,
+        bytes_raw: total_raw_bytes,
+        bytes_transferred,
+        bytes_saved: mresp.bytes_saved,
+        elapsed_ms,
+    }
+}
+
+// --- Multiplexed Stream Demux Table (used by both Mux Agent & Concurrent Stress Tests) ---
+
+pub struct StreamSlot {
+    pub stream_id: u32,
+    pub sink: std.sync.Sink<Frame>,
+}
+
+pub fn register_stream(
+    slots: view Mutex<Vec<StreamSlot>>,
+    stream_id: u32,
+) -> std.sync.Channel<Frame> {
+    let ch = std.sync.Channel.new<Frame>(0)
+    let sink = ch.sink()
+    slots.with { mut v =>
+        v.push(StreamSlot { stream_id, sink: move sink })
+    }
+    ch
+}
+
+pub fn unregister_stream(slots: view Mutex<Vec<StreamSlot>>, stream_id: u32) {
+    slots.with { mut v =>
+        let found: Option<u64> = .None
+        for i in 0..v.len() {
+            if v[i].stream_id == stream_id {
+                found = .Some(i)
+                break
+            }
+        }
+        if found is .Some(idx) {
+            let last_res = try { v.pop()? }
+            match move last_res {
+                .Ok(last) => {
+                    if idx < v.len() {
+                        let old = std.mem.replace(mut v[idx], move last)
+                        let StreamSlot { stream_id: _, sink } = move old
+                        std.sync.Sink.release(move sink)
+                    } else {
+                        let StreamSlot { stream_id: _, sink } = move last
+                        std.sync.Sink.release(move sink)
+                    }
+                }
+                .Err(_) => (),
+            }
+        }
+    }
+}
+
+pub fn dispatch_demux_frame(slots: view Mutex<Vec<StreamSlot>>, move frame: Frame) {
+    let sid = frame.stream_id
+    slots.with { mut v =>
+        for i in 0..v.len() {
+            if v[i].stream_id == sid {
+                let _ = v[i].sink.try_send(move frame)
+                return
+            }
+        }
+    }
+}
+
+pub fn close_all_demux_streams(slots: view Mutex<Vec<StreamSlot>>) {
+    slots.with { mut v =>
+        while !v.is_empty() {
+            if (try { v.pop()? }) is .Ok(slot) {
+                let StreamSlot { stream_id: _, sink } = move slot
+                std.sync.Sink.release(move sink)
+            }
+        }
+    }
+}
+
+// --- Local Persistent Unix-Socket Mux Agent (sub-2ms loopback CLI reuse!) ---
+
+priv fn handle_mux_local_client(
+    move local_fd: std.os.Fd,
+    upstream_fd: std.os.Fd,
+    upstream_tx: view Mutex<CipherState>,
+    slots: view Mutex<Vec<StreamSlot>>,
+    next_stream_id: Atomic<u64>,
+    last_activity_ns: Atomic<u64>,
+) needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move local_fd)
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(local_fd, false)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb_ok {
+        return
+    }
+    last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
+
+    let lbuf = std.bytes.Bytes.with_capacity(4096)
+    let first_res: Result<([u8; 16], ParsedHeader, Vec<u8>), BsshError> = try {
+        read_raw_frame(local_fd, mut lbuf)?
+    }
+    let .Ok(first) = first_res else { return }
+    let ph = first.1
+    let payload = move first.2
+
+    let sid = next_stream_id.fetch_add(1, std.sync.Ordering.Relaxed).to_u32()
+    let ch = register_stream(slots, sid)
+    defer {
+        unregister_stream(slots, sid)
+        std.sync.Channel.release(move ch)
+    }
+
+    let send_res: Result<(), BsshError> = try {
+        send_encrypted_locked(upstream_fd, upstream_tx, ph.frame_type, ph.flags, sid, payload)?
+    }
+    if send_res is .Err(_) {
+        return
+    }
+
+    while true {
+        let fr_res: Result<Frame, std.sync.ChannelClosed> = try { ch.recv()? }
+        let .Ok(frame) = fr_res else { break }
+        last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
+        let ftype = frame.frame_type
+        let wres: Result<(), BsshError> = try {
+            write_plain_frame(local_fd, ftype, 0u16, ph.stream_id, frame.payload)?
+        }
+        if wres is .Err(_) {
+            break
+        }
+        if ftype == FT_PONG || ftype == FT_EXEC_EXIT || ftype == FT_SYNC_MANIFEST_RESP || ftype == FT_SYNC_BUNDLE_RESP || ftype == FT_ERROR {
+            break
+        }
+    }
+}
+
+/// Runs a persistent local mux agent holding 1 authenticated encrypted TCP connection to `addr_str`
+/// and serving local CLI clients over a 0600 Unix domain socket at `sock_path`.
+/// Signals `ready` as soon as the Unix socket is bound and accepting connections.
+pub fn run_mux_agent_signaled(
+    addr_str: str,
+    key_path: str,
+    sock_path: str,
+    idle_timeout_s: u64,
+    stop_flag: Atomic<bool>,
+    ready: std.sync.WaitFlag,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    let kp = load_ed25519_keypair(key_path)?
+    let conn = ClientConn.connect(addr_str, kp)?
+    let ClientConn { fd: upstream_fd, rbuf: up_rbuf, tx: up_tx, rx: up_rx, next_stream: _ } = move conn
+    defer std.sys.Net.close_quiet(move upstream_fd)
+
+    // Remove stale socket file if present and bind atomically with mode 0600
+    let _ = try_remove_file(sock_path)
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(sock_path)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent) && !parent.is_empty() {
+        let _ = try_make_dir_all(parent)
+    }
+    let ulistener = try {
+        std.sys.Unix.listen_with_mode(sock_path, 64, 0o600u32)?
+    } catch {
+        e => fail io_err(e)
+    }
+    defer {
+        std.sys.Net.close_quiet(move ulistener)
+        let _ = try_remove_file(sock_path)
+    }
+    try { std.sys.Net.set_nonblocking(ulistener, true)? } catch { e => fail io_err(e) }
+
+    let poller = try { std.sys.Poll.open()? } catch { e => fail io_err(e) }
+    defer { let _ = try_close_poller(mut poller) }
+    try {
+        std.sys.Poll.register_fd(mut poller, ulistener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    } catch {
+        e => fail io_err(e)
+    }
+    ready.notify_all()
+
+    let upstream_tx = Mutex.new(up_tx)
+    defer { let _ = Mutex.into_inner(move upstream_tx) }
+    let up_rbuf_box = Mutex.new(move up_rbuf)
+    defer { let _ = Mutex.into_inner(move up_rbuf_box) }
+    let slots = Mutex.new(Vec.new<StreamSlot>())
+    defer {
+        let leftover = Mutex.into_inner(move slots)
+        for slot in move leftover {
+            let StreamSlot { stream_id: _, sink } = move slot
+            std.sync.Sink.release(move sink)
+        }
+    }
+    let next_stream_id = Atomic.new(1u64)
+    let last_activity_ns = Atomic.new(std.perf.now_ns())
+    let upstream_alive = Atomic.new(true)
+    let local_ch = std.sync.Channel.new<std.os.Fd>(0)
+
+    scope {
+        // Upstream reader & demultiplexer task
+        let reader_task = fork {
+            let rbuf = up_rbuf_box.with { mut b => std.mem.replace(mut b, std.bytes.Bytes.new()) }
+            let rx = up_rx
+            while true {
+                let fr_res: Result<Frame, BsshError> = try {
+                    read_encrypted_frame(upstream_fd, mut rbuf, mut rx)?
+                }
+                let .Ok(frame) = fr_res else {
+                    break
+                }
+                last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
+                dispatch_demux_frame(slots, move frame)
+            }
+            upstream_alive.store(false, std.sync.Ordering.Release)
+            close_all_demux_streams(slots)
+        }
+
+        // Local Unix-socket client workers
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(MUX_WORKERS)
+        for _ in 0..MUX_WORKERS {
+            let t = fork {
+                while true {
+                    let got: Result<std.os.Fd, std.sync.ChannelClosed> = try { local_ch.recv()? }
+                    let .Ok(lfd) = got else { break }
+                    handle_mux_local_client(move lfd, upstream_fd, upstream_tx, slots, next_stream_id, last_activity_ns)
+                }
+            }
+            workers.push(move t)
+        }
+
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        while !stop_flag.load(std.sync.Ordering.Acquire) && upstream_alive.load(std.sync.Ordering.Acquire) {
+            let n_res: Result<u64, std.sys.IoError> = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000u64))?
+            }
+            if n_res is .Ok(n) && n > 0 {
+                while true {
+                    let acc: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Unix.accept(ulistener)? }
+                    match acc {
+                        .Ok(lfd) => {
+                            last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
+                            match local_ch.try_send(move lfd) {
+                                .Ok(_) => (),
+                                .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                                .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                            }
+                        }
+                        .Err(_) => break,
+                    }
+                }
+            }
+            if idle_timeout_s > 0 {
+                let now = std.perf.now_ns()
+                let last = last_activity_ns.load(std.sync.Ordering.Relaxed)
+                if now >= last && (now - last) >= idle_timeout_s * 1_000_000_000u64 {
+                    break
+                }
+            }
+        }
+
+        // Tear down upstream & workers cleanly
+        let _ = try_send_locked_close(upstream_fd, upstream_tx)
+        let _ = try_shutdown_write(upstream_fd)
+        std.sync.Channel.close(local_ch)
+        for w in move workers {
+            std.tasks.Task.join_ok(move w)
+        }
+        std.tasks.Task.join_ok(move reader_task)
+    }
+    std.sync.Channel.close_drain(move local_ch) { move lfd => std.sys.Net.close_quiet(move lfd) }
+}
+
+pub fn run_mux_agent(
+    addr_str: str,
+    key_path: str,
+    sock_path: str,
+    idle_timeout_s: u64,
+    stop_flag: Atomic<bool>,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    let ready = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ready)
+    run_mux_agent_signaled(addr_str, key_path, sock_path, idle_timeout_s, stop_flag, ready)?
+}
+
+/// Connects to an existing local mux socket, auto-spawning a detached `bssh mux` agent if needed.
+priv fn connect_or_spawn_mux(
+    addr_str: str,
+    key_path: str,
+    mux_sock: str,
+) -> Option<std.os.Fd> needs { std.sys.Unix, std.sys.Process, std.tasks.Tasks } {
+    // Fast path: already running mux agent (<50us Unix connect!)
+    if (try { std.sys.Unix.connect(mux_sock)? }) is .Ok(fd) {
+        return .Some(move fd)
+    }
+
+    // Try spawning detached self `bssh mux --addr ... --key ... --sock ... --idle-timeout-s 300`
+    let self_res: Result<str, std.sys.IoError> = try { std.sys.Process.self_path()? }
+    let .Ok(self_bin) = self_res else { return .None }
+    let args: Vec<str> = [
+        "mux",
+        "--addr", addr_str.clone(),
+        "--key", key_path.clone(),
+        "--sock", mux_sock.clone(),
+        "--idle-timeout-s", "300",
+    ]
+    let cmd = std.sys.Command {
+        program: self_bin,
+        args: move args,
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try { std.sys.spawn_io(cmd, opts)? }
+    let .Ok(child) = spawned else { return .None }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(std.sys.IoDetachError { child: ch, error: _ }) => {
+            std.sys.IoChild.abort(move ch)
+            return .None
+        }
+    }
+
+    // Poll briefly until mux socket accepts
+    for _ in 0..100 {
+        if (try { std.sys.Unix.connect(mux_sock)? }) is .Ok(fd) {
+            return .Some(move fd)
+        }
+        let slept = try {
+            std.tasks.sleep(std.time.millis(5))?
+            true
+        } catch {
+            std.tasks.Cancelled { .. } => false,
+        }
+        if !slept {
+            break
+        }
+    }
+    .None
+}
+
+/// Runs `exec` over a local mux Unix socket.
+pub fn exec_via_mux_fd(
+    move mfd: std.os.Fd,
+    req: ExecReq,
+    stream_to_stdio: bool,
+) -> ExecResult needs { std.sys.Net, std.sys.Stdio } fails { BsshError } {
+    defer std.sys.Net.close_quiet(move mfd)
+    let t0 = std.perf.now_ns()
+    let wire = encode_exec_req(req)
+    write_plain_frame(mfd, FT_EXEC_REQ, 0u16, 1u32, wire)?
+
+    let rbuf = std.bytes.Bytes.with_capacity(4096)
+    let stdout_buf = std.bytes.Bytes.with_capacity(1024)
+    let stderr_buf = std.bytes.Bytes.with_capacity(256)
+    while true {
+        let (_hdr, ph, payload) = read_raw_frame(mfd, mut rbuf)?
+        if ph.frame_type == FT_EXEC_STDOUT {
+            if stream_to_stdio {
+                try { std.sys.Stdio.write_out(payload)? } catch { e => fail io_err(e) }
+            } else {
+                stdout_buf.push_bytes(payload)
+            }
+        } else if ph.frame_type == FT_EXEC_STDERR {
+            if stream_to_stdio {
+                try { std.sys.Stdio.write_err_bytes(payload)? } catch { e => fail io_err(e) }
+            } else {
+                stderr_buf.push_bytes(payload)
+            }
+        } else if ph.frame_type == FT_EXEC_EXIT {
+            let ex = decode_exec_exit(payload)?
+            let t1 = std.perf.now_ns()
+            return ExecResult {
+                exit_code: ex.code,
+                timed_out: ex.timed_out,
+                stdout: stdout_buf.into_vec(),
+                stderr: stderr_buf.into_vec(),
+                remote_elapsed_us: ex.elapsed_us,
+                total_elapsed_us: (t1 - t0) / 1000u64,
+                err_msg: ex.err_msg,
+            }
+        } else if ph.frame_type == FT_ERROR {
+            let msg = std.text.from_utf8_lossy(payload)
+            fail BsshError.Proto { msg: "mux error: $msg" }
+        } else {
+            fail BsshError.Proto { msg: "unexpected mux frame ${ph.frame_type}" }
+        }
+    }
+    fail BsshError.Proto { msg: "mux stream ended without exit frame" }
+}
+
+/// High-level `bssh exec`: checks `BSSH_OFF=1`, uses `--mux-sock` if given, otherwise connects directly.
+pub fn run_exec_command(
+    addr_str: str,
+    key_path: str,
+    mux_sock: str,
+    req: ExecReq,
+    stream_to_stdio: bool,
+) -> ExecResult needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+    check_killswitch()?
+    if !mux_sock.is_empty() {
+        if connect_or_spawn_mux(addr_str, key_path, mux_sock) is .Some(mfd) {
+            return exec_via_mux_fd(move mfd, req, stream_to_stdio)?
+        }
+    }
+    let kp = load_ed25519_keypair(key_path)?
+    let conn = ClientConn.connect(addr_str, kp)?
+    let res: Result<ExecResult, BsshError> = try {
+        conn.exec_direct(req, stream_to_stdio)?
+    }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+/// High-level `bssh ping`: measures `count` authenticated encrypted RTTs over one persistent connection (or mux socket).
+pub fn run_ping_command(
+    addr_str: str,
+    key_path: str,
+    mux_sock: str,
+    count: u64,
+) -> PingStats needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { BsshError } {
+    check_killswitch()?
+    let n = if count == 0 { 1u64 } else { count }
+    let samples: Vec<u64> = Vec.with_capacity(n)
+
+    if !mux_sock.is_empty() {
+        for _ in 0..n {
+            if connect_or_spawn_mux(addr_str, key_path, mux_sock) is .Some(mfd) {
+                let t0 = std.perf.now_ns()
+                let payload = std.bytes.Bytes.with_capacity(8)
+                payload.push_u64_be(t0)
+                let rbuf = std.bytes.Bytes.with_capacity(64)
+                let ping_res: Result<u64, BsshError> = try {
+                    write_plain_frame(mfd, FT_PING, 0u16, 1u32, payload)?
+                    let (_hdr, ph, _p) = read_raw_frame(mfd, mut rbuf)?
+                    if ph.frame_type != FT_PONG {
+                        fail BsshError.Proto { msg: "unexpected mux ping frame" }
+                    }
+                    (std.perf.now_ns() - t0) / 1000u64
+                }
+                std.sys.Net.close_quiet(move mfd)
+                match ping_res {
+                    .Ok(us) => samples.push(us),
+                    .Err(e) => fail e,
+                }
+            } else {
+                fail BsshError.Io { msg: "unable to connect to mux socket $mux_sock" }
+            }
+        }
+    } else {
+        let kp = load_ed25519_keypair(key_path)?
+        let conn = ClientConn.connect(addr_str, kp)?
+        let err_opt: Option<BsshError> = .None
+        for _ in 0..n {
+            let r: Result<u64, BsshError> = try { conn.ping_once()? }
+            match r {
+                .Ok(us) => samples.push(us),
+                .Err(e) => {
+                    err_opt = .Some(e)
+                    break
+                }
+            }
+        }
+        ClientConn.close(move conn)
+        if err_opt is .Some(e) {
+            fail e
+        }
+    }
+
+    let sorted = samples.clone()
+    sorted.sort()
+    let sum: u64 = 0
+    for s in sorted {
+        sum = sum + s
+    }
+    let min_us = sorted[0]
+    let max_us = sorted[sorted.len() - 1]
+    let median_us = sorted[sorted.len() / 2]
+    let p95_idx = ((sorted.len() * 95) / 100)
+    let p95_us = sorted[std.num.min(p95_idx, sorted.len() - 1)]
+    let avg_us = sum / sorted.len()
+    PingStats { count: sorted.len(), min_us, median_us, p95_us, max_us, avg_us, samples_us: samples }
+}
+
+/// High-level `bssh sync`: checks `BSSH_OFF=1` and executes content-addressed zstd delta sync.
+pub fn run_sync_command(
+    local_dir: str,
+    target_spec: str,
+    key_path: str,
+    opts: SyncOptions,
+) -> SyncReport needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    check_killswitch()?
+    let (addr_str, remote_dir) = parse_sync_target(target_spec)?
+    let kp = load_ed25519_keypair(key_path)?
+    let conn = ClientConn.connect(addr_str, kp)?
+    let res: Result<SyncReport, BsshError> = try {
+        conn.sync_dir(local_dir, remote_dir, opts)?
+    }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}

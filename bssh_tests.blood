@@ -1,0 +1,380 @@
+namespace bssh
+
+test "openssh_ed25519_keypair_and_authorized_keys_roundtrip" {
+    provide { std.sys.Host } {
+        let kp = generate_ed25519_keypair()?
+        let pub_line = encode_openssh_pubkey_line(kp.pubkey, "ci-test@example")
+        assert pub_line.starts_with("ssh-ed25519 ")
+
+        let auth_text = "# comment line\n\nno-port-forwarding,from=\"127.0.0.1\" $pub_line\nssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQ fake-rsa\n"
+        let parsed = parse_authorized_keys(auth_text)?
+        assert parsed.len() == 1
+        assert std.crypto.ed_key_equal(parsed[0].pubkey, kp.pubkey)
+        assert is_authorized_pubkey(parsed, kp.pubkey)
+
+        let other = generate_ed25519_keypair()?
+        assert !is_authorized_pubkey(parsed, other.pubkey)
+
+        let pem = encode_openssh_privkey_pem(kp, "ci-test@example", 0x1234_5678u32)
+        assert pem.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+        let decoded = parse_openssh_privkey_pem(pem)?
+        assert std.crypto.ed_key_equal(decoded.pubkey, kp.pubkey)
+        assert std.crypto.ct_eq_fixed(decoded.seed, kp.seed)
+    }
+}
+
+test "openssh_privkey_rejects_corrupted_pem" {
+    let bad_pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nnot-valid-base64!!!\n-----END OPENSSH PRIVATE KEY-----\n"
+    assert (try { parse_openssh_privkey_pem(bad_pem)? }) is .Err(_)
+    assert (try { parse_openssh_privkey_pem("missing headers")? }) is .Err(_)
+}
+
+test "x25519_hkdf_and_ed25519_challenge_agreement" {
+    provide { std.sys.Host } {
+        let kp = generate_ed25519_keypair()?
+        let c_priv = random_bytes_32()?
+        let c_pub = std.crypto.x25519_public(c_priv)
+        let c_nonce = random_bytes_32()?
+        let s_priv = random_bytes_32()?
+        let s_pub = std.crypto.x25519_public(s_priv)
+        let s_chal = random_bytes_32()?
+
+        let ck = derive_session_keys(c_priv, s_pub, c_pub, c_nonce, s_pub, s_chal)?
+        let sk = derive_session_keys(s_priv, c_pub, c_pub, c_nonce, s_pub, s_chal)?
+        assert std.crypto.ct_eq_fixed(ck.c2s_key, sk.c2s_key)
+        assert std.crypto.ct_eq_fixed(ck.s2c_key, sk.s2c_key)
+        assert std.crypto.ct_eq_fixed(ck.c2s_iv, sk.c2s_iv)
+        assert std.crypto.ct_eq_fixed(ck.s2c_iv, sk.s2c_iv)
+        assert std.crypto.ct_eq_fixed(ck.transcript, sk.transcript)
+        assert !std.crypto.ct_eq_fixed(ck.c2s_key, ck.s2c_key)
+
+        let sig = sign_auth_challenge(kp, ck.transcript)
+        assert verify_auth_challenge(kp.pubkey, sk.transcript, sig)
+
+        let wrong_kp = generate_ed25519_keypair()?
+        assert !verify_auth_challenge(wrong_kp.pubkey, sk.transcript, sig)
+
+        let bad_sig = sig
+        bad_sig[0] = bad_sig[0] ^ 0x80u8
+        assert !verify_auth_challenge(kp.pubkey, sk.transcript, bad_sig)
+    }
+}
+
+test "replay_cache_detects_duplicates" {
+    let rc = ReplayCache.new(4)
+    let a: [u8; 32] = [1u8; 32]
+    let b: [u8; 32] = [2u8; 32]
+    assert rc.check_and_insert(a)
+    assert !rc.check_and_insert(a)
+    assert rc.check_and_insert(b)
+    assert !rc.check_and_insert(b)
+}
+
+test "aead_frame_seal_open_tamper_replay_and_oversized_rejection" {
+    let key: [u8; 32] = [0x42u8; 32]
+    let iv: [u8; 12] = [0x11u8; 12]
+    let tx = CipherState.new(key, iv)
+    let rx = CipherState.new(key, iv)
+
+    // Valid roundtrip across multiple monotonic sequence numbers
+    let wire0 = seal_frame(mut tx, FT_PING, 0u16, 7u32, "hello-aead-0")?
+    let hdr0: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { hdr0[i] = wire0[i] }
+    let f0 = open_frame(mut rx, hdr0, wire0[16..wire0.len()])?
+    assert f0.frame_type == FT_PING
+    assert f0.stream_id == 7u32
+    assert std.bytes.eq(f0.payload, "hello-aead-0")
+    assert tx.seq == 1
+    assert rx.seq == 1
+
+    // Replay of frame 0 MUST fail because rx.seq is now 1!
+    assert (try { open_frame(mut rx, hdr0, wire0[16..wire0.len()])? }) is .Err(_)
+
+    // Tampered ciphertext bit-flip MUST fail
+    let wire1 = seal_frame(mut tx, FT_EXEC_STDOUT, 0u16, 9u32, "sensitive-output")?
+    let hdr1: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { hdr1[i] = wire1[i] }
+    let bad_ct = wire1.clone()
+    bad_ct[17] = bad_ct[17] ^ 0x01u8
+    assert (try { open_frame(mut rx, hdr1, bad_ct[16..bad_ct.len()])? }) is .Err(_)
+
+    // Tampered header AAD MUST fail
+    let bad_hdr = hdr1
+    bad_hdr[11] = bad_hdr[11] ^ 0x01u8
+    assert (try { open_frame(mut rx, bad_hdr, wire1[16..wire1.len()])? }) is .Err(_)
+
+    // Unencrypted frame on encrypted channel MUST fail
+    let unenc_hdr = encode_header(FT_PING, 0u16, 1u32, 20u32)
+    let dummy: [u8; 20] = [0u8; 20]
+    assert (try { open_frame(mut rx, unenc_hdr, dummy) ? }) is .Err(_)
+
+    // Oversized frame header MUST fail parse_header immediately
+    let big_hdr = encode_header(FT_PING, FLAG_ENCRYPTED, 1u32, MAX_FRAME_LEN + 1u32)
+    assert (try { parse_header(big_hdr)? }) is .Err(_)
+
+    // Bad magic MUST fail
+    let bad_magic = hdr1
+    bad_magic[0] = 0x00u8
+    assert (try { parse_header(bad_magic)? }) is .Err(_)
+}
+
+test "exec_codec_roundtrip" {
+    let req = ExecReq {
+        cwd: "/tmp/work",
+        timeout_ms: 2500,
+        argv: ["/bin/echo", "hello", "world"],
+    }
+    let raw = encode_exec_req(req)
+    let dec = decode_exec_req(raw)?
+    assert dec.cwd == "/tmp/work"
+    assert dec.timeout_ms == 2500
+    assert dec.argv.len() == 3
+    assert dec.argv[0] == "/bin/echo"
+    assert dec.argv[2] == "world"
+
+    let ex = ExecExit { code: 42u8, timed_out: false, elapsed_us: 815, err_msg: "" }
+    let raw_ex = encode_exec_exit(ex)
+    let dec_ex = decode_exec_exit(raw_ex)?
+    assert dec_ex.code == 42u8
+    assert !dec_ex.timed_out
+    assert dec_ex.elapsed_us == 815
+}
+
+test "sync_secret_fence_path_validation_and_gitignore" {
+    assert is_secret_fenced_name(".env")
+    assert is_secret_fenced_name(".env.production")
+    assert is_secret_fenced_name("server.pem")
+    assert is_secret_fenced_name("private.key")
+    assert is_secret_fenced_name("id_rsa")
+    assert is_secret_fenced_name("id_ed25519")
+    assert is_secret_fenced_name("credentials.json")
+    assert !is_secret_fenced_name("main.blood")
+    assert !is_secret_fenced_name("README.md")
+    assert !is_secret_fenced_name("id_ed25519.pub")
+
+    // Path safety checks
+    validate_rel_path("src/app.blood")?
+    assert (try { validate_rel_path("../etc/passwd")? }) is .Err(_)
+    assert (try { validate_rel_path("/abs/path")? }) is .Err(_)
+    assert (try { validate_rel_path("a/../b")? }) is .Err(_)
+    assert (try { validate_rel_path(".git/config")? }) is .Err(_)
+    assert (try { validate_rel_path("sub/.env")? }) is .Err(_)
+    assert (try { validate_rel_path("keys/server.pem")? }) is .Err(_)
+
+    // Gitignore rules including negation
+    let rules = parse_gitignore("# comment\n*.log\n!important.log\nbuild/\ndist/*.tmp\n")
+    assert is_ignored(rules, "app.log", "app.log", false)
+    assert !is_ignored(rules, "important.log", "important.log", false)
+    assert is_ignored(rules, "build", "build", true)
+    assert !is_ignored(rules, "build", "build", false)
+    assert is_ignored(rules, "dist/a.tmp", "a.tmp", false)
+    assert !is_ignored(rules, "src/main.blood", "main.blood", false)
+}
+
+test "sync_manifest_and_zstd_bundle_roundtrip" {
+    let entries: Vec<SyncEntry> = Vec.new()
+    for i in 0..80u64 {
+        entries.push(SyncEntry {
+            rel_path: "src/file_$i.blood",
+            size: 1024 + i,
+            is_exec: i == 0,
+            hash: [i.to_u8(); 32],
+        })
+    }
+    let (mflags, mwire) = encode_sync_manifest_req(SyncManifestReq {
+        remote_dir: "/tmp/dst",
+        delete_flag: true,
+        dry_run: false,
+        entries,
+    })
+    assert (mflags & FLAG_COMPRESSED) != 0u16
+    let dec_m = decode_sync_manifest_req(mwire, mflags)?
+    assert dec_m.remote_dir == "/tmp/dst"
+    assert dec_m.delete_flag
+    assert !dec_m.dry_run
+    assert dec_m.entries.len() == 80
+    assert dec_m.entries[0].is_exec
+    assert !dec_m.entries[1].is_exec
+
+    let blobs: Vec<SyncFileBlob> = [
+        SyncFileBlob { rel_path: "bin/tool.sh", is_exec: true, data: std.bytes.of_str("#!/bin/sh\necho hi\n") },
+        SyncFileBlob { rel_path: "a.txt", is_exec: false, data: std.bytes.of_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") },
+    ]
+    let (bflags, bwire) = encode_sync_bundle_req(SyncBundleReq {
+        remote_dir: "/tmp/dst",
+        files: move blobs,
+    })
+    let dec_b = decode_sync_bundle_req(bwire, bflags)?
+    assert dec_b.files.len() == 2
+    assert dec_b.files[0].rel_path == "bin/tool.sh"
+    assert dec_b.files[0].is_exec
+    assert std.bytes.eq(dec_b.files[0].data, "#!/bin/sh\necho hi\n")
+}
+
+test "bind_guard_and_sync_target_parsing" {
+    assert (try { parse_listen_addr("0.0.0.0:2222", false)? }) is .Err(_)
+    assert (try { parse_listen_addr("[::]:2222", false)? }) is .Err(_)
+    let ok_pub = parse_listen_addr("0.0.0.0:2222", true)?
+    assert ok_pub.port() == 2222u16
+    let ok_lo = parse_listen_addr("127.0.0.1:2222", false)?
+    assert ok_lo.port() == 2222u16
+
+    let (a4, d4) = parse_sync_target("127.0.0.1:2222:/tmp/dest")?
+    assert a4 == "127.0.0.1:2222"
+    assert d4 == "/tmp/dest"
+
+    let (a6, d6) = parse_sync_target("[::1]:2222:/tmp/dest6")?
+    assert a6 == "[::1]:2222"
+    assert d6 == "/tmp/dest6"
+}
+
+test "real_ssh_keygen_ed25519_interop" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh_sshkeygen_")?
+        let root = tmp.path().clone()
+        defer {
+            let _ = try {
+                std.r#test.TempDir.close(move tmp)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        let key_path = std.path.join(root, "real_id_ed25519")
+        let cmd = std.sys.Command {
+            program: "ssh-keygen",
+            args: ["-q", "-t", "ed25519", "-N", "", "-C", "bssh-interop", "-f", key_path.clone()],
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 5_000_000_000u64,
+        }
+        let out_res: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
+        if out_res is .Ok(out) && out.status == (std.sys.Exit.Code { code: 0u8 }) {
+            let kp = load_ed25519_keypair(key_path)?
+            let auths = load_authorized_keys("${key_path}.pub")?
+            assert auths.len() == 1
+            assert std.crypto.ed_key_equal(kp.pubkey, auths[0].pubkey)
+        }
+    }
+}
+
+test "live_loopback_mux_agent_reuses_single_encrypted_connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh_mux_test_")?
+        let root = tmp.path().clone()
+        defer {
+            let _ = try {
+                std.r#test.TempDir.close(move tmp)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+
+        let key_path = std.path.join(root, "id_ed25519")
+        let auth_path = std.path.join(root, "authorized_keys")
+        let kp = write_keypair_files(key_path, "mux-test")?
+        write_file_atomic_mode(auth_path, encode_openssh_pubkey_line(kp.pubkey, "mux-test"), 0o644u32)?
+        let auth_keys = load_authorized_keys(auth_path)?
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 },
+        )?
+        let port_res = try { std.sys.Net.local_port(listener)? }
+        let port = match port_res {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        let addr_str = "127.0.0.1:$port"
+        // Keep Unix socket path short (<104 byte sun_path limit on macOS)
+        let mux_sock = "/tmp/bssh_mux_t_$port.sock"
+        defer {
+            let _ = try {
+                std.sys.Fs.remove(mux_sock)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+
+        let daemon_stop = Atomic.new(false)
+        let mux_stop = Atomic.new(false)
+        let conn_count = Atomic.new(0u64)
+
+        let lch = std.sync.Channel.new<std.os.Fd>(1)
+        match lch.try_send(move listener) {
+            .Ok(_) => (),
+            .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+            .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+        }
+
+        let exec_passed: u64 = 0
+        let ready_flag = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move ready_flag)
+        let ready = false
+        scope {
+            let dtask = fork {
+                if (try { lch.recv()? }) is .Ok(lfd) {
+                    let _ = try {
+                        serve_daemon_listener(move lfd, auth_keys, 0, daemon_stop, conn_count)?
+                        true
+                    } catch {
+                        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+                    }
+                }
+            }
+            let mtask = fork {
+                let _ = try {
+                    run_mux_agent_signaled(addr_str, key_path, mux_sock, 0, mux_stop, ready_flag)?
+                    true
+                } catch {
+                    BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+                }
+            }
+
+            // Wait deterministically on the mux socket bind signal (zero sleep)
+            ready = ready_flag.wait_timeout(5_000_000_000u64)
+
+            if ready {
+                // Run 5 separate exec requests over the mux socket -> daemon MUST see exactly 1 TCP connection!
+                for i in 0..5u64 {
+                    if (try { std.sys.Unix.connect(mux_sock)? }) is .Ok(mfd) {
+                        let r_res = try {
+                            exec_via_mux_fd(
+                                move mfd,
+                                ExecReq { cwd: "", timeout_ms: 5000, argv: ["/bin/sh", "-c", "printf 'warm-$i'"] },
+                                false,
+                            )?
+                        }
+                        if r_res is .Ok(r) && r.exit_code == 0u8 && std.bytes.eq(r.stdout, "warm-$i") {
+                            exec_passed = exec_passed + 1
+                        }
+                    }
+                }
+            }
+
+            mux_stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move mtask)
+            daemon_stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move dtask)
+        }
+        std.sync.Channel.close_drain(move lch) { move lfd => std.sys.Net.close_quiet(move lfd) }
+        assert ready
+        assert exec_passed == 5
+        assert conn_count.load(std.sync.Ordering.Relaxed) == 1
+    }
+}
+
+test "full_torture_suite_passes_100_percent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rep = run_torture_suite()?
+        assert rep.ok
+        assert rep.passed == 5
+        assert rep.total == 5
+    }
+}

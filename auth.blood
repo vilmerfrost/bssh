@@ -1,0 +1,547 @@
+namespace bssh
+
+@derive(Eq, Show)
+pub enum BsshError {
+    Crypto { msg: str },
+    Auth { msg: str },
+    Proto { msg: str },
+    Io { msg: str },
+    Sync { msg: str },
+    Config { msg: str },
+    Bypassed { reason: str },
+}
+
+pub fn io_err(e: std.sys.IoError) -> BsshError {
+    BsshError.Io { msg: "${e.path}: io error" }
+}
+
+pub fn errno_err(e: std.os.Errno, ctx: str) -> BsshError {
+    BsshError.Io { msg: "$ctx: errno ${e.code}" }
+}
+
+@derive(Copy, Eq)
+pub struct Ed25519Keypair {
+    pub seed: [u8; 32],
+    pub pubkey: [u8; 32],
+}
+
+@derive(Eq)
+pub struct AuthorizedKey {
+    pub pubkey: [u8; 32],
+    pub comment: str,
+}
+
+pub struct SessionKeys {
+    pub c2s_key: [u8; 32],
+    pub s2c_key: [u8; 32],
+    pub c2s_iv: [u8; 12],
+    pub s2c_iv: [u8; 12],
+    pub transcript: [u8; 32],
+}
+
+pub struct ReplayCache {
+    entries: Vec<[u8; 32]>,
+    next_slot: u64,
+    cap: u64,
+}
+
+pub fn ReplayCache.new(cap: u64) -> ReplayCache {
+    let real_cap = if cap == 0 { 4096u64 } else { cap }
+    ReplayCache {
+        entries: Vec.with_capacity(real_cap),
+        next_slot: 0,
+        cap: real_cap,
+    }
+}
+
+/// Records `nonce` in the cache. Returns `false` if `nonce` was already seen (replay).
+pub fn ReplayCache.check_and_insert(mut c: ReplayCache, nonce: [u8; 32]) -> bool {
+    for i in 0..c.entries.len() {
+        if std.crypto.ct_eq_fixed(c.entries[i], nonce) {
+            return false
+        }
+    }
+    if c.entries.len() < c.cap {
+        c.entries.push(nonce)
+    } else {
+        c.entries[c.next_slot] = nonce
+        c.next_slot = (c.next_slot + 1) % c.cap
+    }
+    true
+}
+
+pub fn slice_to_32(s: [u8]) -> [u8; 32] fails { BsshError } {
+    if s.len() != 32 {
+        fail BsshError.Crypto { msg: "expected 32 bytes, got ${s.len()}" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = s[i]
+    }
+    out
+}
+
+pub fn slice_to_64(s: [u8]) -> [u8; 64] fails { BsshError } {
+    if s.len() != 64 {
+        fail BsshError.Crypto { msg: "expected 64 bytes, got ${s.len()}" }
+    }
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64u64 {
+        out[i] = s[i]
+    }
+    out
+}
+
+pub fn slice_to_12(s: [u8]) -> [u8; 12] fails { BsshError } {
+    if s.len() != 12 {
+        fail BsshError.Crypto { msg: "expected 12 bytes, got ${s.len()}" }
+    }
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 {
+        out[i] = s[i]
+    }
+    out
+}
+
+pub fn random_bytes_32() -> [u8; 32] needs { std.sys.Random } fails { BsshError } {
+    let raw = try { std.sys.Random.bytes(32)? } catch { e => fail errno_err(e, "random") }
+    slice_to_32(raw)?
+}
+
+pub fn random_u32() -> u32 needs { std.sys.Random } fails { BsshError } {
+    let raw = try { std.sys.Random.bytes(4)? } catch { e => fail errno_err(e, "random") }
+    if raw.len() != 4 {
+        fail BsshError.Crypto { msg: "short random draw" }
+    }
+    std.bytes.load_u32_be(raw, 0)
+}
+
+pub fn generate_ed25519_keypair() -> Ed25519Keypair needs { std.sys.Random } fails { BsshError } {
+    let seed = try { std.crypto.ed25519_keygen()? } catch { e => fail errno_err(e, "ed25519_keygen") }
+    let pubkey = std.crypto.ed25519_public(seed)
+    Ed25519Keypair { seed, pubkey }
+}
+
+priv fn push_ssh_string(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u32_be(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+priv fn read_ssh_string(data: [u8], mut pos: u64) -> [u8] from { data } fails { BsshError } {
+    if pos + 4 > data.len() {
+        fail BsshError.Auth { msg: "truncated ssh string length" }
+    }
+    let n = std.bytes.load_u32_be(data, pos).to_u64()
+    pos = pos + 4
+    if n > data.len() - pos {
+        fail BsshError.Auth { msg: "truncated ssh string body" }
+    }
+    let start = pos
+    pos = pos + n
+    data[start..pos]
+}
+
+priv fn read_u32_be_at(data: [u8], mut pos: u64) -> u32 fails { BsshError } {
+    if pos + 4 > data.len() {
+        fail BsshError.Auth { msg: "truncated u32" }
+    }
+    let v = std.bytes.load_u32_be(data, pos)
+    pos = pos + 4
+    v
+}
+
+/// Encodes an Ed25519 public key into OpenSSH wire blob (`ssh-ed25519` + 32-byte key).
+pub fn encode_openssh_pubkey_blob(pubkey: [u8; 32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(51)
+    push_ssh_string(mut b, "ssh-ed25519")
+    push_ssh_string(mut b, pubkey)
+    b.into_vec()
+}
+
+/// Encodes an Ed25519 public key into standard OpenSSH `authorized_keys` / `.pub` format.
+pub fn encode_openssh_pubkey_line(pubkey: [u8; 32], comment: str) -> str {
+    let blob = encode_openssh_pubkey_blob(pubkey)
+    let b64 = std.enc.base64_str(blob, std.enc.Base64.Standard)
+    if comment.is_empty() {
+        "ssh-ed25519 $b64\n"
+    } else {
+        "ssh-ed25519 $b64 $comment\n"
+    }
+}
+
+/// Parses an OpenSSH wire public key blob (`ssh-ed25519` + 32-byte key).
+pub fn parse_openssh_pubkey_blob(blob: [u8]) -> [u8; 32] fails { BsshError } {
+    let pos: u64 = 0
+    let ktype = read_ssh_string(blob, mut pos)?
+    if !std.bytes.eq(ktype, "ssh-ed25519") {
+        fail BsshError.Auth { msg: "unsupported openssh key type (expected ssh-ed25519)" }
+    }
+    let raw_key = read_ssh_string(blob, mut pos)?
+    if raw_key.len() != 32 {
+        fail BsshError.Auth { msg: "invalid ed25519 public key length" }
+    }
+    if pos != blob.len() {
+        fail BsshError.Auth { msg: "trailing bytes in openssh public key blob" }
+    }
+    slice_to_32(raw_key)?
+}
+
+priv fn split_ascii_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        while i < n && (line.byte(i) == 32u8 || line.byte(i) == 9u8 || line.byte(i) == 13u8) {
+            i = i + 1
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        let in_quote = false
+        while i < n {
+            let b = line.byte(i)
+            if b == 34u8 {
+                in_quote = !in_quote
+            } else if !in_quote && (b == 32u8 || b == 9u8 || b == 13u8) {
+                break
+            }
+            i = i + 1
+        }
+        let tok = line[start..i].clone()
+        out.push(move tok)
+    }
+    out
+}
+
+/// Parses one line of OpenSSH `authorized_keys` (or `.pub`). Returns `.None` for blank/comment/non-ed25519 lines.
+pub fn parse_openssh_pubkey_line(line: str) -> Option<AuthorizedKey> fails { BsshError } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return .None
+    }
+    let toks = split_ascii_ws(trimmed)
+    if toks.len() < 2 {
+        fail BsshError.Auth { msg: "malformed authorized_keys line" }
+    }
+    // Locate "ssh-ed25519" token (may be preceded by key options in authorized_keys).
+    let idx: Option<u64> = .None
+    for i in 0..toks.len() {
+        if toks[i] == "ssh-ed25519" {
+            idx = .Some(i)
+            break
+        }
+    }
+    let .Some(kidx) = idx else {
+        // Non-ed25519 key type (e.g. ssh-rsa, ecdsa-sha2-*) — ignore safely.
+        return .None
+    }
+    if kidx + 1 >= toks.len() {
+        fail BsshError.Auth { msg: "missing base64 payload after ssh-ed25519" }
+    }
+    let b64 = toks[kidx + 1]
+    let blob = try {
+        std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail BsshError.Auth { msg: "invalid base64 in authorized_keys" }
+    }
+    let pubkey = parse_openssh_pubkey_blob(blob)?
+    let comment = if kidx + 2 < toks.len() {
+        let rest: Vec<str> = Vec.new()
+        for j in (kidx + 2)..toks.len() {
+            rest.push(toks[j].clone())
+        }
+        std.text.join(rest, " ")
+    } else {
+        ""
+    }
+    .Some(AuthorizedKey { pubkey, comment })
+}
+
+pub fn parse_authorized_keys(text: str) -> Vec<AuthorizedKey> fails { BsshError } {
+    let out: Vec<AuthorizedKey> = Vec.new()
+    let lines = text.lines()
+    for line in lines {
+        if parse_openssh_pubkey_line(line)? is .Some(k) {
+            out.push(move k)
+        }
+    }
+    out
+}
+
+pub fn load_authorized_keys(path: str) -> Vec<AuthorizedKey> needs { std.sys.Fs } fails { BsshError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail BsshError.Io { msg: "cannot read authorized_keys: $p" },
+        std.Malformed { .. } => fail BsshError.Auth { msg: "authorized_keys is not valid UTF-8" },
+    }
+    let keys = parse_authorized_keys(text)?
+    if keys.is_empty() {
+        fail BsshError.Auth { msg: "no valid ssh-ed25519 keys found in $path" }
+    }
+    keys
+}
+
+/// Encodes an Ed25519 keypair in standard unencrypted OpenSSH private key PEM format (`openssh-key-v1`).
+pub fn encode_openssh_privkey_pem(kp: Ed25519Keypair, comment: str, checkint: u32) -> str {
+    let pub_blob = encode_openssh_pubkey_blob(kp.pubkey)
+
+    // Private section (padded to 8-byte block size)
+    let priv_sec = std.bytes.Bytes.with_capacity(160)
+    priv_sec.push_u32_be(checkint)
+    priv_sec.push_u32_be(checkint)
+    push_ssh_string(mut priv_sec, "ssh-ed25519")
+    push_ssh_string(mut priv_sec, kp.pubkey)
+    let priv64 = std.bytes.Bytes.with_capacity(64)
+    priv64.push_bytes(kp.seed)
+    priv64.push_bytes(kp.pubkey)
+    push_ssh_string(mut priv_sec, priv64)
+    push_ssh_string(mut priv_sec, comment)
+    let pad: u8 = 1u8
+    while priv_sec.len() % 8 != 0 {
+        priv_sec.push_byte(pad)
+        pad = pad + 1u8
+    }
+
+    // Outer openssh-key-v1 container
+    let outer = std.bytes.Bytes.with_capacity(320)
+    outer.push_str("openssh-key-v1")
+    outer.push_byte(0u8)
+    push_ssh_string(mut outer, "none")
+    push_ssh_string(mut outer, "none")
+    push_ssh_string(mut outer, "")
+    outer.push_u32_be(1u32)
+    push_ssh_string(mut outer, pub_blob)
+    push_ssh_string(mut outer, priv_sec)
+
+    let b64 = std.enc.base64_str(outer, std.enc.Base64.Standard)
+    let out = std.bytes.Bytes.with_capacity(b64.len() + 96)
+    out.push_str("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+    let off: u64 = 0
+    while off < b64.len() {
+        let end = std.num.min(off + 70, b64.len())
+        out.push_str_range(b64, off, end - off)
+        out.push_byte(10u8)
+        off = end
+    }
+    out.push_str("-----END OPENSSH PRIVATE KEY-----\n")
+    std.text.from_utf8_lossy(out.into_vec())
+}
+
+/// Parses an unencrypted OpenSSH Ed25519 private key PEM file (`-----BEGIN OPENSSH PRIVATE KEY-----`).
+pub fn parse_openssh_privkey_pem(text: str) -> Ed25519Keypair fails { BsshError } {
+    let lines = text.lines()
+    let in_body = false
+    let found_end = false
+    let b64_buf = std.bytes.Bytes.with_capacity(text.len())
+    for line in lines {
+        let t = line.trim()
+        if t == "-----BEGIN OPENSSH PRIVATE KEY-----" {
+            in_body = true
+        } else if t == "-----END OPENSSH PRIVATE KEY-----" {
+            found_end = true
+            break
+        } else if in_body && !t.is_empty() {
+            b64_buf.push_str(t)
+        }
+    }
+    if !in_body || !found_end {
+        fail BsshError.Auth { msg: "missing OPENSSH PRIVATE KEY PEM markers" }
+    }
+    let raw = try {
+        std.enc.base64_decode_vec(b64_buf, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail BsshError.Auth { msg: "invalid base64 in private key PEM" }
+    }
+
+    // Verify magic "openssh-key-v1\0" (15 bytes)
+    let magic = "openssh-key-v1"
+    if raw.len() < 15 {
+        fail BsshError.Auth { msg: "truncated openssh private key" }
+    }
+    if !std.bytes.eq(raw[0..14], magic) || raw[14] != 0u8 {
+        fail BsshError.Auth { msg: "invalid openssh-key-v1 magic" }
+    }
+    let pos: u64 = 15
+    let cipher = read_ssh_string(raw, mut pos)?
+    let kdf = read_ssh_string(raw, mut pos)?
+    let _kdf_opts = read_ssh_string(raw, mut pos)?
+    if !std.bytes.eq(cipher, "none") || !std.bytes.eq(kdf, "none") {
+        fail BsshError.Auth { msg: "passphrase-encrypted OpenSSH keys are not supported in Slice 0 (use an unencrypted Ed25519 key)" }
+    }
+    let num_keys = read_u32_be_at(raw, mut pos)?
+    if num_keys != 1u32 {
+        fail BsshError.Auth { msg: "expected 1 key in OpenSSH private key, got $num_keys" }
+    }
+    let outer_pub_blob = read_ssh_string(raw, mut pos)?
+    let outer_pub = parse_openssh_pubkey_blob(outer_pub_blob)?
+    let priv_sec = read_ssh_string(raw, mut pos)?
+
+    let ppos: u64 = 0
+    let c1 = read_u32_be_at(priv_sec, mut ppos)?
+    let c2 = read_u32_be_at(priv_sec, mut ppos)?
+    if c1 != c2 {
+        fail BsshError.Auth { msg: "openssh private key checkint mismatch" }
+    }
+    let ktype = read_ssh_string(priv_sec, mut ppos)?
+    if !std.bytes.eq(ktype, "ssh-ed25519") {
+        fail BsshError.Auth { msg: "unsupported private key type (expected ssh-ed25519)" }
+    }
+    let inner_pub_s = read_ssh_string(priv_sec, mut ppos)?
+    let inner_pub = slice_to_32(inner_pub_s)?
+    let priv64 = read_ssh_string(priv_sec, mut ppos)?
+    if priv64.len() != 64 {
+        fail BsshError.Auth { msg: "invalid ed25519 private key material length" }
+    }
+    let _comment = read_ssh_string(priv_sec, mut ppos)?
+    // Verify padding bytes 1, 2, 3, ...
+    let expected_pad: u8 = 1u8
+    while ppos < priv_sec.len() {
+        if priv_sec[ppos] != expected_pad {
+            fail BsshError.Auth { msg: "invalid padding in openssh private key" }
+        }
+        expected_pad = expected_pad + 1u8
+        ppos = ppos + 1
+    }
+
+    let seed = slice_to_32(priv64[0..32])?
+    let embedded_pub = slice_to_32(priv64[32..64])?
+    let derived_pub = std.crypto.ed25519_public(seed)
+    if !std.crypto.ed_key_equal(derived_pub, outer_pub) || !std.crypto.ed_key_equal(derived_pub, inner_pub) || !std.crypto.ed_key_equal(derived_pub, embedded_pub) {
+        fail BsshError.Auth { msg: "ed25519 public/private key mismatch" }
+    }
+    Ed25519Keypair { seed, pubkey: derived_pub }
+}
+
+pub fn load_ed25519_keypair(path: str) -> Ed25519Keypair needs { std.sys.Fs } fails { BsshError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail BsshError.Io { msg: "cannot read private key: $p" },
+        std.Malformed { .. } => fail BsshError.Auth { msg: "private key file is not valid UTF-8" },
+    }
+    parse_openssh_privkey_pem(text)?
+}
+
+priv fn cleanup_tmp_file(tmp_os: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_os(tmp_os)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Atomically writes `bytes` to `path` with explicit POSIX mode (`0o600`, `0o644`, `0o755`, etc.).
+pub fn write_file_atomic_mode(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { BsshError } {
+    let seed = std.perf.now_ns()
+    let tmp_path = "${path}.bssh.tmp.${seed}"
+    let tmp_os = std.path.OsPath.from_str(tmp_path)
+    let dst_os = std.path.OsPath.from_str(path)
+    let fd = try {
+        std.sys.Fs.open_mode_os(tmp_os, std.sys.OpenHow.CreateNew, mode)?
+    } catch {
+        e => fail io_err(e)
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+    }
+    if write_res is .Err(e) {
+        let _ = cleanup_tmp_file(tmp_os)
+        fail io_err(e)
+    }
+    if close_res is .Err(e) {
+        let _ = cleanup_tmp_file(tmp_os)
+        fail io_err(e)
+    }
+    try {
+        std.sys.Fs.rename_os(tmp_os, dst_os)?
+    } catch {
+        e => {
+            let _ = cleanup_tmp_file(tmp_os)
+            fail io_err(e)
+        }
+    }
+}
+
+/// Generates a fresh Ed25519 keypair and writes OpenSSH private key (`0600`) + `.pub` (`0644`).
+pub fn write_keypair_files(out_path: str, comment: str) -> Ed25519Keypair needs { std.sys.Fs, std.sys.Random } fails { BsshError } {
+    let kp = generate_ed25519_keypair()?
+    let checkint = random_u32()?
+    let priv_pem = encode_openssh_privkey_pem(kp, comment, checkint)
+    let pub_line = encode_openssh_pubkey_line(kp.pubkey, comment)
+    write_file_atomic_mode(out_path, priv_pem, 0o600u32)?
+    write_file_atomic_mode("${out_path}.pub", pub_line, 0o644u32)?
+    kp
+}
+
+/// Constant-time membership check against loaded OpenSSH `authorized_keys`.
+pub fn is_authorized_pubkey(keys: [AuthorizedKey], candidate: [u8; 32]) -> bool {
+    let found = false
+    for k in keys {
+        if std.crypto.ed_key_equal(k.pubkey, candidate) {
+            found = true
+        }
+    }
+    found
+}
+
+/// Computes handshake transcript hash + directional ChaCha20-Poly1305 session keys & IVs via X25519 + HKDF-SHA256.
+pub fn derive_session_keys(
+    my_x25519_priv: [u8; 32],
+    peer_x25519_pub: [u8; 32],
+    client_ephem_pub: [u8; 32],
+    client_nonce: [u8; 32],
+    server_ephem_pub: [u8; 32],
+    server_challenge: [u8; 32],
+) -> SessionKeys fails { BsshError } {
+    let shared = try {
+        std.crypto.x25519_shared(my_x25519_priv, peer_x25519_pub)?
+    } catch {
+        e => fail BsshError.Crypto { msg: "x25519_shared failed: $e" }
+    }
+    let tb = std.bytes.Bytes.with_capacity(145)
+    tb.push_str("bssh-v1-handshake")
+    tb.push_bytes(client_ephem_pub)
+    tb.push_bytes(client_nonce)
+    tb.push_bytes(server_ephem_pub)
+    tb.push_bytes(server_challenge)
+    let transcript = std.crypto.sha256(tb)
+
+    let prk = std.crypto.hkdf_sha256_extract(transcript, shared)
+    let c2s_key: [u8; 32] = [0u8; 32]
+    let s2c_key: [u8; 32] = [0u8; 32]
+    let c2s_iv: [u8; 12] = [0u8; 12]
+    let s2c_iv: [u8; 12] = [0u8; 12]
+    try {
+        std.crypto.hkdf_sha256_expand_into(prk, "bssh-v1-c2s-key", mut c2s_key)?
+        std.crypto.hkdf_sha256_expand_into(prk, "bssh-v1-s2c-key", mut s2c_key)?
+        std.crypto.hkdf_sha256_expand_into(prk, "bssh-v1-c2s-iv", mut c2s_iv)?
+        std.crypto.hkdf_sha256_expand_into(prk, "bssh-v1-s2c-iv", mut s2c_iv)?
+    } catch {
+        e => fail BsshError.Crypto { msg: "hkdf_sha256_expand failed: $e" }
+    }
+    SessionKeys { c2s_key, s2c_key, c2s_iv, s2c_iv, transcript }
+}
+
+pub fn build_auth_message(transcript: [u8; 32], client_pubkey: [u8; 32]) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.with_capacity(76)
+    m.push_str("bssh-v1-auth")
+    m.push_bytes(transcript)
+    m.push_bytes(client_pubkey)
+    m
+}
+
+pub fn sign_auth_challenge(kp: Ed25519Keypair, transcript: [u8; 32]) -> [u8; 64] {
+    let msg = build_auth_message(transcript, kp.pubkey)
+    std.crypto.ed25519_sign_bytes(kp.seed, msg)
+}
+
+pub fn verify_auth_challenge(pubkey: [u8; 32], transcript: [u8; 32], sig: [u8; 64]) -> bool {
+    let msg = build_auth_message(transcript, pubkey)
+    std.crypto.ed25519_verify_bytes(pubkey, msg, sig) is .Valid
+}
