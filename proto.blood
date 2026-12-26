@@ -47,6 +47,40 @@ pub const FT_PTY_LIST_RESP: u8 = 0x49u8
 pub const FT_PTY_KILL_REQ: u8 = 0x4Au8
 pub const FT_PTY_KILL_RESP: u8 = 0x4Bu8
 
+// Live Daemon Telemetry (Slice 4)
+pub const FT_SYSINFO_REQ: u8 = 0x50u8
+pub const FT_SYSINFO_RESP: u8 = 0x51u8
+
+// Agent Job Broker (Slice 4)
+pub const FT_JOB_SUBMIT_REQ: u8 = 0x52u8
+pub const FT_JOB_SUBMIT_RESP: u8 = 0x53u8
+pub const FT_JOB_LIST_REQ: u8 = 0x54u8
+pub const FT_JOB_LIST_RESP: u8 = 0x55u8
+pub const FT_JOB_LOGS_REQ: u8 = 0x56u8
+pub const FT_JOB_LOGS_RESP: u8 = 0x57u8
+pub const FT_JOB_CANCEL_REQ: u8 = 0x58u8
+pub const FT_JOB_CANCEL_RESP: u8 = 0x59u8
+
+// Safe Sudo Policy Guard (Slice 4)
+pub const FT_SUDO_REQ: u8 = 0x5Au8
+pub const FT_SUDO_RESP: u8 = 0x5Bu8
+
+// Per-Lane Workspace Prep (Slice 4)
+pub const FT_LANE_PREP_REQ: u8 = 0x5Cu8
+pub const FT_LANE_PREP_RESP: u8 = 0x5Du8
+
+// Cross-Machine Clipboard (Slice 4)
+pub const FT_CLIP_GET_REQ: u8 = 0x60u8
+pub const FT_CLIP_GET_RESP: u8 = 0x61u8
+pub const FT_CLIP_SET_REQ: u8 = 0x62u8
+pub const FT_CLIP_SET_RESP: u8 = 0x63u8
+
+// Multiplexed Encrypted Port Forwarding (Slice 4)
+pub const FT_PORT_OPEN_REQ: u8 = 0x64u8
+pub const FT_PORT_OPEN_RESP: u8 = 0x65u8
+pub const FT_PORT_DATA: u8 = 0x66u8
+pub const FT_PORT_CLOSE: u8 = 0x67u8
+
 pub const FT_ERROR: u8 = 0x7Fu8
 pub const FT_CLOSE: u8 = 0xFFu8
 

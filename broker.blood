@@ -1,0 +1,1375 @@
+namespace bssh
+
+// --- Slice 4: Agent Job Broker, Auto-Host Placement, Per-Lane Workspaces & Safe Sudo Policy ---
+
+pub const MAX_JOB_HISTORY: u64 = 128
+pub const MAX_JOB_LOG_BYTES: u64 = 1_048_576
+
+// === 1. Auto-Host Placement (`bssh pick-host`) ===
+
+@derive(std.Json)
+pub struct HostCandidateScore {
+    pub name: str,
+    pub addr: str,
+    pub eligible: bool,
+    pub score: i64,
+    pub rtt_us: u64,
+    pub cpu_pct_x10: u32,
+    pub mem_free_mb: u64,
+    pub active_jobs: u32,
+    pub max_jobs: u32,
+    pub reject_reason: str,
+}
+
+@derive(std.Json)
+pub struct PickHostResult {
+    pub ok: bool,
+    pub group: str,
+    pub need_ram_mb: u64,
+    pub chosen_host: str,
+    pub addr: str,
+    pub key_path: str,
+    pub score: i64,
+    pub reason: str,
+    pub candidates: Vec<HostCandidateScore>,
+}
+
+/// Pure scoring function for auto-host placement:
+/// prefers lowest job utilization, lowest CPU load, highest free RAM headroom, and lowest RTT.
+pub fn score_host_candidate(t: FleetNodeTelemetry, need_ram_mb: u64) -> HostCandidateScore {
+    if !t.reachable {
+        return HostCandidateScore {
+            name: t.name.clone(),
+            addr: t.addr.clone(),
+            eligible: false,
+            score: -1_000_000i64,
+            rtt_us: t.rtt_us,
+            cpu_pct_x10: t.cpu_pct_x10,
+            mem_free_mb: t.mem_free_mb,
+            active_jobs: t.active_jobs,
+            max_jobs: t.max_jobs,
+            reject_reason: if t.err_msg.is_empty() { "unreachable" } else { t.err_msg.clone() },
+        }
+    }
+    let eff_max = if t.max_jobs == 0u32 { 1u32 } else { t.max_jobs }
+    if t.active_jobs >= eff_max {
+        return HostCandidateScore {
+            name: t.name.clone(),
+            addr: t.addr.clone(),
+            eligible: false,
+            score: -500_000i64,
+            rtt_us: t.rtt_us,
+            cpu_pct_x10: t.cpu_pct_x10,
+            mem_free_mb: t.mem_free_mb,
+            active_jobs: t.active_jobs,
+            max_jobs: eff_max,
+            reject_reason: "at max_jobs capacity (${t.active_jobs}/$eff_max)",
+        }
+    }
+    if need_ram_mb > 0 && t.mem_free_mb < need_ram_mb {
+        return HostCandidateScore {
+            name: t.name.clone(),
+            addr: t.addr.clone(),
+            eligible: false,
+            score: -250_000i64,
+            rtt_us: t.rtt_us,
+            cpu_pct_x10: t.cpu_pct_x10,
+            mem_free_mb: t.mem_free_mb,
+            active_jobs: t.active_jobs,
+            max_jobs: eff_max,
+            reject_reason: "insufficient free RAM (${t.mem_free_mb}MB < ${need_ram_mb}MB)",
+        }
+    }
+
+    let job_util_pen = ((t.active_jobs.to_u64() * 100_000u64) / eff_max.to_u64()).to_i64()
+    let cpu_pen = (t.cpu_pct_x10.to_u64() * 20u64).to_i64()
+    let rtt_pen = (t.rtt_us / 50u64).to_i64()
+    let ram_bonus = (std.num.min(t.mem_free_mb, 65_536u64) / 4u64).to_i64()
+    let free_slots_bonus = ((eff_max - t.active_jobs).to_u64() * 5_000u64).to_i64()
+    let score = 1_000_000i64 + ram_bonus + free_slots_bonus - job_util_pen - cpu_pen - rtt_pen
+
+    HostCandidateScore {
+        name: t.name.clone(),
+        addr: t.addr.clone(),
+        eligible: true,
+        score,
+        rtt_us: t.rtt_us,
+        cpu_pct_x10: t.cpu_pct_x10,
+        mem_free_mb: t.mem_free_mb,
+        active_jobs: t.active_jobs,
+        max_jobs: eff_max,
+        reject_reason: "",
+    }
+}
+
+/// Queries live telemetry across `group` (or entire fleet if empty) in parallel and selects the best eligible host.
+pub fn pick_best_host(
+    config_dir_override: str,
+    group_spec: str,
+    need_ram_mb: u64,
+    key_override: str,
+) -> PickHostResult needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    check_killswitch()?
+    let paths = resolve_bssh_paths_for(config_dir_override)
+    let fleet = load_fleet_config(config_dir_override)
+    let eff_group = if group_spec.trim().is_empty() { "all" } else { group_spec.trim() }
+    let members = resolve_fleet_group(fleet, eff_group)
+    if members.is_empty() {
+        fail BsshError.Config { msg: "no hosts found for group '$eff_group'" }
+    }
+    let def_key = if !key_override.is_empty() { key_override } else { paths.key_path }
+    let telems = probe_fleet_telemetry(members, def_key)
+
+    let candidates: Vec<HostCandidateScore> = Vec.with_capacity(telems.len())
+    let best_idx: Option<u64> = .None
+    let best_score: i64 = -9_999_999i64
+    let best_rtt: u64 = std.u64.MAX
+
+    for i in 0..telems.len() {
+        let sc = score_host_candidate(telems[i], need_ram_mb)
+        if sc.eligible {
+            let better = match best_idx {
+                .None => true,
+                .Some(_) => sc.score > best_score || (sc.score == best_score && sc.rtt_us < best_rtt),
+            }
+            if better {
+                best_idx = .Some(i)
+                best_score = sc.score
+                best_rtt = sc.rtt_us
+            }
+        }
+        candidates.push(move sc)
+    }
+
+    match best_idx {
+        .Some(idx) => {
+            let chosen = members[idx]
+            let cscore = candidates[idx]
+            let eff_key = if !chosen.key.is_empty() { chosen.key.clone() } else { def_key }
+            PickHostResult {
+                ok: true,
+                group: eff_group,
+                need_ram_mb,
+                chosen_host: chosen.name.clone(),
+                addr: chosen.addr.clone(),
+                key_path: eff_key,
+                score: cscore.score,
+                reason: "selected ${chosen.name} (jobs=${cscore.active_jobs}/${cscore.max_jobs}, free_ram=${cscore.mem_free_mb}MB, rtt=${cscore.rtt_us}us, score=${cscore.score})",
+                candidates,
+            }
+        }
+        .None => PickHostResult {
+            ok: false,
+            group: eff_group,
+            need_ram_mb,
+            chosen_host: "",
+            addr: "",
+            key_path: "",
+            score: 0,
+            reason: "no eligible hosts available (all unreachable, saturated, or below RAM threshold)",
+            candidates,
+        },
+    }
+}
+
+// === 2. Structured Agent Job Queue & Process-Group Cancellation (`JobManager`) ===
+
+@derive(std.Json)
+pub struct JobInfo {
+    pub job_id: str,
+    pub host: str,
+    pub lane: str,
+    pub cmd: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub pid: i32,
+    pub elapsed_ms: u64,
+    pub bytes_raw: u64,
+    pub bytes_wire: u64,
+    pub bytes_saved_pct: f64,
+    pub err_msg: str,
+}
+
+pub struct JobSubmitReq {
+    pub lane: str,
+    pub cwd: str,
+    pub timeout_ms: u64,
+    pub filter: bool,
+    pub async_mode: bool,
+    pub argv: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct JobSubmitResp {
+    pub ok: bool,
+    pub job: JobInfo,
+    pub stdout: str,
+    pub stderr: str,
+    pub err_msg: str,
+}
+
+@derive(std.Json)
+pub struct JobListResp {
+    pub ok: bool,
+    pub active_jobs: u32,
+    pub max_jobs: u32,
+    pub jobs: Vec<JobInfo>,
+}
+
+@derive(std.Json)
+pub struct JobLogsResp {
+    pub ok: bool,
+    pub job_id: str,
+    pub status: str,
+    pub exit_code: u8,
+    pub stdout: str,
+    pub stderr: str,
+    pub err_msg: str,
+}
+
+@derive(std.Json)
+pub struct JobCancelResp {
+    pub ok: bool,
+    pub job_id: str,
+    pub was_running: bool,
+    pub killed_pid: i32,
+    pub err_msg: str,
+}
+
+priv struct ManagedJobRecord {
+    info: JobInfo,
+    started_ns: u64,
+    cancel_requested: bool,
+    stdout_log: Vec<u8>,
+    stderr_log: Vec<u8>,
+}
+
+pub struct JobManager {
+    host_name: str,
+    max_jobs: u32,
+    next_seq: u64,
+    records: Vec<ManagedJobRecord>,
+}
+
+pub fn JobManager.new(host_name: str, max_jobs: u32) -> JobManager {
+    let eff_max = if max_jobs == 0u32 { 4u32 } else { max_jobs }
+    JobManager {
+        host_name: host_name.clone(),
+        max_jobs: eff_max,
+        next_seq: 1u64,
+        records: Vec.new(),
+    }
+}
+
+pub fn job_mgr_active_count(mgr: view Mutex<JobManager>) -> (u32, u32) {
+    mgr.with { m =>
+        let active: u32 = 0u32
+        for r in m.records {
+            if r.info.status == "running" {
+                active = active + 1u32
+            }
+        }
+        (active, m.max_jobs)
+    }
+}
+
+pub fn job_mgr_list(mgr: view Mutex<JobManager>) -> JobListResp {
+    let now = std.perf.now_ns()
+    mgr.with { m =>
+        let active: u32 = 0u32
+        let jobs: Vec<JobInfo> = Vec.with_capacity(m.records.len())
+        for r in m.records {
+            let elapsed = if r.info.status == "running" && now >= r.started_ns {
+                (now - r.started_ns) / 1_000_000u64
+            } else {
+                r.info.elapsed_ms
+            }
+            if r.info.status == "running" {
+                active = active + 1u32
+            }
+            jobs.push(JobInfo {
+                job_id: r.info.job_id.clone(),
+                host: r.info.host.clone(),
+                lane: r.info.lane.clone(),
+                cmd: r.info.cmd.clone(),
+                status: r.info.status.clone(),
+                exit_code: r.info.exit_code,
+                pid: r.info.pid,
+                elapsed_ms: elapsed,
+                bytes_raw: r.info.bytes_raw,
+                bytes_wire: r.info.bytes_wire,
+                bytes_saved_pct: r.info.bytes_saved_pct,
+                err_msg: r.info.err_msg.clone(),
+            })
+        }
+        JobListResp { ok: true, active_jobs: active, max_jobs: m.max_jobs, jobs }
+    }
+}
+
+pub fn job_mgr_logs(mgr: view Mutex<JobManager>, job_id: str) -> JobLogsResp {
+    mgr.with { m =>
+        for r in m.records {
+            if r.info.job_id == job_id {
+                return JobLogsResp {
+                    ok: true,
+                    job_id: r.info.job_id.clone(),
+                    status: r.info.status.clone(),
+                    exit_code: r.info.exit_code,
+                    stdout: redact_secrets_in_text(std.text.from_utf8_lossy(r.stdout_log)),
+                    stderr: redact_secrets_in_text(std.text.from_utf8_lossy(r.stderr_log)),
+                    err_msg: r.info.err_msg.clone(),
+                }
+            }
+        }
+        JobLogsResp {
+            ok: false,
+            job_id: job_id.clone(),
+            status: "not_found",
+            exit_code: 0u8,
+            stdout: "",
+            stderr: "",
+            err_msg: "job not found",
+        }
+    }
+}
+
+/// Cancels a running job by signaling its entire process group (`SIGTERM -> SIGKILL`) and marking it cancelled.
+pub fn job_mgr_cancel(mgr: view Mutex<JobManager>, job_id: str) -> JobCancelResp needs { PtyShim } {
+    let target_pid: i32 = 0i32
+    let found = false
+    let was_running = false
+    mgr.with { mut m =>
+        for i in 0..m.records.len() {
+            if m.records[i].info.job_id == job_id {
+                found = true
+                if m.records[i].info.status == "running" {
+                    was_running = true
+                    m.records[i].cancel_requested = true
+                    target_pid = m.records[i].info.pid
+                }
+                break
+            }
+        }
+    }
+    if !found {
+        return JobCancelResp {
+            ok: false,
+            job_id: job_id.clone(),
+            was_running: false,
+            killed_pid: 0i32,
+            err_msg: "job not found",
+        }
+    }
+    if was_running && target_pid > 0 {
+        let _ = PtyShim.kill_pgid(target_pid)
+    }
+    JobCancelResp {
+        ok: true,
+        job_id: job_id.clone(),
+        was_running,
+        killed_pid: target_pid,
+        err_msg: "",
+    }
+}
+
+priv fn pack_argv_nul(argv: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(128)
+    for arg in argv {
+        b.push_str(arg)
+        b.push_byte(0u8)
+    }
+    b.into_vec()
+}
+
+priv fn append_log_capped(mut dst: Vec<u8>, chunk: [u8], cap: u64) {
+    if dst.len() >= cap {
+        return
+    }
+    let avail = cap - dst.len()
+    let n = std.num.min(avail, chunk.len())
+    for i in 0..n {
+        dst.push(chunk[i])
+    }
+}
+
+priv fn job_mgr_try_reserve(
+    mgr: view Mutex<JobManager>,
+    lane: str,
+    cmd_summary: str,
+) -> Result<str, str> {
+    mgr.with { mut m =>
+        let active: u32 = 0u32
+        for r in m.records {
+            if r.info.status == "running" {
+                active = active + 1u32
+            }
+        }
+        if active >= m.max_jobs {
+            return .Err("max_jobs capacity reached ($active/${m.max_jobs})")
+        }
+        let seq = m.next_seq
+        m.next_seq = m.next_seq + 1
+        let jid = "job-${m.host_name}-$seq"
+        if m.records.len() >= MAX_JOB_HISTORY {
+            // Drop oldest finished job if possible
+            let drop_idx: Option<u64> = .None
+            for i in 0..m.records.len() {
+                if m.records[i].info.status != "running" {
+                    drop_idx = .Some(i)
+                    break
+                }
+            }
+            if drop_idx is .Some(di) {
+                let old_recs = std.mem.replace(mut m.records, Vec.new())
+                let next_recs: Vec<ManagedJobRecord> = Vec.with_capacity(old_recs.len())
+                let idx_i: u64 = 0
+                for rec in move old_recs {
+                    if idx_i != di {
+                        next_recs.push(move rec)
+                    }
+                    idx_i = idx_i + 1
+                }
+                m.records = move next_recs
+            }
+        }
+        m.records.push(ManagedJobRecord {
+            info: JobInfo {
+                job_id: jid.clone(),
+                host: m.host_name.clone(),
+                lane: lane.clone(),
+                cmd: cmd_summary.clone(),
+                status: "running",
+                exit_code: 0u8,
+                pid: 0i32,
+                elapsed_ms: 0,
+                bytes_raw: 0,
+                bytes_wire: 0,
+                bytes_saved_pct: 0.0,
+                err_msg: "",
+            },
+            started_ns: std.perf.now_ns(),
+            cancel_requested: false,
+            stdout_log: Vec.new(),
+            stderr_log: Vec.new(),
+        })
+        .Ok(jid)
+    }
+}
+
+priv fn job_mgr_set_pid(mgr: view Mutex<JobManager>, job_id: str, pid: i32) {
+    mgr.with { mut m =>
+        for i in 0..m.records.len() {
+            if m.records[i].info.job_id == job_id {
+                m.records[i].info.pid = pid
+                break
+            }
+        }
+    }
+}
+
+priv fn job_mgr_is_cancelled(mgr: view Mutex<JobManager>, job_id: str) -> bool {
+    mgr.with { m =>
+        for r in m.records {
+            if r.info.job_id == job_id {
+                return r.cancel_requested
+            }
+        }
+        false
+    }
+}
+
+priv fn job_mgr_finish(
+    mgr: view Mutex<JobManager>,
+    job_id: str,
+    status: str,
+    exit_code: u8,
+    elapsed_ms: u64,
+    bytes_raw: u64,
+    bytes_wire: u64,
+    stdout_log: Vec<u8>,
+    stderr_log: Vec<u8>,
+    err_msg: str,
+) -> JobInfo {
+    let saved_pct = compute_saved_pct(bytes_raw, bytes_wire)
+    mgr.with { mut m =>
+        for i in 0..m.records.len() {
+            if m.records[i].info.job_id == job_id {
+                m.records[i].info.status = status.clone()
+                m.records[i].info.exit_code = exit_code
+                m.records[i].info.elapsed_ms = elapsed_ms
+                m.records[i].info.bytes_raw = bytes_raw
+                m.records[i].info.bytes_wire = bytes_wire
+                m.records[i].info.bytes_saved_pct = saved_pct
+                m.records[i].info.err_msg = err_msg.clone()
+                m.records[i].stdout_log = stdout_log.clone()
+                m.records[i].stderr_log = stderr_log.clone()
+                return JobInfo {
+                    job_id: m.records[i].info.job_id.clone(),
+                    host: m.records[i].info.host.clone(),
+                    lane: m.records[i].info.lane.clone(),
+                    cmd: m.records[i].info.cmd.clone(),
+                    status: m.records[i].info.status.clone(),
+                    exit_code: m.records[i].info.exit_code,
+                    pid: m.records[i].info.pid,
+                    elapsed_ms: m.records[i].info.elapsed_ms,
+                    bytes_raw: m.records[i].info.bytes_raw,
+                    bytes_wire: m.records[i].info.bytes_wire,
+                    bytes_saved_pct: m.records[i].info.bytes_saved_pct,
+                    err_msg: m.records[i].info.err_msg.clone(),
+                }
+            }
+        }
+        JobInfo {
+            job_id: job_id.clone(),
+            host: m.host_name.clone(),
+            lane: "",
+            cmd: "",
+            status: status.clone(),
+            exit_code,
+            pid: 0i32,
+            elapsed_ms,
+            bytes_raw,
+            bytes_wire,
+            bytes_saved_pct: saved_pct,
+            err_msg: err_msg.clone(),
+        }
+    }
+}
+
+pub struct SpawnedJobHandle {
+    pub job_id: str,
+    pub host_name: str,
+    pub lane: str,
+    pub cmd_summary: str,
+    pub pid: i32,
+    pub out_fd: i32,
+    pub err_fd: i32,
+    pub timeout_ms: u64,
+    pub filter: bool,
+    pub started_ns: u64,
+}
+
+/// Reserves a job slot (enforcing `max_jobs`) and spawns the child in its own process group.
+pub fn job_mgr_spawn(
+    mgr: view Mutex<JobManager>,
+    req: JobSubmitReq,
+) -> Result<SpawnedJobHandle, str> needs { PtyShim } {
+    if req.argv.is_empty() {
+        return .Err("empty job argv")
+    }
+    let cmd_summary = std.text.join(req.argv, " ")
+    let jid = match job_mgr_try_reserve(mgr, req.lane, cmd_summary) {
+        .Ok(id) => id,
+        .Err(msg) => return .Err(msg),
+    }
+
+    let argv_nul = pack_argv_nul(req.argv)
+    let empty_in: [u8; 1] = [0u8]
+    let pid: i32 = 0i32
+    let out_fd: i32 = -1i32
+    let err_fd: i32 = -1i32
+    let rc: i32 = provide { std.mem.Arena } {
+        let cwd_res: Result<std.ffi.CStr, std.Malformed> = try { std.ffi.CStr.from_str(req.cwd)? }
+        match cwd_res {
+            .Ok(cwd_c) => PtyShim.spawn_exec(
+                argv_nul,
+                argv_nul.len().to_u32(),
+                req.argv.len().to_u32(),
+                cwd_c,
+                empty_in,
+                0u32,
+                mut pid,
+                mut out_fd,
+                mut err_fd,
+            ),
+            .Err(_) => -22i32,
+        }
+    }
+    if rc != 0 {
+        let _ = job_mgr_finish(mgr, jid, "failed", 127u8, 0, 0, 0, Vec.new(), Vec.new(), "spawn failed (rc=$rc)")
+        return .Err("failed to spawn job command (rc=$rc)")
+    }
+    job_mgr_set_pid(mgr, jid, pid)
+    let host_name = mgr.with { m => m.host_name.clone() }
+    .Ok(SpawnedJobHandle {
+        job_id: jid,
+        host_name,
+        lane: req.lane.clone(),
+        cmd_summary,
+        pid,
+        out_fd,
+        err_fd,
+        timeout_ms: req.timeout_ms,
+        filter: req.filter,
+        started_ns: std.perf.now_ns(),
+    })
+}
+
+/// Drives a spawned job to completion, timeout, or clean process-group cancellation (guaranteed 0 zombies!).
+pub fn job_mgr_drive_to_exit(
+    mgr: view Mutex<JobManager>,
+    h: SpawnedJobHandle,
+) -> (JobInfo, Vec<u8>, Vec<u8>) needs { PtyShim } {
+    let raw_out: Vec<u8> = Vec.new()
+    let raw_err: Vec<u8> = Vec.new()
+    let read_buf: [u8; 4096] = [0u8; 4096]
+    let out_open = h.out_fd >= 0
+    let err_open = h.err_fd >= 0
+    let cancelled = false
+    let timed_out = false
+    let exited = false
+    let exit_code_i: i32 = 0i32
+
+    while true {
+        if job_mgr_is_cancelled(mgr, h.job_id) {
+            cancelled = true
+            break
+        }
+        if h.timeout_ms > 0 {
+            let now = std.perf.now_ns()
+            if now >= h.started_ns && (now - h.started_ns) >= h.timeout_ms * 1_000_000u64 {
+                timed_out = true
+                break
+            }
+        }
+
+        // Poll whichever pipe fds are still open (short 20ms interval for instant cancel/timeout response)
+        let fds: [i32; 2] = [-1i32, -1i32]
+        let fcount: u32 = 0u32
+        let out_slot: i32 = -1i32
+        let err_slot: i32 = -1i32
+        if out_open {
+            out_slot = fcount.to_i32()
+            fds[fcount.to_u64()] = h.out_fd
+            fcount = fcount + 1u32
+        }
+        if err_open {
+            err_slot = fcount.to_i32()
+            fds[fcount.to_u64()] = h.err_fd
+            fcount = fcount + 1u32
+        }
+
+        let ready: [u8; 2] = [0u8, 0u8]
+        if fcount > 0u32 {
+            let _ = PtyShim.poll_many(fds, fcount, 20, mut ready)
+        } else {
+            let _ = PtyShim.poll_many(fds, 0u32, 20, mut ready)
+        }
+
+        if out_open && out_slot >= 0 && ready[out_slot.to_u64()] != 0u8 {
+            let n = PtyShim.read_fd(h.out_fd, mut read_buf, 4096u32, 0)
+            if n > 0 {
+                append_log_capped(mut raw_out, read_buf[0..n.to_u64()], MAX_JOB_LOG_BYTES)
+            } else if n < 0 {
+                let _ = PtyShim.close_fd(h.out_fd)
+                out_open = false
+            }
+        }
+        if err_open && err_slot >= 0 && ready[err_slot.to_u64()] != 0u8 {
+            let n = PtyShim.read_fd(h.err_fd, mut read_buf, 4096u32, 0)
+            if n > 0 {
+                append_log_capped(mut raw_err, read_buf[0..n.to_u64()], MAX_JOB_LOG_BYTES)
+            } else if n < 0 {
+                let _ = PtyShim.close_fd(h.err_fd)
+                err_open = false
+            }
+        }
+
+        if !exited {
+            let prc = PtyShim.poll_exit(h.pid, mut exit_code_i)
+            if prc != 0 {
+                exited = true
+            }
+        }
+        if exited && !out_open && !err_open {
+            break
+        }
+    }
+
+    if out_open {
+        let _ = PtyShim.close_fd(h.out_fd)
+    }
+    if err_open {
+        let _ = PtyShim.close_fd(h.err_fd)
+    }
+
+    // Re-check cancel flag after loop exit (process-group SIGTERM may have closed pipes before top-of-loop check)
+    if !cancelled && job_mgr_is_cancelled(mgr, h.job_id) {
+        cancelled = true
+    }
+
+    // Guaranteed process-group kill & reap (`0` zombies, `0` orphaned grandchildren!)
+    if cancelled || timed_out || !exited {
+        let _ = PtyShim.kill_reap(h.pid, -1i32)
+    }
+
+    let elapsed_ms = (std.perf.now_ns() - h.started_ns) / 1_000_000u64
+    let final_code: u8 = if cancelled {
+        143u8
+    } else if timed_out {
+        124u8
+    } else {
+        std.num.min(std.num.max(exit_code_i.to_i64(), 0i64).to_u64(), 255u64).to_u8()
+    }
+    let status = if cancelled {
+        "cancelled"
+    } else if timed_out {
+        "timed_out"
+    } else if final_code == 0u8 {
+        "done"
+    } else {
+        "failed"
+    }
+    let err_msg = if cancelled {
+        "cancelled by request"
+    } else if timed_out {
+        "job timed out"
+    } else {
+        ""
+    }
+
+    let bytes_raw = raw_out.len() + raw_err.len()
+    let (wire_out, wire_err) = if h.filter {
+        let fo = filter_log_lossless(raw_out)
+        let fe = filter_log_lossless(raw_err)
+        (fo.filtered, fe.filtered)
+    } else {
+        (raw_out, raw_err)
+    }
+    let bytes_wire = wire_out.len() + wire_err.len()
+
+    let info = job_mgr_finish(
+        mgr,
+        h.job_id,
+        status,
+        final_code,
+        elapsed_ms,
+        bytes_raw,
+        bytes_wire,
+        wire_out,
+        wire_err,
+        err_msg,
+    )
+    (info, wire_out, wire_err)
+}
+
+/// Kills all still-running jobs cleanly on daemon shutdown (0 zombies!).
+pub fn job_mgr_shutdown_all(mgr: view Mutex<JobManager>) needs { PtyShim } {
+    let pids: Vec<i32> = mgr.with { mut m =>
+        let out: Vec<i32> = Vec.new()
+        for i in 0..m.records.len() {
+            if m.records[i].info.status == "running" && m.records[i].info.pid > 0 {
+                m.records[i].cancel_requested = true
+                out.push(m.records[i].info.pid)
+            }
+        }
+        out
+    }
+    for p in pids {
+        let _ = PtyShim.kill_reap(p, -1i32)
+    }
+}
+
+// --- Job Broker Wire Codecs ---
+
+pub fn encode_job_submit_req(req: JobSubmitReq) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(96)
+    push_lp_str(mut b, req.lane)
+    push_lp_str(mut b, req.cwd)
+    b.push_u64_be(req.timeout_ms)
+    b.push_byte(if req.filter { 1u8 } else { 0u8 })
+    b.push_byte(if req.async_mode { 1u8 } else { 0u8 })
+    b.push_u32_be(req.argv.len().to_u32())
+    for arg in req.argv {
+        push_lp_str(mut b, arg)
+    }
+    b.into_vec()
+}
+
+pub fn decode_job_submit_req(data: [u8]) -> JobSubmitReq fails { BsshError } {
+    let pos: u64 = 0
+    let lane = read_lp_str(data, mut pos)?
+    let cwd = read_lp_str(data, mut pos)?
+    let timeout_ms = read_u64_at(data, mut pos)?
+    let filter = read_u8_at(data, mut pos)? != 0u8
+    let async_mode = read_u8_at(data, mut pos)? != 0u8
+    let argc = read_u32_at(data, mut pos)?.to_u64()
+    if argc == 0 || argc > 4096 {
+        fail BsshError.Proto { msg: "invalid job argv count $argc" }
+    }
+    let argv: Vec<str> = Vec.with_capacity(argc)
+    for _ in 0..argc {
+        argv.push(read_lp_str(data, mut pos)?)
+    }
+    JobSubmitReq { lane, cwd, timeout_ms, filter, async_mode, argv }
+}
+
+pub fn ClientConn.submit_job(mut c: ClientConn, req: JobSubmitReq) -> JobSubmitResp needs { std.sys.Net } fails { BsshError } {
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    write_encrypted_frame(c.fd, mut c.tx, FT_JOB_SUBMIT_REQ, 0u16, sid, encode_job_submit_req(req))?
+    let resp = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+    if resp.frame_type != FT_JOB_SUBMIT_RESP {
+        fail BsshError.Proto { msg: "unexpected job submit response frame ${resp.frame_type}" }
+    }
+    let txt = std.text.from_utf8_lossy(resp.payload)
+    try {
+        std.json.decode<JobSubmitResp>(txt)?
+    } catch {
+        e => fail BsshError.Proto { msg: "invalid job submit json: ${e.format()}" }
+    }
+}
+
+pub fn ClientConn.list_jobs(mut c: ClientConn) -> JobListResp needs { std.sys.Net } fails { BsshError } {
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    write_encrypted_frame(c.fd, mut c.tx, FT_JOB_LIST_REQ, 0u16, sid, "")?
+    let resp = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+    if resp.frame_type != FT_JOB_LIST_RESP {
+        fail BsshError.Proto { msg: "unexpected job list response frame ${resp.frame_type}" }
+    }
+    let txt = std.text.from_utf8_lossy(resp.payload)
+    try {
+        std.json.decode<JobListResp>(txt)?
+    } catch {
+        e => fail BsshError.Proto { msg: "invalid job list json: ${e.format()}" }
+    }
+}
+
+pub fn ClientConn.job_logs(mut c: ClientConn, job_id: str) -> JobLogsResp needs { std.sys.Net } fails { BsshError } {
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    write_encrypted_frame(c.fd, mut c.tx, FT_JOB_LOGS_REQ, 0u16, sid, job_id)?
+    let resp = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+    if resp.frame_type != FT_JOB_LOGS_RESP {
+        fail BsshError.Proto { msg: "unexpected job logs response frame ${resp.frame_type}" }
+    }
+    let txt = std.text.from_utf8_lossy(resp.payload)
+    try {
+        std.json.decode<JobLogsResp>(txt)?
+    } catch {
+        e => fail BsshError.Proto { msg: "invalid job logs json: ${e.format()}" }
+    }
+}
+
+pub fn ClientConn.cancel_job(mut c: ClientConn, job_id: str) -> JobCancelResp needs { std.sys.Net } fails { BsshError } {
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    write_encrypted_frame(c.fd, mut c.tx, FT_JOB_CANCEL_REQ, 0u16, sid, job_id)?
+    let resp = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+    if resp.frame_type != FT_JOB_CANCEL_RESP {
+        fail BsshError.Proto { msg: "unexpected job cancel response frame ${resp.frame_type}" }
+    }
+    let txt = std.text.from_utf8_lossy(resp.payload)
+    try {
+        std.json.decode<JobCancelResp>(txt)?
+    } catch {
+        e => fail BsshError.Proto { msg: "invalid job cancel json: ${e.format()}" }
+    }
+}
+
+pub fn run_job_submit_command(
+    addr_str: str,
+    key_path: str,
+    req: JobSubmitReq,
+) -> JobSubmitResp needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    check_killswitch()?
+    let kp = load_ed25519_keypair(key_path)?
+    let conn = ClientConn.connect(addr_str, kp)?
+    let res: Result<JobSubmitResp, BsshError> = try { conn.submit_job(req)? }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn run_job_list_command(
+    addr_str: str,
+    key_path: str,
+) -> JobListResp needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    check_killswitch()?
+    let kp = load_ed25519_keypair(key_path)?
+    let conn = ClientConn.connect(addr_str, kp)?
+    let res: Result<JobListResp, BsshError> = try { conn.list_jobs()? }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn run_job_logs_command(
+    addr_str: str,
+    key_path: str,
+    job_id: str,
+) -> JobLogsResp needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    check_killswitch()?
+    let kp = load_ed25519_keypair(key_path)?
+    let conn = ClientConn.connect(addr_str, kp)?
+    let res: Result<JobLogsResp, BsshError> = try { conn.job_logs(job_id)? }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn run_job_cancel_command(
+    addr_str: str,
+    key_path: str,
+    job_id: str,
+) -> JobCancelResp needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    check_killswitch()?
+    let kp = load_ed25519_keypair(key_path)?
+    let conn = ClientConn.connect(addr_str, kp)?
+    let res: Result<JobCancelResp, BsshError> = try { conn.cancel_job(job_id)? }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+// === 3. Per-Lane Isolated Remote Workspaces (`--workspace-lane <lane>`) ===
+
+@derive(std.Json)
+pub struct LanePrepReq {
+    pub base_dir: str,
+    pub lane: str,
+}
+
+@derive(std.Json)
+pub struct LanePrepResp {
+    pub ok: bool,
+    pub lane_dir: str,
+    pub golden_dir: str,
+    pub cow_cloned: bool,
+    pub err_msg: str,
+}
+
+/// Validates a workspace lane identifier strictly (alphanumeric, `-`, `_`, 1..48 chars; zero traversal).
+pub fn validate_lane_name(lane: str) fails { BsshError } {
+    let t = lane.trim()
+    if t.is_empty() || t.len() > 48 {
+        fail BsshError.Config { msg: "invalid workspace lane '$lane' (expected 1..48 alphanumeric/-/_ chars)" }
+    }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 45u8
+            || c == 95u8
+        if !ok {
+            fail BsshError.Config { msg: "invalid character in workspace lane '$lane' (alphanumeric, -, _ only)" }
+        }
+    }
+}
+
+priv fn copy_dir_recursive_fallback(src_dir: str, dst_dir: str) needs { std.sys.Fs } fails { BsshError } {
+    try { std.sys.Fs.make_dir_all(dst_dir)? } catch { e => fail io_err(e) }
+    let entries = try { std.sys.Fs.list(src_dir)? } catch { e => fail io_err(e) }
+    for ent in entries {
+        if ent.name == ".git" || is_secret_fenced_name(ent.name) {
+            continue
+        }
+        let sp = std.path.join(src_dir, ent.name)
+        let dp = std.path.join(dst_dir, ent.name)
+        let st = try { std.sys.Fs.lstat(sp)? } catch { e => fail io_err(e) }
+        if st.kind is .Dir {
+            copy_dir_recursive_fallback(sp, dp)?
+        } else if st.kind is .File {
+            let data = try { std.sys.Fs.read(sp)? } catch { e => fail io_err(e) }
+            let mode = if (st.mode & 0o111u16) != 0u16 { 0o755u32 } else { 0o644u32 }
+            write_file_atomic_mode(dp, data, mode)?
+        }
+    }
+}
+
+priv fn dir_has_entries(path: str) -> bool needs { std.sys.Fs } {
+    match (try { std.sys.Fs.list(path)? }) {
+        .Ok(entries) => !entries.is_empty(),
+        .Err(_) => false,
+    }
+}
+
+/// Prepares an isolated per-lane remote workspace directory backed by a warm golden mirror
+/// (using APFS CoW `clonefile` on macOS when available, clean recursive copy fallback on Linux).
+pub fn daemon_handle_lane_prep(req: LanePrepReq) -> LanePrepResp needs { std.sys.Fs, PtyShim } {
+    let val_res: Result<(), BsshError> = try { validate_lane_name(req.lane)? }
+    if val_res is .Err(e) {
+        return LanePrepResp { ok: false, lane_dir: "", golden_dir: "", cow_cloned: false, err_msg: "$e" }
+    }
+    if req.base_dir.is_empty() {
+        return LanePrepResp { ok: false, lane_dir: "", golden_dir: "", cow_cloned: false, err_msg: "empty base_dir" }
+    }
+
+    let ws_root = std.path.join(req.base_dir, ".bssh-workspaces")
+    let golden_dir = std.path.join(ws_root, "golden")
+    let lanes_dir = std.path.join(ws_root, "lanes")
+    let lane_dir = std.path.join(lanes_dir, req.lane)
+
+    let mk_res: Result<(), BsshError> = try {
+        try { std.sys.Fs.make_dir_all(golden_dir)? } catch { e => fail io_err(e) }
+        try { std.sys.Fs.make_dir_all(lanes_dir)? } catch { e => fail io_err(e) }
+    }
+    if mk_res is .Err(e) {
+        return LanePrepResp { ok: false, lane_dir: "", golden_dir: "", cow_cloned: false, err_msg: "$e" }
+    }
+
+    let lane_exists = try { std.sys.Fs.exists(lane_dir)? } catch { std.sys.IoError { .. } => false }
+    let cow_cloned = false
+
+    if !lane_exists {
+        if dir_has_entries(golden_dir) {
+            let crc: i32 = provide { std.mem.Arena } {
+                let sc: Result<std.ffi.CStr, std.Malformed> = try { std.ffi.CStr.from_str(golden_dir)? }
+                let dc: Result<std.ffi.CStr, std.Malformed> = try { std.ffi.CStr.from_str(lane_dir)? }
+                match (sc, dc) {
+                    (.Ok(src_c), .Ok(dst_c)) => PtyShim.clonefile(src_c, dst_c),
+                    _ => -22i32,
+                }
+            }
+            if crc == 0 {
+                cow_cloned = true
+            } else {
+                let cp_res: Result<(), BsshError> = try {
+                    copy_dir_recursive_fallback(golden_dir, lane_dir)?
+                }
+                if cp_res is .Err(e) {
+                    return LanePrepResp { ok: false, lane_dir: "", golden_dir, cow_cloned: false, err_msg: "$e" }
+                }
+            }
+        } else {
+            let mk_lane: Result<(), std.sys.IoError> = try { std.sys.Fs.make_dir_all(lane_dir)? }
+            if mk_lane is .Err(e) {
+                return LanePrepResp { ok: false, lane_dir: "", golden_dir, cow_cloned: false, err_msg: "${io_err(e)}" }
+            }
+        }
+    }
+
+    LanePrepResp {
+        ok: true,
+        lane_dir,
+        golden_dir,
+        cow_cloned,
+        err_msg: "",
+    }
+}
+
+pub fn ClientConn.prepare_workspace_lane(
+    mut c: ClientConn,
+    base_dir: str,
+    lane: str,
+) -> LanePrepResp needs { std.sys.Net } fails { BsshError } {
+    validate_lane_name(lane)?
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    let req_json = std.json.encode(LanePrepReq { base_dir: base_dir.clone(), lane: lane.clone() })
+    write_encrypted_frame(c.fd, mut c.tx, FT_LANE_PREP_REQ, 0u16, sid, req_json)?
+    let resp = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+    if resp.frame_type != FT_LANE_PREP_RESP {
+        fail BsshError.Proto { msg: "unexpected lane prep response frame ${resp.frame_type}" }
+    }
+    let txt = std.text.from_utf8_lossy(resp.payload)
+    let parsed = try {
+        std.json.decode<LanePrepResp>(txt)?
+    } catch {
+        e => fail BsshError.Proto { msg: "invalid lane prep json: ${e.format()}" }
+    }
+    if !parsed.ok {
+        fail BsshError.Sync { msg: "workspace lane prep failed: ${parsed.err_msg}" }
+    }
+    parsed
+}
+
+// === 4. Strict Safe `sudo` Policy Guard (`--sudo` / `bssh sudo`) ===
+
+pub struct SudoReq {
+    pub role: str,
+    pub cwd: str,
+    pub timeout_ms: u64,
+    pub dry_run: bool,
+    pub argv: Vec<str>,
+    pub stdin_secret: Vec<u8>,
+}
+
+@derive(std.Json)
+pub struct SudoResp {
+    pub ok: bool,
+    pub allowed: bool,
+    pub exit_code: u8,
+    pub stdout: str,
+    pub stderr: str,
+    pub err_msg: str,
+}
+
+pub fn encode_sudo_req(req: SudoReq) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(96)
+    push_lp_str(mut b, req.role)
+    push_lp_str(mut b, req.cwd)
+    b.push_u64_be(req.timeout_ms)
+    b.push_byte(if req.dry_run { 1u8 } else { 0u8 })
+    b.push_u32_be(req.argv.len().to_u32())
+    for arg in req.argv {
+        push_lp_str(mut b, arg)
+    }
+    push_lp_bytes(mut b, req.stdin_secret)
+    b.into_vec()
+}
+
+pub fn decode_sudo_req(data: [u8]) -> SudoReq fails { BsshError } {
+    let pos: u64 = 0
+    let role = read_lp_str(data, mut pos)?
+    let cwd = read_lp_str(data, mut pos)?
+    let timeout_ms = read_u64_at(data, mut pos)?
+    let dry_run = read_u8_at(data, mut pos)? != 0u8
+    let argc = read_u32_at(data, mut pos)?.to_u64()
+    if argc > 512 {
+        fail BsshError.Proto { msg: "invalid sudo argv count $argc" }
+    }
+    let argv: Vec<str> = Vec.with_capacity(argc)
+    for _ in 0..argc {
+        argv.push(read_lp_str(data, mut pos)?)
+    }
+    let sec_slice = read_lp_bytes(data, mut pos)?
+    let sb = std.bytes.Bytes.with_capacity(sec_slice.len())
+    sb.push_bytes(sec_slice)
+    SudoReq { role, cwd, timeout_ms, dry_run, argv, stdin_secret: sb.into_vec() }
+}
+
+priv fn is_forbidden_sudo_shell(prog: str) -> bool {
+    let base = ascii_lower(basename_of(prog.trim()))
+    base == "sh"
+        || base == "bash"
+        || base == "zsh"
+        || base == "dash"
+        || base == "ksh"
+        || base == "csh"
+        || base == "tcsh"
+        || base == "fish"
+        || base == "sudo"
+        || base == "su"
+        || base == "eval"
+}
+
+priv fn has_shell_meta_chaining(arg: str) -> bool {
+    arg.contains(";")
+        || arg.contains("&&")
+        || arg.contains("||")
+        || arg.contains("|")
+        || arg.contains("`")
+        || arg.contains("$(")
+        || arg.contains("\n")
+        || arg.contains("\r")
+        || arg.contains(">")
+        || arg.contains("<")
+        || arg.contains("&")
+}
+
+/// Strictly validates a daemon-side sudo request:
+/// 1) disabled by default unless `--allow-sudo` enabled;
+/// 2) hard-blocks any non-root role (`role != "root"`);
+/// 3) enforces strictly 1 direct command per call (rejects shell wrappers & chaining metacharacters).
+pub fn validate_sudo_policy(allow_sudo: bool, req: SudoReq) -> Result<(), str> {
+    if !allow_sudo {
+        return .Err("sudo disabled by daemon policy (start daemon with --allow-sudo)")
+    }
+    if req.role.trim() != "root" {
+        return .Err("sudo hard-blocked: role '${req.role}' is not permitted (requires role='root')")
+    }
+    if req.argv.is_empty() {
+        return .Err("sudo rejected: empty command")
+    }
+    let prog = req.argv[0].trim()
+    if prog.is_empty() {
+        return .Err("sudo rejected: empty executable")
+    }
+    if is_forbidden_sudo_shell(prog) {
+        return .Err("sudo rejected: shell wrapper '$prog' forbidden (strictly 1 direct command per call)")
+    }
+    for arg in req.argv {
+        if has_shell_meta_chaining(arg) {
+            return .Err("sudo rejected: shell chaining/meta-character detected (strictly 1 command per call)")
+        }
+    }
+    .Ok(())
+}
+
+priv fn scrub_secret_text(text: str, secret: [u8]) -> str {
+    let redacted = redact_secrets_in_text(text)
+    if secret.is_empty() {
+        return redacted
+    }
+    let sec_str = std.text.from_utf8_lossy(secret).trim()
+    if sec_str.len() < 3 {
+        return redacted
+    }
+    redacted.replace(sec_str, "[REDACTED]")
+}
+
+/// Daemon-side safe sudo execution: validates strict policy, NEVER logs or echoes `stdin_secret`.
+pub fn daemon_handle_sudo(allow_sudo: bool, req: SudoReq) -> SudoResp needs { PtyShim } {
+    let pol = validate_sudo_policy(allow_sudo, req)
+    if pol is .Err(reason) {
+        return SudoResp {
+            ok: false,
+            allowed: false,
+            exit_code: 126u8,
+            stdout: "",
+            stderr: "",
+            err_msg: scrub_secret_text(reason, req.stdin_secret),
+        }
+    }
+    if req.dry_run {
+        return SudoResp {
+            ok: true,
+            allowed: true,
+            exit_code: 0u8,
+            stdout: "policy_allowed (dry-run): ${req.argv[0]}",
+            stderr: "",
+            err_msg: "",
+        }
+    }
+
+    let sudo_argv: Vec<str> = Vec.with_capacity(req.argv.len() + 4)
+    sudo_argv.push("/usr/bin/sudo")
+    sudo_argv.push("-S")
+    sudo_argv.push("-p")
+    sudo_argv.push("")
+    sudo_argv.push("--")
+    for a in req.argv {
+        sudo_argv.push(a.clone())
+    }
+
+    let argv_nul = pack_argv_nul(sudo_argv)
+    let stdin_buf = std.bytes.Bytes.with_capacity(req.stdin_secret.len() + 2)
+    if !req.stdin_secret.is_empty() {
+        stdin_buf.push_bytes(req.stdin_secret)
+        if !req.stdin_secret.is_empty() && req.stdin_secret[req.stdin_secret.len() - 1] != 10u8 {
+            stdin_buf.push_byte(10u8)
+        }
+    }
+    let stdin_vec = stdin_buf.into_vec()
+    let dummy_in: [u8; 1] = [0u8]
+    let pid: i32 = 0i32
+    let out_fd: i32 = -1i32
+    let err_fd: i32 = -1i32
+    let rc: i32 = provide { std.mem.Arena } {
+        let cwd_res: Result<std.ffi.CStr, std.Malformed> = try { std.ffi.CStr.from_str(req.cwd)? }
+        match cwd_res {
+            .Ok(cwd_c) => if stdin_vec.is_empty() {
+                PtyShim.spawn_exec(argv_nul, argv_nul.len().to_u32(), sudo_argv.len().to_u32(), cwd_c, dummy_in, 0u32, mut pid, mut out_fd, mut err_fd)
+            } else {
+                PtyShim.spawn_exec(argv_nul, argv_nul.len().to_u32(), sudo_argv.len().to_u32(), cwd_c, stdin_vec, stdin_vec.len().to_u32(), mut pid, mut out_fd, mut err_fd)
+            },
+            .Err(_) => -22i32,
+        }
+    }
+    if rc != 0 {
+        return SudoResp {
+            ok: false,
+            allowed: true,
+            exit_code: 127u8,
+            stdout: "",
+            stderr: "",
+            err_msg: "failed to spawn sudo (rc=$rc)",
+        }
+    }
+
+    let raw_out: Vec<u8> = Vec.new()
+    let raw_err: Vec<u8> = Vec.new()
+    let read_buf: [u8; 4096] = [0u8; 4096]
+    let out_open = out_fd >= 0
+    let err_open = err_fd >= 0
+    let exited = false
+    let exit_code_i: i32 = 0i32
+    let start_ns = std.perf.now_ns()
+    let tmo_ms = if req.timeout_ms == 0 { 30_000u64 } else { req.timeout_ms }
+    let timed_out = false
+
+    while true {
+        if (std.perf.now_ns() - start_ns) >= tmo_ms * 1_000_000u64 {
+            timed_out = true
+            break
+        }
+        let fds: [i32; 2] = [-1i32, -1i32]
+        let fcount: u32 = 0u32
+        let oslot: i32 = -1i32
+        let eslot: i32 = -1i32
+        if out_open { oslot = fcount.to_i32(); fds[fcount.to_u64()] = out_fd; fcount = fcount + 1u32 }
+        if err_open { eslot = fcount.to_i32(); fds[fcount.to_u64()] = err_fd; fcount = fcount + 1u32 }
+        let ready: [u8; 2] = [0u8, 0u8]
+        let _ = PtyShim.poll_many(fds, fcount, 20, mut ready)
+        if out_open && oslot >= 0 && ready[oslot.to_u64()] != 0u8 {
+            let n = PtyShim.read_fd(out_fd, mut read_buf, 4096u32, 0)
+            if n > 0 { append_log_capped(mut raw_out, read_buf[0..n.to_u64()], 262_144) }
+            else if n < 0 { let _ = PtyShim.close_fd(out_fd); out_open = false }
+        }
+        if err_open && eslot >= 0 && ready[eslot.to_u64()] != 0u8 {
+            let n = PtyShim.read_fd(err_fd, mut read_buf, 4096u32, 0)
+            if n > 0 { append_log_capped(mut raw_err, read_buf[0..n.to_u64()], 262_144) }
+            else if n < 0 { let _ = PtyShim.close_fd(err_fd); err_open = false }
+        }
+        if !exited && PtyShim.poll_exit(pid, mut exit_code_i) != 0 {
+            exited = true
+        }
+        if exited && !out_open && !err_open {
+            break
+        }
+    }
+    if out_open { let _ = PtyShim.close_fd(out_fd) }
+    if err_open { let _ = PtyShim.close_fd(err_fd) }
+    if timed_out || !exited {
+        let _ = PtyShim.kill_reap(pid, -1i32)
+    }
+
+    let final_code: u8 = if timed_out {
+        124u8
+    } else {
+        std.num.min(std.num.max(exit_code_i.to_i64(), 0i64).to_u64(), 255u64).to_u8()
+    }
+    let clean_out = scrub_secret_text(std.text.from_utf8_lossy(raw_out), req.stdin_secret)
+    let clean_err = scrub_secret_text(std.text.from_utf8_lossy(raw_err), req.stdin_secret)
+    SudoResp {
+        ok: !timed_out && final_code == 0u8,
+        allowed: true,
+        exit_code: final_code,
+        stdout: clean_out,
+        stderr: clean_err,
+        err_msg: if timed_out { "sudo command timed out" } else { "" },
+    }
+}
+
+pub fn ClientConn.run_sudo(mut c: ClientConn, req: SudoReq) -> SudoResp needs { std.sys.Net } fails { BsshError } {
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    write_encrypted_frame(c.fd, mut c.tx, FT_SUDO_REQ, 0u16, sid, encode_sudo_req(req))?
+    let resp = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+    if resp.frame_type != FT_SUDO_RESP {
+        fail BsshError.Proto { msg: "unexpected sudo response frame ${resp.frame_type}" }
+    }
+    let txt = std.text.from_utf8_lossy(resp.payload)
+    try {
+        std.json.decode<SudoResp>(txt)?
+    } catch {
+        e => fail BsshError.Proto { msg: "invalid sudo response json: ${e.format()}" }
+    }
+}
+
+pub fn run_sudo_command(
+    addr_str: str,
+    key_path: str,
+    req: SudoReq,
+) -> SudoResp needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    check_killswitch()?
+    let kp = load_ed25519_keypair(key_path)?
+    let conn = ClientConn.connect(addr_str, kp)?
+    let res: Result<SudoResp, BsshError> = try { conn.run_sudo(req)? }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}

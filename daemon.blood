@@ -14,6 +14,19 @@ pub struct DaemonConfig {
     pub web_listen: str = "",
     pub web_token_path: str = "",
     pub web_token_env: str = "",
+    pub host_name: str = "local",
+    pub max_jobs: u32 = 4u32,
+    pub allow_sudo: bool = false,
+    pub config_dir: str = "",
+}
+
+pub struct DaemonPolicy {
+    pub host_name: str = "local",
+    pub max_jobs: u32 = 4u32,
+    pub allow_sudo: bool = false,
+    pub config_dir: str = "",
+    pub home_dir: str = "",
+    pub started_ns: u64 = 0u64,
 }
 
 /// Validates and parses `--listen ADDR`, refusing `0.0.0.0` or `::` unless `allow_public` is explicitly true.
@@ -54,6 +67,9 @@ priv enum StreamWork {
     SyncManifest { stream_id: u32, flags: u16, payload: Vec<u8> },
     SyncBundle { stream_id: u32, flags: u16, payload: Vec<u8> },
     PtyForward { stream_id: u32, ch: std.sync.Channel<PtyEvent> },
+    JobSyncRun { stream_id: u32, handle: SpawnedJobHandle },
+    SudoExec { stream_id: u32, payload: Vec<u8> },
+    PortBridge { stream_id: u32, remote_addr: str, rx_ch: std.sync.Channel<Vec<u8>> },
 }
 
 priv fn exit_to_u8(ex: std.sys.Exit) -> u8 {
@@ -319,6 +335,9 @@ priv fn drop_stream_work(move item: StreamWork) {
         .SyncManifest { .. } => (),
         .SyncBundle { .. } => (),
         .PtyForward { ch, .. } => std.sync.Channel.release(move ch),
+        .JobSyncRun { .. } => (),
+        .SudoExec { .. } => (),
+        .PortBridge { rx_ch, .. } => std.sync.Channel.release(move rx_ch),
     }
 }
 
@@ -418,6 +437,10 @@ pub fn handle_daemon_connection(
     auth_keys: [AuthorizedKey],
     replay: view Mutex<ReplayCache>,
     pty_mgr: view Mutex<PtyManager>,
+    job_mgr: view Mutex<JobManager>,
+    clip_store: view Mutex<ClipboardStore>,
+    async_job_ch: std.sync.Channel<SpawnedJobHandle>,
+    policy: DaemonPolicy,
     last_activity_ns: Atomic<u64>,
     conn_count: Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } {
@@ -445,12 +468,22 @@ pub fn handle_daemon_connection(
     defer { let _ = Mutex.into_inner(move tx_lock) }
     let rx = pair.1
 
+    let port_slots = Mutex.new(Vec.new<DaemonPortSlot>())
+    defer {
+        let leftover_ports = Mutex.into_inner(move port_slots)
+        for slot in move leftover_ports {
+            let DaemonPortSlot { stream_id: _, sink } = move slot
+            std.sync.Sink.release(move sink)
+        }
+    }
+
     // Fixed stream worker pool per authenticated connection: zero unbounded Task growth & 12x parallel multiplexing!
     let work_ch = std.sync.Channel.new<StreamWork>(0)
     let attached_ptys: Vec<AttachedPtyEntry> = Vec.new()
     scope {
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(STREAM_WORK_WORKERS)
         for _ in 0..STREAM_WORK_WORKERS {
+            let allow_sudo = policy.allow_sudo
             let t = fork {
                 while true {
                     let item_res: Result<StreamWork, std.sync.ChannelClosed> = try { work_ch.recv()? }
@@ -471,6 +504,34 @@ pub fn handle_daemon_connection(
                         }
                         .PtyForward { stream_id, ch } => {
                             forward_pty_events(fd, tx_lock, stream_id, move ch, last_activity_ns)
+                        }
+                        .JobSyncRun { stream_id, handle } => {
+                            let (jinfo, wout, werr) = job_mgr_drive_to_exit(job_mgr, handle)
+                            let jresp = JobSubmitResp {
+                                ok: jinfo.status == "done",
+                                job: jinfo,
+                                stdout: redact_secrets_in_text(std.text.from_utf8_lossy(wout)),
+                                stderr: redact_secrets_in_text(std.text.from_utf8_lossy(werr)),
+                                err_msg: "",
+                            }
+                            let _ = send_best_effort(fd, tx_lock, FT_JOB_SUBMIT_RESP, 0u16, stream_id, std.json.encode(jresp))
+                        }
+                        .SudoExec { stream_id, payload } => {
+                            let sresp = match (try { decode_sudo_req(payload)? }) {
+                                .Ok(sreq) => daemon_handle_sudo(allow_sudo, sreq),
+                                .Err(e) => SudoResp {
+                                    ok: false,
+                                    allowed: false,
+                                    exit_code: 126u8,
+                                    stdout: "",
+                                    stderr: "",
+                                    err_msg: "$e",
+                                },
+                            }
+                            let _ = send_best_effort(fd, tx_lock, FT_SUDO_RESP, 0u16, stream_id, std.json.encode(sresp))
+                        }
+                        .PortBridge { stream_id, remote_addr, rx_ch } => {
+                            daemon_run_port_bridge(fd, tx_lock, port_slots, stream_id, remote_addr, move rx_ch, last_activity_ns)
                         }
                     }
                     last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
@@ -499,6 +560,188 @@ pub fn handle_daemon_connection(
                 if sres is .Err(_) {
                     break
                 }
+            } else if ftype == FT_SYSINFO_REQ {
+                let ptys = pty_mgr_list(pty_mgr).len().to_u32()
+                let (active_jobs, max_jobs) = job_mgr_active_count(job_mgr)
+                let info = collect_local_sysinfo(
+                    policy.host_name,
+                    ptys,
+                    active_jobs,
+                    max_jobs,
+                    policy.allow_sudo,
+                    policy.started_ns,
+                )
+                let _ = send_best_effort(fd, tx_lock, FT_SYSINFO_RESP, 0u16, sid, encode_sysinfo(info))
+            } else if ftype == FT_JOB_SUBMIT_REQ {
+                let dec_res: Result<JobSubmitReq, BsshError> = try { decode_job_submit_req(frame.payload)? }
+                match dec_res {
+                    .Ok(jreq) => {
+                        let is_async = jreq.async_mode
+                        match job_mgr_spawn(job_mgr, jreq) {
+                            .Ok(h) => {
+                                if is_async {
+                                    let jinfo = JobInfo {
+                                        job_id: h.job_id.clone(),
+                                        host: h.host_name.clone(),
+                                        lane: h.lane.clone(),
+                                        cmd: h.cmd_summary.clone(),
+                                        status: "running",
+                                        exit_code: 0u8,
+                                        pid: h.pid,
+                                        elapsed_ms: 0,
+                                        bytes_raw: 0,
+                                        bytes_wire: 0,
+                                        bytes_saved_pct: 0.0,
+                                        err_msg: "",
+                                    }
+                                    match async_job_ch.try_send(move h) {
+                                        .Ok(_) => {
+                                            let resp = JobSubmitResp { ok: true, job: jinfo, stdout: "", stderr: "", err_msg: "" }
+                                            let _ = send_best_effort(fd, tx_lock, FT_JOB_SUBMIT_RESP, 0u16, sid, std.json.encode(resp))
+                                        }
+                                        .Err(.Full { item: dropped }) | .Err(.Closed { item: dropped }) => {
+                                            let _ = PtyShim.kill_reap(dropped.pid, -1i32)
+                                            let _ = PtyShim.close_fd(dropped.out_fd)
+                                            let _ = PtyShim.close_fd(dropped.err_fd)
+                                            let err_resp = JobSubmitResp {
+                                                ok: false,
+                                                job: jinfo,
+                                                stdout: "",
+                                                stderr: "",
+                                                err_msg: "daemon async job queue full",
+                                            }
+                                            let _ = send_best_effort(fd, tx_lock, FT_JOB_SUBMIT_RESP, 0u16, sid, std.json.encode(err_resp))
+                                        }
+                                    }
+                                } else {
+                                    send_stream_work(work_ch, StreamWork.JobSyncRun { stream_id: sid, handle: move h })
+                                }
+                            }
+                            .Err(err_msg) => {
+                                let err_resp = JobSubmitResp {
+                                    ok: false,
+                                    job: JobInfo {
+                                        job_id: "",
+                                        host: policy.host_name.clone(),
+                                        lane: "",
+                                        cmd: "",
+                                        status: "rejected",
+                                        exit_code: 1u8,
+                                        pid: 0i32,
+                                        elapsed_ms: 0,
+                                        bytes_raw: 0,
+                                        bytes_wire: 0,
+                                        bytes_saved_pct: 0.0,
+                                        err_msg: err_msg.clone(),
+                                    },
+                                    stdout: "",
+                                    stderr: "",
+                                    err_msg,
+                                }
+                                let _ = send_best_effort(fd, tx_lock, FT_JOB_SUBMIT_RESP, 0u16, sid, std.json.encode(err_resp))
+                            }
+                        }
+                    }
+                    .Err(e) => {
+                        let err_resp = JobSubmitResp {
+                            ok: false,
+                            job: JobInfo {
+                                job_id: "",
+                                host: policy.host_name.clone(),
+                                lane: "",
+                                cmd: "",
+                                status: "error",
+                                exit_code: 1u8,
+                                pid: 0i32,
+                                elapsed_ms: 0,
+                                bytes_raw: 0,
+                                bytes_wire: 0,
+                                bytes_saved_pct: 0.0,
+                                err_msg: "$e",
+                            },
+                            stdout: "",
+                            stderr: "",
+                            err_msg: "$e",
+                        }
+                        let _ = send_best_effort(fd, tx_lock, FT_JOB_SUBMIT_RESP, 0u16, sid, std.json.encode(err_resp))
+                    }
+                }
+            } else if ftype == FT_JOB_LIST_REQ {
+                let lresp = job_mgr_list(job_mgr)
+                let _ = send_best_effort(fd, tx_lock, FT_JOB_LIST_RESP, 0u16, sid, std.json.encode(lresp))
+            } else if ftype == FT_JOB_LOGS_REQ {
+                let jid = std.text.from_utf8_lossy(frame.payload).trim()
+                let lresp = job_mgr_logs(job_mgr, jid)
+                let _ = send_best_effort(fd, tx_lock, FT_JOB_LOGS_RESP, 0u16, sid, std.json.encode(lresp))
+            } else if ftype == FT_JOB_CANCEL_REQ {
+                let jid = std.text.from_utf8_lossy(frame.payload).trim()
+                let cresp = job_mgr_cancel(job_mgr, jid)
+                let _ = send_best_effort(fd, tx_lock, FT_JOB_CANCEL_RESP, 0u16, sid, std.json.encode(cresp))
+            } else if ftype == FT_SUDO_REQ {
+                send_stream_work(work_ch, StreamWork.SudoExec { stream_id: sid, payload: move frame.payload })
+            } else if ftype == FT_LANE_PREP_REQ {
+                let txt = std.text.from_utf8_lossy(frame.payload)
+                let resp = match (try { std.json.decode<LanePrepReq>(txt)? }) {
+                    .Ok(lreq) => daemon_handle_lane_prep(lreq),
+                    .Err(e) => LanePrepResp {
+                        ok: false,
+                        lane_dir: "",
+                        golden_dir: "",
+                        cow_cloned: false,
+                        err_msg: "invalid lane prep json: ${e.format()}",
+                    },
+                }
+                let _ = send_best_effort(fd, tx_lock, FT_LANE_PREP_RESP, 0u16, sid, std.json.encode(resp))
+            } else if ftype == FT_CLIP_GET_REQ {
+                let cresp = clip_store_get(clip_store)
+                let _ = send_best_effort(fd, tx_lock, FT_CLIP_GET_RESP, 0u16, sid, std.json.encode(cresp))
+            } else if ftype == FT_CLIP_SET_REQ {
+                let txt = std.text.from_utf8_lossy(frame.payload)
+                let cresp = match (try { std.json.decode<ClipSetReq>(txt)? }) {
+                    .Ok(creq) => {
+                        let src_h = if creq.source_host.is_empty() { policy.host_name } else { creq.source_host }
+                        clip_store_set(clip_store, creq.text, src_h)
+                    }
+                    .Err(e) => ClipResp {
+                        ok: false,
+                        text: "",
+                        bytes: 0,
+                        source_host: "",
+                        updated_ms: 0,
+                        err_msg: "invalid clip set json: ${e.format()}",
+                    },
+                }
+                let _ = send_best_effort(fd, tx_lock, FT_CLIP_SET_RESP, 0u16, sid, std.json.encode(cresp))
+            } else if ftype == FT_PORT_OPEN_REQ {
+                let txt = std.text.from_utf8_lossy(frame.payload)
+                match (try { std.json.decode<PortOpenReq>(txt)? }) {
+                    .Ok(preq) => {
+                        let pch = std.sync.Channel.new<Vec<u8>>(0)
+                        let psink = pch.sink()
+                        port_slots.with { mut v =>
+                            v.push(DaemonPortSlot { stream_id: sid, sink: move psink })
+                        }
+                        send_stream_work(work_ch, StreamWork.PortBridge {
+                            stream_id: sid,
+                            remote_addr: preq.remote_addr,
+                            rx_ch: move pch,
+                        })
+                    }
+                    .Err(e) => {
+                        let _ = send_best_effort(
+                            fd,
+                            tx_lock,
+                            FT_PORT_OPEN_RESP,
+                            0u16,
+                            sid,
+                            std.json.encode(PortOpenResp { ok: false, err_msg: "invalid port open json: ${e.format()}" }),
+                        )
+                    }
+                }
+            } else if ftype == FT_PORT_DATA {
+                daemon_port_dispatch(port_slots, sid, move frame.payload)
+            } else if ftype == FT_PORT_CLOSE {
+                daemon_port_close_slot(port_slots, sid)
             } else if ftype == FT_EXEC_REQ {
                 send_stream_work(work_ch, StreamWork.Exec { stream_id: sid, payload: move frame.payload })
             } else if ftype == FT_EXEC_FILTERED_REQ {
@@ -615,8 +858,9 @@ pub fn handle_daemon_connection(
             }
         }
 
-        // Detach all PTY subscribers cleanly on disconnect — remote PTY sessions stay 100% alive!
+        // Detach all PTY subscribers & close any port bridges cleanly on disconnect
         detach_all_attached_ptys(pty_mgr, mut attached_ptys)
+        daemon_port_close_all(port_slots)
         std.sync.Channel.close(work_ch)
         for w in move workers {
             std.tasks.Task.join_ok(move w)
@@ -646,14 +890,14 @@ priv fn close_opt_fd(move fd_opt: Option<std.os.Fd>) needs { std.sys.Net } {
     }
 }
 
-/// Runs the daemon accept loop on an already-bound listener (plus optional `--web-listen` PWA/WebSocket bridge)
-/// until `stop_flag` becomes true or `idle_timeout_s` elapses. Both planes share the exact same `PtyManager`.
-pub fn serve_daemon_with_web(
+/// Runs the full Slice 4 daemon + federated web hub accept loop until `stop_flag` becomes true or `idle_timeout_s` elapses.
+pub fn serve_daemon_full(
     move listener: std.os.Fd,
     move web_listener: Option<std.os.Fd>,
     web_token: str,
     auth_keys: Vec<AuthorizedKey>,
     idle_timeout_s: u64,
+    policy_in: DaemonPolicy,
     stop_flag: Atomic<bool>,
     conn_count: Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
@@ -689,6 +933,15 @@ pub fn serve_daemon_with_web(
         }
     }
 
+    let policy = DaemonPolicy {
+        host_name: if policy_in.host_name.is_empty() { "local" } else { policy_in.host_name.clone() },
+        max_jobs: if policy_in.max_jobs == 0u32 { 4u32 } else { policy_in.max_jobs },
+        allow_sudo: policy_in.allow_sudo,
+        config_dir: policy_in.config_dir.clone(),
+        home_dir: policy_in.home_dir.clone(),
+        started_ns: if policy_in.started_ns == 0 { std.perf.now_ns() } else { policy_in.started_ns },
+    }
+
     let replay = Mutex.new(ReplayCache.new(8192))
     defer { let _ = Mutex.into_inner(move replay) }
     let pair_store = Mutex.new(PairTokenStore.new())
@@ -697,15 +950,41 @@ pub fn serve_daemon_with_web(
     defer {
         PtyManager.destroy(Mutex.into_inner(move pty_mgr))
     }
+    let job_mgr = Mutex.new(JobManager.new(policy.host_name, policy.max_jobs))
+    defer {
+        job_mgr_shutdown_all(job_mgr)
+        let _ = Mutex.into_inner(move job_mgr)
+    }
+    let clip_store = Mutex.new(ClipboardStore.new(policy.host_name))
+    defer { let _ = Mutex.into_inner(move clip_store) }
+    let hub_pool = Mutex.new(HubClientPool.new())
+    defer {
+        HubClientPool.destroy(Mutex.into_inner(move hub_pool))
+    }
+
     let pump_stop = Atomic.new(false)
     let last_activity_ns = Atomic.new(std.perf.now_ns())
     let active_conns = Atomic.new(0u64)
     let conn_ch = std.sync.Channel.new<DaemonConnWork>(0)
+    let async_job_ch = std.sync.Channel.new<SpawnedJobHandle>(32)
 
     scope {
         // Single lightweight PTY pump task servicing all persistent PTY sessions across CLI & Mobile PWA disconnects
         let pty_pump = fork {
             run_pty_pump(pty_mgr, pump_stop)
+        }
+
+        // Background async job runner pool (ensures async jobs are driven & reaped cleanly even after client disconnects)
+        let job_workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(4)
+        for _ in 0..4u64 {
+            let jt = fork {
+                while true {
+                    let got: Result<SpawnedJobHandle, std.sync.ChannelClosed> = try { async_job_ch.recv()? }
+                    let .Ok(jh) = got else { break }
+                    let _ = job_mgr_drive_to_exit(job_mgr, jh)
+                }
+            }
+            job_workers.push(move jt)
         }
 
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(DAEMON_CONN_WORKERS)
@@ -717,10 +996,47 @@ pub fn serve_daemon_with_web(
                     let _ = active_conns.fetch_add(1, std.sync.Ordering.Relaxed)
                     match move work {
                         .Bssh { fd } => {
-                            handle_daemon_connection(move fd, auth_keys, replay, pty_mgr, last_activity_ns, conn_count)
+                            let cpol = DaemonPolicy {
+                                host_name: policy.host_name.clone(),
+                                max_jobs: policy.max_jobs,
+                                allow_sudo: policy.allow_sudo,
+                                config_dir: policy.config_dir.clone(),
+                                home_dir: policy.home_dir.clone(),
+                                started_ns: policy.started_ns,
+                            }
+                            handle_daemon_connection(
+                                move fd,
+                                auth_keys,
+                                replay,
+                                pty_mgr,
+                                job_mgr,
+                                clip_store,
+                                async_job_ch,
+                                cpol,
+                                last_activity_ns,
+                                conn_count,
+                            )
                         }
                         .Web { fd } => {
-                            handle_web_connection(move fd, web_token, pair_store, pty_mgr, last_activity_ns)
+                            let cpol = DaemonPolicy {
+                                host_name: policy.host_name.clone(),
+                                max_jobs: policy.max_jobs,
+                                allow_sudo: policy.allow_sudo,
+                                config_dir: policy.config_dir.clone(),
+                                home_dir: policy.home_dir.clone(),
+                                started_ns: policy.started_ns,
+                            }
+                            handle_web_connection(
+                                move fd,
+                                web_token,
+                                pair_store,
+                                pty_mgr,
+                                job_mgr,
+                                clip_store,
+                                hub_pool,
+                                cpol,
+                                last_activity_ns,
+                            )
                         }
                     }
                     let _ = active_conns.fetch_sub(1, std.sync.Ordering.Relaxed)
@@ -792,10 +1108,43 @@ pub fn serve_daemon_with_web(
         for w in move workers {
             std.tasks.Task.join_ok(move w)
         }
+        job_mgr_shutdown_all(job_mgr)
+        std.sync.Channel.close(async_job_ch)
+        for jt in move job_workers {
+            std.tasks.Task.join_ok(move jt)
+        }
         pump_stop.store(true, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move pty_pump)
     }
     std.sync.Channel.close_drain(move conn_ch) { move item => close_daemon_conn_work(move item) }
+    std.sync.Channel.close_drain(move async_job_ch) { move jh =>
+        let _ = PtyShim.kill_reap(jh.pid, -1i32)
+        let _ = PtyShim.close_fd(jh.out_fd)
+        let _ = PtyShim.close_fd(jh.err_fd)
+    }
+}
+
+/// Runs the daemon accept loop on an already-bound listener (plus optional `--web-listen` PWA/WebSocket bridge)
+/// until `stop_flag` becomes true or `idle_timeout_s` elapses. Both planes share the exact same `PtyManager`.
+pub fn serve_daemon_with_web(
+    move listener: std.os.Fd,
+    move web_listener: Option<std.os.Fd>,
+    web_token: str,
+    auth_keys: Vec<AuthorizedKey>,
+    idle_timeout_s: u64,
+    stop_flag: Atomic<bool>,
+    conn_count: Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    serve_daemon_full(
+        move listener,
+        move web_listener,
+        web_token,
+        auth_keys,
+        idle_timeout_s,
+        DaemonPolicy { host_name: "local", max_jobs: 4u32, allow_sudo: false, config_dir: "", home_dir: "", started_ns: std.perf.now_ns() },
+        stop_flag,
+        conn_count,
+    )?
 }
 
 /// Runs the daemon accept loop on an already-bound listener until `stop_flag` becomes true or `idle_timeout_s` elapses.
@@ -911,8 +1260,27 @@ pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Env, std.sys.Net, std.sys.P
 
     let stop_flag = Atomic.new(false)
     let conn_count = Atomic.new(0u64)
+    let home_dir = std.sys.Env.var("HOME") ?? ""
+    let eff_cfg_dir = if !cfg.config_dir.is_empty() {
+        cfg.config_dir.clone()
+    } else {
+        std.sys.Env.var("BSSH_CONFIG_DIR") ?? ""
+    }
+    let pol = DaemonPolicy {
+        host_name: cfg.host_name.clone(),
+        max_jobs: cfg.max_jobs,
+        allow_sudo: cfg.allow_sudo,
+        config_dir: eff_cfg_dir.clone(),
+        home_dir,
+        started_ns: std.perf.now_ns(),
+    }
+    let is_default_plain = cfg.host_name == "local" && cfg.max_jobs == 4u32 && !cfg.allow_sudo && eff_cfg_dir.is_empty()
     match move web_listener {
-        .Some(wfd) => serve_daemon_with_web(move listener, .Some(move wfd), web_token, auth_keys, cfg.idle_timeout_s, stop_flag, conn_count)?,
-        .None => serve_daemon_listener(move listener, auth_keys, cfg.idle_timeout_s, stop_flag, conn_count)?,
+        .Some(wfd) => serve_daemon_full(move listener, .Some(move wfd), web_token, auth_keys, cfg.idle_timeout_s, pol, stop_flag, conn_count)?,
+        .None => if is_default_plain {
+            serve_daemon_listener(move listener, auth_keys, cfg.idle_timeout_s, stop_flag, conn_count)?
+        } else {
+            serve_daemon_full(move listener, .None, web_token, auth_keys, cfg.idle_timeout_s, pol, stop_flag, conn_count)?
+        },
     }
 }

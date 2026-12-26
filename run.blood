@@ -629,6 +629,7 @@ pub struct RunOptions {
     pub sync_local: str = "",
     pub sync_remote: str = "",
     pub sync_delete: bool = false,
+    pub workspace_lane: str = "",
     pub filter: bool = false,
     pub cwd: str = "",
     pub timeout_ms: u64 = 0,
@@ -658,6 +659,7 @@ pub struct RunResult {
     pub exec_ms: u64,
     pub total_ms: u64,
     pub err_msg: str,
+    pub workspace_dir: str = "",
 }
 
 /// Parses `--sync <local>:<remote>` into `(local, remote)`.
@@ -672,6 +674,37 @@ pub fn parse_run_sync_spec(spec: str) -> (str, str) fails { BsshError } {
         fail BsshError.Config { msg: "invalid --sync spec '$spec' (both local and remote paths are required)" }
     }
     (local_dir, remote_dir)
+}
+
+/// Captures daemon-filtered stdout/stderr in memory without touching `std.sys.Stdio` (safe inside `PoolTasks` workers).
+pub fn ClientConn.exec_filtered_capture(
+    mut c: ClientConn,
+    req: FilteredExecReq,
+) -> (Vec<u8>, Vec<u8>, FilteredExecExit) needs { std.sys.Net } fails { BsshError } {
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    let wire = encode_filtered_exec_req(req)
+    write_encrypted_frame(c.fd, mut c.tx, FT_EXEC_FILTERED_REQ, 0u16, sid, wire)?
+
+    let stdout_buf = std.bytes.Bytes.with_capacity(1024)
+    let stderr_buf = std.bytes.Bytes.with_capacity(256)
+    while true {
+        let frame = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+        if frame.frame_type == FT_EXEC_STDOUT {
+            stdout_buf.push_bytes(frame.payload)
+        } else if frame.frame_type == FT_EXEC_STDERR {
+            stderr_buf.push_bytes(frame.payload)
+        } else if frame.frame_type == FT_EXEC_FILTERED_EXIT {
+            let ex = decode_filtered_exec_exit(frame.payload)?
+            return (stdout_buf.into_vec(), stderr_buf.into_vec(), ex)
+        } else if frame.frame_type == FT_ERROR {
+            let msg = std.text.from_utf8_lossy(frame.payload)
+            fail BsshError.Proto { msg: "remote error: $msg" }
+        } else {
+            fail BsshError.Proto { msg: "unexpected frame during filtered exec: ${frame.frame_type}" }
+        }
+    }
+    fail BsshError.Proto { msg: "filtered exec stream ended without exit frame" }
 }
 
 pub fn ClientConn.exec_filtered_direct(
@@ -813,6 +846,7 @@ pub fn run_single_flight(
     }
 
     let do_sync = !opts.sync_local.is_empty() && !opts.sync_remote.is_empty()
+    let has_lane = !opts.workspace_lane.is_empty()
     let eff_cwd = if !opts.cwd.is_empty() {
         opts.cwd.clone()
     } else if do_sync {
@@ -821,8 +855,8 @@ pub fn run_single_flight(
         ""
     }
 
-    // Fast path: no sync + mux socket specified -> reuse local mux agent directly
-    if !do_sync && !opts.mux_sock.is_empty() {
+    // Fast path: no sync + no lane + mux socket specified -> reuse local mux agent directly
+    if !do_sync && !has_lane && !opts.mux_sock.is_empty() {
         if connect_or_spawn_mux(addr_str, key_path, opts.mux_sock) is .Some(mfd) {
             let exec_t0 = std.perf.now_ns()
             if opts.filter {
@@ -890,18 +924,38 @@ pub fn run_single_flight(
         }
     }
 
-    // Single-flight authenticated encrypted session (sync + exec + remote-filter over ONE TCP connection!)
+    // Single-flight authenticated encrypted session (lane prep + sync + exec + remote-filter over ONE TCP connection!)
     let kp = load_ed25519_keypair(key_path)?
     let conn = ClientConn.connect(addr_str, kp)?
     let res: Result<RunResult, BsshError> = try {
         let sync_ms: u64 = 0
         let sync_transferred: u64 = 0
         let sync_skipped: u64 = 0
+        let target_remote_dir = opts.sync_remote.clone()
+        let run_cwd = eff_cwd.clone()
+        let ws_dir = ""
+
+        if has_lane {
+            let base_dir = if !opts.sync_remote.is_empty() {
+                opts.sync_remote.clone()
+            } else if !opts.cwd.is_empty() {
+                opts.cwd.clone()
+            } else {
+                "/tmp/bssh_lanes"
+            }
+            let prep = conn.prepare_workspace_lane(base_dir, opts.workspace_lane)?
+            target_remote_dir = prep.lane_dir.clone()
+            ws_dir = prep.lane_dir.clone()
+            if opts.cwd.is_empty() || do_sync {
+                run_cwd = prep.lane_dir
+            }
+        }
+
         if do_sync {
             let st0 = std.perf.now_ns()
             let srep = conn.sync_dir(
                 opts.sync_local,
-                opts.sync_remote,
+                target_remote_dir,
                 SyncOptions { delete_extra: opts.sync_delete, dry_run: false },
             )?
             sync_ms = (std.perf.now_ns() - st0) / 1_000_000u64
@@ -912,7 +966,7 @@ pub fn run_single_flight(
         let et0 = std.perf.now_ns()
         if opts.filter {
             let (out_v, err_v, ex) = conn.exec_filtered_direct(
-                FilteredExecReq { cwd: eff_cwd, timeout_ms: opts.timeout_ms, save_raw_log: true, argv: argv.clone() },
+                FilteredExecReq { cwd: run_cwd, timeout_ms: opts.timeout_ms, save_raw_log: true, argv: argv.clone() },
                 stream_to_stdio,
             )?
             let exec_ms = (std.perf.now_ns() - et0) / 1_000_000u64
@@ -938,10 +992,11 @@ pub fn run_single_flight(
                 exec_ms,
                 total_ms,
                 err_msg: ex.err_msg,
+                workspace_dir: ws_dir,
             }
         } else {
             let er = conn.exec_direct(
-                ExecReq { cwd: eff_cwd, timeout_ms: opts.timeout_ms, argv: argv.clone() },
+                ExecReq { cwd: run_cwd, timeout_ms: opts.timeout_ms, argv: argv.clone() },
                 stream_to_stdio,
             )?
             let exec_ms = (std.perf.now_ns() - et0) / 1_000_000u64
@@ -968,6 +1023,7 @@ pub fn run_single_flight(
                 exec_ms,
                 total_ms,
                 err_msg: er.err_msg,
+                workspace_dir: ws_dir,
             }
         }
     }

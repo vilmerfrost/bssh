@@ -213,6 +213,339 @@ priv struct WsExitEventJson {
     pub code: u8,
 }
 
+@derive(std.Json)
+priv struct WebFleetRespJson {
+    pub ok: bool,
+    pub local_host: str,
+    pub count: u64,
+    pub hosts: Vec<FleetNodeTelemetry>,
+}
+
+@derive(std.Json)
+priv struct WebHostExecReq {
+    pub cmd: str = "",
+    pub argv: Vec<str> = Vec.new(),
+    pub cwd: str = "",
+    pub timeout_ms: u64 = 15_000,
+}
+
+@derive(std.Json)
+priv struct WebHostExecResp {
+    pub ok: bool,
+    pub host: str,
+    pub exit_code: u8,
+    pub timed_out: bool,
+    pub stdout: str,
+    pub stderr: str,
+    pub elapsed_us: u64,
+    pub err_msg: str,
+}
+
+@derive(std.Json)
+priv struct WebClipPostReq {
+    pub text: str = "",
+    pub host: str = "",
+}
+
+// --- Persistent Pooled Encrypted Client Tunnels inside Federated Web Hub ---
+
+priv struct HubHostChannel {
+    host: str,
+    addr: str,
+    ch: std.sync.Channel<ClientConn>,
+}
+
+pub struct HubClientPool {
+    channels: Vec<HubHostChannel>,
+}
+
+pub fn HubClientPool.new() -> HubClientPool {
+    HubClientPool { channels: Vec.new() }
+}
+
+pub fn hub_pool_checkout(
+    pool: view Mutex<HubClientPool>,
+    host: str,
+    addr: str,
+    key_path: str,
+) -> ClientConn needs { std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    let cached_opt: Option<ClientConn> = pool.with { mut p =>
+        for i in 0..p.channels.len() {
+            if p.channels[i].host == host && p.channels[i].addr == addr {
+                if (try { p.channels[i].ch.try_recv()? }) is .Ok(conn) {
+                    return .Some(move conn)
+                }
+                return .None
+            }
+        }
+        .None
+    }
+    match move cached_opt {
+        .Some(conn) => return move conn,
+        .None => (),
+    }
+    let kp = load_ed25519_keypair(key_path)?
+    ClientConn.connect(addr, kp)?
+}
+
+pub fn hub_pool_checkin(
+    pool: view Mutex<HubClientPool>,
+    host: str,
+    addr: str,
+    move conn: ClientConn,
+) needs { std.sys.Net } {
+    let rejected_opt: Option<ClientConn> = pool.with { mut p =>
+        for i in 0..p.channels.len() {
+            if p.channels[i].host == host && p.channels[i].addr == addr {
+                return match p.channels[i].ch.try_send(move conn) {
+                    .Ok(_) => Option.None,
+                    .Err(.Full { item }) => Option.Some(move item),
+                    .Err(.Closed { item }) => Option.Some(move item),
+                }
+            }
+        }
+        let ch = std.sync.Channel.new<ClientConn>(4)
+        let res: Option<ClientConn> = match ch.try_send(move conn) {
+            .Ok(_) => Option.None,
+            .Err(.Full { item }) => Option.Some(move item),
+            .Err(.Closed { item }) => Option.Some(move item),
+        }
+        p.channels.push(HubHostChannel { host: host.clone(), addr: addr.clone(), ch: move ch })
+        move res
+    }
+    match move rejected_opt {
+        .Some(c) => ClientConn.close(move c),
+        .None => (),
+    }
+}
+
+pub fn HubClientPool.destroy(move pool: HubClientPool) needs { std.sys.Net } {
+    let HubClientPool { channels } = move pool
+    for entry in move channels {
+        let HubHostChannel { host: _, addr: _, ch } = move entry
+        std.sync.Channel.close_drain(move ch) { move conn =>
+            ClientConn.close(move conn)
+        }
+    }
+}
+
+pub fn hub_pool_destroy(pool: view Mutex<HubClientPool>) needs { std.sys.Net } {
+    let drained: Vec<HubHostChannel> = pool.with { mut p =>
+        let out: Vec<HubHostChannel> = Vec.with_capacity(p.channels.len())
+        while !p.channels.is_empty() {
+            if (try { p.channels.pop()? }) is .Ok(entry) {
+                out.push(move entry)
+            }
+        }
+        out
+    }
+    for entry in move drained {
+        let HubHostChannel { host: _, addr: _, ch } = move entry
+        std.sync.Channel.close_drain(move ch) { move conn =>
+            ClientConn.close(move conn)
+        }
+    }
+}
+
+priv fn hub_is_local_host(host: str, policy_host: str) -> bool {
+    let t = host.trim()
+    t.is_empty() || t == "local" || t == "localhost" || t == policy_host
+}
+
+priv fn hub_default_key_path(policy: DaemonPolicy) -> str {
+    let dir = if !policy.config_dir.is_empty() {
+        policy.config_dir.clone()
+    } else if !policy.home_dir.is_empty() {
+        std.path.join(policy.home_dir, ".config/bssh")
+    } else {
+        "/tmp/bssh-config"
+    }
+    std.path.join(dir, "id_ed25519")
+}
+
+priv fn hub_resolve_remote_host(
+    policy: DaemonPolicy,
+    host: str,
+) -> Option<(str, str)> needs { std.sys.Fs } {
+    let fleet = load_fleet_config_with_home(policy.config_dir, policy.home_dir)
+    if find_fleet_host(fleet, host) is .Some(h) && !h.addr.is_empty() {
+        let eff_key = if !h.key.is_empty() { h.key } else { hub_default_key_path(policy) }
+        return .Some((h.addr, eff_key))
+    }
+    .None
+}
+
+priv fn hub_probe_remote_pooled(
+    pool: view Mutex<HubClientPool>,
+    h: FleetHostConfig,
+    default_key: str,
+) -> FleetNodeTelemetry needs { std.sys.Net, std.sys.Random, std.sys.Fs } {
+    let eff_key = if !h.key.is_empty() { h.key.clone() } else { default_key.clone() }
+    if h.addr.is_empty() || h.ssh_fallback {
+        return FleetNodeTelemetry {
+            name: h.name.clone(),
+            addr: if !h.addr.is_empty() { h.addr.clone() } else { "${h.hostname}:${h.ssh_port}" },
+            tags: h.tags.clone(),
+            reachable: false,
+            rtt_us: 0,
+            os: "ssh",
+            arch: "",
+            cpu_cores: 0u32,
+            cpu_pct_x10: 0u32,
+            load1_x100: 0u32,
+            mem_total_mb: 0,
+            mem_free_mb: 0,
+            disk_free_gb: 0,
+            active_ptys: 0u32,
+            active_jobs: 0u32,
+            max_jobs: h.max_jobs,
+            uptime_s: 0,
+            allow_sudo: h.allow_sudo,
+            err_msg: "ssh-only host",
+        }
+    }
+
+    // Try warm pooled tunnel first; if stale, retry once with a fresh encrypted connection!
+    for attempt in 0..2u64 {
+        let conn_res: Result<ClientConn, BsshError> = if attempt == 0 {
+            try { hub_pool_checkout(pool, h.name, h.addr, eff_key)? }
+        } else {
+            try {
+                let kp = load_ed25519_keypair(eff_key)?
+                ClientConn.connect(h.addr, kp)?
+            }
+        }
+        match move conn_res {
+            .Ok(conn) => {
+                let qres: Result<(SysInfo, u64), BsshError> = try { conn.query_sysinfo()? }
+                match qres {
+                    .Ok(pair) => {
+                        hub_pool_checkin(pool, h.name, h.addr, move conn)
+                        let info = pair.0
+                        let rtt_us = pair.1
+                        let eff_max = if h.max_jobs > 0u32 && info.max_jobs > 0u32 {
+                            std.num.min(h.max_jobs.to_u64(), info.max_jobs.to_u64()).to_u32()
+                        } else if info.max_jobs > 0u32 {
+                            info.max_jobs
+                        } else {
+                            h.max_jobs
+                        }
+                        return FleetNodeTelemetry {
+                            name: h.name.clone(),
+                            addr: h.addr.clone(),
+                            tags: h.tags.clone(),
+                            reachable: true,
+                            rtt_us,
+                            os: info.os,
+                            arch: info.arch,
+                            cpu_cores: info.cpu_cores,
+                            cpu_pct_x10: info.cpu_pct_x10,
+                            load1_x100: info.load1_x100,
+                            mem_total_mb: info.mem_total_mb,
+                            mem_free_mb: info.mem_free_mb,
+                            disk_free_gb: info.disk_free_gb,
+                            active_ptys: info.active_ptys,
+                            active_jobs: info.active_jobs,
+                            max_jobs: eff_max,
+                            uptime_s: info.uptime_s,
+                            allow_sudo: info.allow_sudo,
+                            err_msg: "",
+                        }
+                    }
+                    .Err(e) => {
+                        ClientConn.close(move conn)
+                        if attempt == 1 {
+                            return FleetNodeTelemetry {
+                                name: h.name.clone(),
+                                addr: h.addr.clone(),
+                                tags: h.tags.clone(),
+                                reachable: false,
+                                rtt_us: 0,
+                                os: "",
+                                arch: "",
+                                cpu_cores: 0u32,
+                                cpu_pct_x10: 0u32,
+                                load1_x100: 0u32,
+                                mem_total_mb: 0,
+                                mem_free_mb: 0,
+                                disk_free_gb: 0,
+                                active_ptys: 0u32,
+                                active_jobs: 0u32,
+                                max_jobs: h.max_jobs,
+                                uptime_s: 0,
+                                allow_sudo: h.allow_sudo,
+                                err_msg: "$e",
+                            }
+                        }
+                    }
+                }
+            }
+            .Err(e) => {
+                if attempt == 1 {
+                    return FleetNodeTelemetry {
+                        name: h.name.clone(),
+                        addr: h.addr.clone(),
+                        tags: h.tags.clone(),
+                        reachable: false,
+                        rtt_us: 0,
+                        os: "",
+                        arch: "",
+                        cpu_cores: 0u32,
+                        cpu_pct_x10: 0u32,
+                        load1_x100: 0u32,
+                        mem_total_mb: 0,
+                        mem_free_mb: 0,
+                        disk_free_gb: 0,
+                        active_ptys: 0u32,
+                        active_jobs: 0u32,
+                        max_jobs: h.max_jobs,
+                        uptime_s: 0,
+                        allow_sudo: h.allow_sudo,
+                        err_msg: "$e",
+                    }
+                }
+            }
+        }
+    }
+    FleetNodeTelemetry {
+        name: h.name.clone(),
+        addr: h.addr.clone(),
+        tags: h.tags.clone(),
+        reachable: false,
+        rtt_us: 0,
+        os: "",
+        arch: "",
+        cpu_cores: 0u32,
+        cpu_pct_x10: 0u32,
+        load1_x100: 0u32,
+        mem_total_mb: 0,
+        mem_free_mb: 0,
+        disk_free_gb: 0,
+        active_ptys: 0u32,
+        active_jobs: 0u32,
+        max_jobs: h.max_jobs,
+        uptime_s: 0,
+        allow_sudo: h.allow_sudo,
+        err_msg: "unreachable",
+    }
+}
+
+priv fn parse_query_param(query: str, key: str) -> str {
+    if query.is_empty() {
+        return ""
+    }
+    let parts = query.split("&")
+    for p in parts {
+        let eq_res: Result<u64, std.NotFound> = try { p.find("=")? }
+        if eq_res is .Ok(pos) {
+            if p[0..pos] == key {
+                return decode_url_segment(p[(pos + 1)..p.len()].clone())
+            }
+        }
+    }
+    ""
+}
+
 // --- ASCII & HTTP Header Helpers ---
 
 pub fn ascii_lower(s: str) -> str {
@@ -1002,14 +1335,607 @@ priv fn handle_ws_pty(
     }
 }
 
-/// Handles one incoming TCP connection on the daemon's `--web-listen` port.
+priv fn handle_ws_pty_remote_text(
+    remote_fd: std.os.Fd,
+    remote_tx: view Mutex<CipherState>,
+    stream_id: u32,
+    ws_fd: std.os.Fd,
+    ws_tx_lock: view Mutex<bool>,
+    payload: [u8],
+) needs { std.sys.Net } {
+    if payload.is_empty() {
+        return
+    }
+    let text = std.text.from_utf8_lossy(payload)
+    let trimmed = text.trim()
+    if trimmed.starts_with("{") && trimmed.ends_with("}") {
+        let ctrl_res: Result<WsCtrlMsg, std.json.Bad> = try {
+            std.json.decode<WsCtrlMsg>(trimmed)?
+        }
+        if ctrl_res is .Ok(ctrl) {
+            if ctrl.r#type == "resize" && ctrl.rows > 0u16 && ctrl.cols > 0u16 {
+                let _ = send_best_effort(
+                    remote_fd,
+                    remote_tx,
+                    FT_PTY_RESIZE,
+                    0u16,
+                    stream_id,
+                    encode_pty_resize(PtyResize { rows: ctrl.rows, cols: ctrl.cols }),
+                )
+                return
+            }
+            if ctrl.r#type == "input" {
+                if !ctrl.data.is_empty() {
+                    let _ = send_chunks_best_effort(remote_fd, remote_tx, FT_PTY_DATA, stream_id, ctrl.data)
+                }
+                return
+            }
+            if ctrl.r#type == "ping" {
+                let _ = ws_send_locked(ws_fd, ws_tx_lock, WS_OP_TEXT, "{\"type\":\"pong\"}")
+                return
+            }
+        }
+    }
+    let _ = send_chunks_best_effort(remote_fd, remote_tx, FT_PTY_DATA, stream_id, payload)
+}
+
+/// Proxies a live RFC 6455 WebSocket PTY stream transparently through the Hub straight into
+/// a remote fleet host's persistent PTY over an encrypted ChaCha20-Poly1305 bssh tunnel!
+priv fn handle_ws_pty_remote(
+    fd: std.os.Fd,
+    mut rbuf: std.bytes.Bytes,
+    req: HttpRequest,
+    host_name: str,
+    sess_name: str,
+    web_token: str,
+    policy: DaemonPolicy,
+    last_activity_ns: Atomic<u64>,
+) needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    // 1. Strict Origin check (CSWSH prevention -> 403!)
+    if req.header("origin") is .Some(origin_hdr) {
+        let host_hdr = req.header("host") ?? ""
+        if !is_same_origin(origin_hdr, host_hdr) {
+            let _ = write_json_resp(fd, 403u16, "Forbidden", "", std.json.encode(WebErrJson { ok: false, error: "cross-site origin rejected" }))
+            return
+        }
+    }
+
+    // 2. Constant-time token authentication (-> 401!)
+    let (authed, chosen_proto) = authenticate_web_request(req, web_token, true)
+    if !authed {
+        let _ = write_json_resp(fd, 401u16, "Unauthorized", "WWW-Authenticate: Bearer realm=\"bssh\"\r\n", std.json.encode(WebErrJson { ok: false, error: "unauthorized" }))
+        return
+    }
+
+    // 3. Validate RFC 6455 Upgrade headers
+    let upg = req.header("upgrade") ?? ""
+    let conn_hdr = req.header("connection") ?? ""
+    let ws_ver = req.header("sec-websocket-version") ?? ""
+    let ws_key = req.header("sec-websocket-key") ?? ""
+    if !ascii_eq_ci(upg.trim(), "websocket") || !header_has_token_ci(conn_hdr, "upgrade") || ws_ver.trim() != "13" || ws_key.trim().is_empty() {
+        let _ = write_json_resp(fd, 400u16, "Bad Request", "", std.json.encode(WebErrJson { ok: false, error: "invalid RFC 6455 WebSocket upgrade headers" }))
+        return
+    }
+
+    // 4. Resolve fleet host & attach encrypted upstream PTY before sending HTTP 101
+    let .Some(target_pair) = hub_resolve_remote_host(policy, host_name) else {
+        let _ = write_json_resp(fd, 404u16, "Not Found", "", std.json.encode(WebErrJson { ok: false, error: "unknown fleet host: $host_name" }))
+        return
+    }
+    let rows = parse_query_u16(req.query, "rows", 0u16)
+    let cols = parse_query_u16(req.query, "cols", 0u16)
+
+    let kp_res: Result<Ed25519Keypair, BsshError> = try { load_ed25519_keypair(target_pair.1)? }
+    let .Ok(kp) = kp_res else {
+        let _ = write_json_resp(fd, 502u16, "Bad Gateway", "", std.json.encode(WebErrJson { ok: false, error: "failed to load key for $host_name" }))
+        return
+    }
+    let conn_res: Result<ClientConn, BsshError> = try { ClientConn.connect(target_pair.0, kp)? }
+    let .Ok(conn) = conn_res else {
+        let _ = write_json_resp(fd, 502u16, "Bad Gateway", "", std.json.encode(WebErrJson { ok: false, error: "failed to connect to fleet host $host_name" }))
+        return
+    }
+    let ClientConn { fd: rfd, rbuf: r_rbuf, tx: r_tx, rx: r_rx, next_stream: _ } = move conn
+    defer std.sys.Net.close_quiet(move rfd)
+
+    let sid: u32 = 1u32
+    let attach_res: Result<PtyAttachResp, BsshError> = try {
+        write_encrypted_frame(
+            rfd,
+            mut r_tx,
+            FT_PTY_ATTACH_REQ,
+            0u16,
+            sid,
+            encode_pty_attach_req(PtyAttachReq { name: sess_name.clone(), rows, cols }),
+        )?
+        let resp_fr = read_encrypted_frame(rfd, mut r_rbuf, mut r_rx)?
+        if resp_fr.frame_type != FT_PTY_ATTACH_RESP {
+            fail BsshError.Proto { msg: "unexpected remote pty attach frame" }
+        }
+        decode_pty_attach_resp(resp_fr.payload)?
+    }
+    let .Ok(att) = attach_res else {
+        let _ = write_json_resp(fd, 502u16, "Bad Gateway", "", std.json.encode(WebErrJson { ok: false, error: "remote PTY attach failed on $host_name" }))
+        return
+    }
+    if !att.ok {
+        let _ = write_json_resp(fd, 404u16, "Not Found", "", std.json.encode(WebErrJson { ok: false, error: att.err_msg }))
+        return
+    }
+
+    // 5. Send HTTP 101 Switching Protocols
+    let accept = compute_ws_accept(ws_key)
+    let hs = std.bytes.Bytes.with_capacity(256)
+    hs.push_str("HTTP/1.1 101 Switching Protocols\r\n")
+    hs.push_str("Upgrade: websocket\r\n")
+    hs.push_str("Connection: Upgrade\r\n")
+    hs.push_str("Sec-WebSocket-Accept: $accept\r\n")
+    if !chosen_proto.is_empty() {
+        hs.push_str("Sec-WebSocket-Protocol: $chosen_proto\r\n")
+    }
+    hs.push_str("\r\n")
+    let hs_ok = try {
+        std.sys.Net.send(fd, hs)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !hs_ok {
+        return
+    }
+
+    let ws_tx_lock = Mutex.new(true)
+    defer { let _ = Mutex.into_inner(move ws_tx_lock) }
+    let r_tx_lock = Mutex.new(r_tx)
+    defer { let _ = Mutex.into_inner(move r_tx_lock) }
+    let r_rbuf_box = Mutex.new(move r_rbuf)
+    defer { let _ = Mutex.into_inner(move r_rbuf_box) }
+
+    // 6. Full-duplex WebSocket <-> Encrypted Remote bssh PTY bridge!
+    let done = Atomic.new(false)
+    scope {
+        // Remote encrypted bssh frames -> WebSocket binary/exit frames (includes instant scrollback replay!)
+        let fwd_task = fork {
+            let local_rbuf = r_rbuf_box.with { mut b => std.mem.replace(mut b, std.bytes.Bytes.new()) }
+            let local_rx = r_rx
+            while !done.load(std.sync.Ordering.Acquire) {
+                let fr_res: Result<Frame, BsshError> = try {
+                    read_encrypted_frame(rfd, mut local_rbuf, mut local_rx)?
+                }
+                let .Ok(fr) = fr_res else { break }
+                last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
+                if fr.frame_type == FT_PTY_DATA {
+                    if !ws_send_binary_chunks_locked(fd, ws_tx_lock, fr.payload) {
+                        break
+                    }
+                } else if fr.frame_type == FT_PTY_EXIT {
+                    let code = if !fr.payload.is_empty() { fr.payload[0] } else { 0u8 }
+                    let ex_json = std.json.encode(WsExitEventJson { r#type: "exit", code })
+                    let _ = ws_send_locked(fd, ws_tx_lock, WS_OP_TEXT, ex_json)
+                    let close_body: [u8; 2] = [0x03u8, 0xE8u8]
+                    let _ = ws_send_locked(fd, ws_tx_lock, WS_OP_CLOSE, close_body)
+                    break
+                } else if fr.frame_type == FT_ERROR || fr.frame_type == FT_CLOSE {
+                    break
+                }
+            }
+            done.store(true, std.sync.Ordering.Release)
+        }
+
+        // Browser/iPhone WebSocket frames -> Encrypted Remote bssh PTY frames
+        let frag_op: u8 = 0u8
+        let frag_buf = std.bytes.Bytes.new()
+        while !done.load(std.sync.Ordering.Acquire) {
+            let fr_res: Result<WsFrame, BsshError> = try {
+                read_ws_frame(fd, mut rbuf, true)?
+            }
+            let .Ok(frame) = fr_res else { break }
+            last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
+
+            if frame.opcode == WS_OP_PING {
+                let _ = ws_send_locked(fd, ws_tx_lock, WS_OP_PONG, frame.payload)
+                continue
+            }
+            if frame.opcode == WS_OP_PONG {
+                continue
+            }
+            if frame.opcode == WS_OP_CLOSE {
+                let close_body: [u8; 2] = [0x03u8, 0xE8u8]
+                let _ = ws_send_locked(fd, ws_tx_lock, WS_OP_CLOSE, close_body)
+                break
+            }
+
+            if frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY {
+                if frame.fin {
+                    if frame.opcode == WS_OP_TEXT {
+                        handle_ws_pty_remote_text(rfd, r_tx_lock, sid, fd, ws_tx_lock, frame.payload)
+                    } else {
+                        let _ = send_chunks_best_effort(rfd, r_tx_lock, FT_PTY_DATA, sid, frame.payload)
+                    }
+                } else {
+                    frag_op = frame.opcode
+                    frag_buf.clear()
+                    frag_buf.push_bytes(frame.payload)
+                }
+            } else if frame.opcode == WS_OP_CONT {
+                if frag_op == 0u8 || frag_buf.len() + frame.payload.len() > WS_MAX_FRAME_BYTES {
+                    break
+                }
+                frag_buf.push_bytes(frame.payload)
+                if frame.fin {
+                    let assembled = frag_buf.view_of()
+                    if frag_op == WS_OP_TEXT {
+                        handle_ws_pty_remote_text(rfd, r_tx_lock, sid, fd, ws_tx_lock, assembled)
+                    } else {
+                        let _ = send_chunks_best_effort(rfd, r_tx_lock, FT_PTY_DATA, sid, assembled)
+                    }
+                    frag_op = 0u8
+                    frag_buf.clear()
+                }
+            } else {
+                break
+            }
+        }
+
+        // Detach cleanly on disconnect so remote PTY session stays 100% alive!
+        done.store(true, std.sync.Ordering.Release)
+        let _ = send_best_effort(rfd, r_tx_lock, FT_PTY_DETACH, 0u16, sid, "")
+        let _ = send_best_effort(rfd, r_tx_lock, FT_CLOSE, 0u16, 0u32, "")
+        let _ = try_shutdown_write(rfd)
+        std.tasks.Task.join_ok(move fwd_task)
+    }
+}
+
+priv fn check_web_origin_and_auth(
+    fd: std.os.Fd,
+    req: HttpRequest,
+    web_token: str,
+    check_origin: bool,
+) -> bool needs { std.sys.Net } {
+    if check_origin {
+        if req.header("origin") is .Some(origin_hdr) {
+            let host_hdr = req.header("host") ?? ""
+            if !is_same_origin(origin_hdr, host_hdr) {
+                let _ = write_json_resp(
+                    fd,
+                    403u16,
+                    "Forbidden",
+                    "",
+                    std.json.encode(WebErrJson { ok: false, error: "cross-site origin rejected" }),
+                )
+                return false
+            }
+        }
+    }
+    let (authed, _) = authenticate_web_request(req, web_token, false)
+    if !authed {
+        let _ = write_json_resp(
+            fd,
+            401u16,
+            "Unauthorized",
+            "WWW-Authenticate: Bearer realm=\"bssh\"\r\n",
+            std.json.encode(WebErrJson { ok: false, error: "unauthorized" }),
+        )
+        return false
+    }
+    true
+}
+
+priv fn handle_federated_hosts_api(
+    fd: std.os.Fd,
+    req: HttpRequest,
+    web_token: str,
+    pty_mgr: view Mutex<PtyManager>,
+    hub_pool: view Mutex<HubClientPool>,
+    policy: DaemonPolicy,
+) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } {
+    if !req.path.starts_with("/api/hosts/") || req.path.len() <= 11 {
+        return false
+    }
+    let rest = req.path[11..req.path.len()]
+    let s1_res: Result<u64, std.NotFound> = try { rest.find("/")? }
+    let .Ok(s1) = s1_res else {
+        return false
+    }
+    let host_name = decode_url_segment(rest[0..s1].clone())
+    let sub = rest[(s1 + 1)..rest.len()].clone()
+    let need_origin = req.method != "GET"
+    if !check_web_origin_and_auth(fd, req, web_token, need_origin) {
+        return true
+    }
+
+    let is_local = hub_is_local_host(host_name, policy.host_name)
+
+    // GET /api/hosts/:host/sessions
+    if req.method == "GET" && sub == "sessions" {
+        if is_local {
+            let sessions = pty_mgr_list(pty_mgr)
+            let cnt = sessions.len()
+            let _ = write_json_resp(fd, 200u16, "OK", "", std.json.encode(WebSessionsJson { ok: true, count: cnt, sessions: move sessions }))
+            return true
+        }
+        let .Some(tp) = hub_resolve_remote_host(policy, host_name) else {
+            let _ = write_json_resp(fd, 404u16, "Not Found", "", std.json.encode(WebErrJson { ok: false, error: "unknown fleet host: $host_name" }))
+            return true
+        }
+        let res: Result<Vec<PtySessionInfo>, BsshError> = try {
+            let conn = hub_pool_checkout(hub_pool, host_name, tp.0, tp.1)?
+            let sid = conn.next_stream
+            conn.next_stream = conn.next_stream + 1u32
+            let lres: Result<Vec<PtySessionInfo>, BsshError> = try {
+                write_encrypted_frame(conn.fd, mut conn.tx, FT_PTY_LIST_REQ, 0u16, sid, "")?
+                let fr = read_encrypted_frame(conn.fd, mut conn.rbuf, mut conn.rx)?
+                if fr.frame_type != FT_PTY_LIST_RESP {
+                    fail BsshError.Proto { msg: "unexpected pty list response frame" }
+                }
+                decode_pty_list_resp(fr.payload)?.sessions
+            }
+            match lres {
+                .Ok(sess) => {
+                    hub_pool_checkin(hub_pool, host_name, tp.0, move conn)
+                    sess
+                }
+                .Err(e) => {
+                    ClientConn.close(move conn)
+                    fail e
+                }
+            }
+        }
+        match res {
+            .Ok(sessions) => {
+                let cnt = sessions.len()
+                let _ = write_json_resp(fd, 200u16, "OK", "", std.json.encode(WebSessionsJson { ok: true, count: cnt, sessions: move sessions }))
+            }
+            .Err(e) => {
+                let _ = write_json_resp(fd, 502u16, "Bad Gateway", "", std.json.encode(WebErrJson { ok: false, error: "$e" }))
+            }
+        }
+        return true
+    }
+
+    // POST /api/hosts/:host/sessions
+    if req.method == "POST" && sub == "sessions" {
+        let creq = if !req.body.is_empty() {
+            match (try { std.json.decode<WebCreateSessionReq>(std.text.from_utf8_lossy(req.body))? }) {
+                .Ok(c) => c,
+                .Err(_) => {
+                    let _ = write_json_resp(fd, 400u16, "Bad Request", "", std.json.encode(WebErrJson { ok: false, error: "invalid JSON body" }))
+                    return true
+                }
+            }
+        } else {
+            WebCreateSessionReq {}
+        }
+        if is_local {
+            let (resp, hopt) = pty_mgr_open_or_attach(
+                pty_mgr,
+                PtyOpenReq { name: creq.name, shell: creq.shell, cwd: creq.cwd, rows: creq.rows, cols: creq.cols, attach_if_exists: false },
+            )
+            match move hopt {
+                .Some(h) => {
+                    let PtyAttachHandle { session_name, sub_id, ch, replay: _ } = move h
+                    pty_mgr_detach(pty_mgr, session_name, sub_id)
+                    std.sync.Channel.release(move ch)
+                }
+                .None => (),
+            }
+            if !resp.ok {
+                let st: u16 = if resp.err_msg.contains("already exists") { 409u16 } else { 400u16 }
+                let _ = write_json_resp(fd, st, if st == 409u16 { "Conflict" } else { "Bad Request" }, "", std.json.encode(WebErrJson { ok: false, error: resp.err_msg }))
+                return true
+            }
+            let _ = write_json_resp(fd, 201u16, "Created", "", std.json.encode(WebSessionCreatedJson { ok: true, name: resp.name, pid: resp.pid, rows: resp.rows, cols: resp.cols }))
+            return true
+        }
+        let .Some(tp) = hub_resolve_remote_host(policy, host_name) else {
+            let _ = write_json_resp(fd, 404u16, "Not Found", "", std.json.encode(WebErrJson { ok: false, error: "unknown fleet host: $host_name" }))
+            return true
+        }
+        let res: Result<PtyOpenResp, BsshError> = try {
+            let kp = load_ed25519_keypair(tp.1)?
+            let sess = PtyClientSession.open(
+                tp.0,
+                kp,
+                PtyOpenReq { name: creq.name, shell: creq.shell, cwd: creq.cwd, rows: creq.rows, cols: creq.cols, attach_if_exists: false },
+            )?
+            let out = PtyOpenResp {
+                ok: true,
+                name: sess.name.clone(),
+                pid: sess.pid,
+                rows: sess.rows,
+                cols: sess.cols,
+                created: true,
+                replay_bytes: 0,
+                err_msg: "",
+            }
+            PtyClientSession.detach_and_close(move sess)
+            out
+        }
+        match res {
+            .Ok(resp) => {
+                let _ = write_json_resp(fd, 201u16, "Created", "", std.json.encode(WebSessionCreatedJson { ok: true, name: resp.name, pid: resp.pid, rows: resp.rows, cols: resp.cols }))
+            }
+            .Err(e) => {
+                let _ = write_json_resp(fd, 502u16, "Bad Gateway", "", std.json.encode(WebErrJson { ok: false, error: "$e" }))
+            }
+        }
+        return true
+    }
+
+    // DELETE /api/hosts/:host/sessions/:name
+    if req.method == "DELETE" && sub.starts_with("sessions/") && sub.len() > 9 {
+        let sname = decode_url_segment(sub[9..sub.len()].clone())
+        if is_local {
+            let kr = pty_mgr_kill(pty_mgr, sname)
+            if !kr.ok {
+                let _ = write_json_resp(fd, 404u16, "Not Found", "", std.json.encode(WebErrJson { ok: false, error: kr.err_msg }))
+            } else {
+                let _ = write_json_resp(fd, 200u16, "OK", "", std.json.encode(WebSessionKilledJson { ok: true, session: sname, killed_pid: kr.killed_pid }))
+            }
+            return true
+        }
+        let .Some(tp) = hub_resolve_remote_host(policy, host_name) else {
+            let _ = write_json_resp(fd, 404u16, "Not Found", "", std.json.encode(WebErrJson { ok: false, error: "unknown fleet host: $host_name" }))
+            return true
+        }
+        let res: Result<PtyKillResp, BsshError> = try {
+            let conn = hub_pool_checkout(hub_pool, host_name, tp.0, tp.1)?
+            let sid = conn.next_stream
+            conn.next_stream = conn.next_stream + 1u32
+            let kres: Result<PtyKillResp, BsshError> = try {
+                write_encrypted_frame(conn.fd, mut conn.tx, FT_PTY_KILL_REQ, 0u16, sid, encode_pty_kill_req(PtyKillReq { name: sname.clone() }))?
+                let fr = read_encrypted_frame(conn.fd, mut conn.rbuf, mut conn.rx)?
+                if fr.frame_type != FT_PTY_KILL_RESP {
+                    fail BsshError.Proto { msg: "unexpected pty kill response frame" }
+                }
+                decode_pty_kill_resp(fr.payload)?
+            }
+            match kres {
+                .Ok(kr) => {
+                    hub_pool_checkin(hub_pool, host_name, tp.0, move conn)
+                    kr
+                }
+                .Err(e) => {
+                    ClientConn.close(move conn)
+                    fail e
+                }
+            }
+        }
+        match res {
+            .Ok(kr) => {
+                if !kr.ok {
+                    let _ = write_json_resp(fd, 404u16, "Not Found", "", std.json.encode(WebErrJson { ok: false, error: kr.err_msg }))
+                } else {
+                    let _ = write_json_resp(fd, 200u16, "OK", "", std.json.encode(WebSessionKilledJson { ok: true, session: sname, killed_pid: kr.killed_pid }))
+                }
+            }
+            .Err(e) => {
+                let _ = write_json_resp(fd, 502u16, "Bad Gateway", "", std.json.encode(WebErrJson { ok: false, error: "$e" }))
+            }
+        }
+        return true
+    }
+
+    // POST /api/hosts/:host/exec
+    if req.method == "POST" && sub == "exec" {
+        let ereq = match (try { std.json.decode<WebHostExecReq>(std.text.from_utf8_lossy(req.body))? }) {
+            .Ok(r) => r,
+            .Err(_) => {
+                let _ = write_json_resp(fd, 400u16, "Bad Request", "", std.json.encode(WebErrJson { ok: false, error: "invalid JSON body" }))
+                return true
+            }
+        }
+        let argv: Vec<str> = if !ereq.argv.is_empty() {
+            ereq.argv
+        } else if !ereq.cmd.trim().is_empty() {
+            ["/bin/sh", "-c", ereq.cmd]
+        } else {
+            let _ = write_json_resp(fd, 400u16, "Bad Request", "", std.json.encode(WebErrJson { ok: false, error: "missing 'argv' or 'cmd'" }))
+            return true
+        }
+        let t0 = std.perf.now_ns()
+        if is_local {
+            let cmd = std.sys.Command {
+                program: argv[0].clone(),
+                args: if argv.len() > 1 { argv.slice(1, argv.len()) } else { Vec.new() },
+                cwd: ereq.cwd.clone(),
+                stdout: std.sys.Stream.Capture,
+                stderr: std.sys.Stream.Capture,
+                timeout_ns: ereq.timeout_ms * 1_000_000u64,
+            }
+            let out_res: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
+            let elapsed_us = (std.perf.now_ns() - t0) / 1000u64
+            match out_res {
+                .Ok(o) => {
+                    let code: u8 = match o.status {
+                        .Code { code } => code,
+                        .Signal { number } => std.num.min(128u64 + number.to_u64(), 255u64).to_u8(),
+                        .Unknown => 1u8,
+                    }
+                    let _ = write_json_resp(
+                        fd,
+                        200u16,
+                        "OK",
+                        "",
+                        std.json.encode(WebHostExecResp {
+                            ok: code == 0u8,
+                            host: host_name,
+                            exit_code: code,
+                            timed_out: false,
+                            stdout: redact_secrets_in_text(std.text.from_utf8_lossy(o.stdout)),
+                            stderr: redact_secrets_in_text(std.text.from_utf8_lossy(o.stderr)),
+                            elapsed_us,
+                            err_msg: "",
+                        }),
+                    )
+                }
+                .Err(e) => {
+                    let _ = write_json_resp(fd, 500u16, "Internal Server Error", "", std.json.encode(WebErrJson { ok: false, error: "${io_err(e)}" }))
+                }
+            }
+            return true
+        }
+        let .Some(tp) = hub_resolve_remote_host(policy, host_name) else {
+            let _ = write_json_resp(fd, 404u16, "Not Found", "", std.json.encode(WebErrJson { ok: false, error: "unknown fleet host: $host_name" }))
+            return true
+        }
+        let res: Result<ExecResult, BsshError> = try {
+            let conn = hub_pool_checkout(hub_pool, host_name, tp.0, tp.1)?
+            let er_res: Result<ExecResult, BsshError> = try {
+                conn.exec_direct_capture(ExecReq { cwd: ereq.cwd, timeout_ms: ereq.timeout_ms, argv })?
+            }
+            match er_res {
+                .Ok(er) => {
+                    hub_pool_checkin(hub_pool, host_name, tp.0, move conn)
+                    er
+                }
+                .Err(e) => {
+                    ClientConn.close(move conn)
+                    fail e
+                }
+            }
+        }
+        match res {
+            .Ok(er) => {
+                let _ = write_json_resp(
+                    fd,
+                    200u16,
+                    "OK",
+                    "",
+                    std.json.encode(WebHostExecResp {
+                        ok: er.exit_code == 0u8 && !er.timed_out,
+                        host: host_name,
+                        exit_code: er.exit_code,
+                        timed_out: er.timed_out,
+                        stdout: redact_secrets_in_text(std.text.from_utf8_lossy(er.stdout)),
+                        stderr: redact_secrets_in_text(std.text.from_utf8_lossy(er.stderr)),
+                        elapsed_us: er.total_elapsed_us,
+                        err_msg: er.err_msg,
+                    }),
+                )
+            }
+            .Err(e) => {
+                let _ = write_json_resp(fd, 502u16, "Bad Gateway", "", std.json.encode(WebErrJson { ok: false, error: "$e" }))
+            }
+        }
+        return true
+    }
+
+    false
+}
+
+/// Handles one incoming TCP connection on the daemon's `--web-listen` port (local + Federated Hub).
 pub fn handle_web_connection(
     move fd: std.os.Fd,
     web_token: str,
     pair_store: view Mutex<PairTokenStore>,
     pty_mgr: view Mutex<PtyManager>,
+    job_mgr: view Mutex<JobManager>,
+    clip_store: view Mutex<ClipboardStore>,
+    hub_pool: view Mutex<HubClientPool>,
+    policy: DaemonPolicy,
     last_activity_ns: Atomic<u64>,
-) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, PtyShim } {
+) needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks, PtyShim } {
     defer std.sys.Net.close_quiet(move fd)
     let nb_ok = try {
         std.sys.Net.set_nonblocking(fd, false)?
@@ -1178,10 +2104,167 @@ pub fn handle_web_connection(
         return
     }
 
-    // 3. WebSocket live PTY stream: GET /ws/pty/:name
+    // 3. WebSocket live PTY stream: GET /ws/pty/:session (local) OR GET /ws/pty/:host/:session (federated!)
     if req.method == "GET" && req.path.starts_with("/ws/pty/") && req.path.len() > 8 {
-        let raw_name = req.path[8..req.path.len()].clone()
-        handle_ws_pty(fd, mut rbuf, req, raw_name, web_token, pty_mgr, last_activity_ns)
+        let rest = req.path[8..req.path.len()]
+        let slash_res: Result<u64, std.NotFound> = try { rest.find("/")? }
+        if slash_res is .Ok(sidx) && sidx > 0 && sidx + 1 < rest.len() {
+            let host_name = decode_url_segment(rest[0..sidx].clone())
+            let sess_name = decode_url_segment(rest[(sidx + 1)..rest.len()].clone())
+            if hub_is_local_host(host_name, policy.host_name) {
+                handle_ws_pty(fd, mut rbuf, req, sess_name, web_token, pty_mgr, last_activity_ns)
+            } else {
+                handle_ws_pty_remote(fd, mut rbuf, req, host_name, sess_name, web_token, policy, last_activity_ns)
+            }
+        } else {
+            let raw_name = rest.clone()
+            handle_ws_pty(fd, mut rbuf, req, raw_name, web_token, pty_mgr, last_activity_ns)
+        }
+        return
+    }
+
+    // 3b. Federated Hub Fleet Pulse: GET /api/fleet
+    if req.method == "GET" && req.path == "/api/fleet" {
+        if !check_web_origin_and_auth(fd, req, web_token, false) {
+            return
+        }
+        let def_key = hub_default_key_path(policy)
+        let ptys_cnt = pty_mgr_list(pty_mgr).len().to_u32()
+        let (act_jobs, max_j) = job_mgr_active_count(job_mgr)
+        let local_info = collect_local_sysinfo(
+            policy.host_name,
+            ptys_cnt,
+            act_jobs,
+            max_j,
+            policy.allow_sudo,
+            policy.started_ns,
+        )
+        let local_node = FleetNodeTelemetry {
+            name: "local",
+            addr: "local",
+            tags: ["local", local_info.os.clone()],
+            reachable: true,
+            rtt_us: 100u64,
+            os: local_info.os,
+            arch: local_info.arch,
+            cpu_cores: local_info.cpu_cores,
+            cpu_pct_x10: local_info.cpu_pct_x10,
+            load1_x100: local_info.load1_x100,
+            mem_total_mb: local_info.mem_total_mb,
+            mem_free_mb: local_info.mem_free_mb,
+            disk_free_gb: local_info.disk_free_gb,
+            active_ptys: local_info.active_ptys,
+            active_jobs: local_info.active_jobs,
+            max_jobs: local_info.max_jobs,
+            uptime_s: local_info.uptime_s,
+            allow_sudo: local_info.allow_sudo,
+            err_msg: "",
+        }
+        let fleet = load_fleet_config_with_home(policy.config_dir, policy.home_dir)
+        let remotes: Vec<FleetHostConfig> = Vec.new()
+        for h in move fleet.hosts {
+            if !hub_is_local_host(h.name, policy.host_name) {
+                remotes.push(move h)
+            }
+        }
+        let all_nodes: Vec<FleetNodeTelemetry> = Vec.with_capacity(remotes.len() + 1)
+        all_nodes.push(move local_node)
+        let rn = remotes.len()
+        if rn > 0 {
+            scope {
+                let tasks: Vec<std.tasks.Task<FleetNodeTelemetry, std.tasks.NoError>> = Vec.with_capacity(rn)
+                for idx in 0..rn {
+                    let t = fork {
+                        hub_probe_remote_pooled(hub_pool, remotes[idx], def_key)
+                    }
+                    tasks.push(move t)
+                }
+                for t in move tasks {
+                    all_nodes.push(std.tasks.Task.join_ok(move t))
+                }
+            }
+        }
+        let cnt = all_nodes.len()
+        let _ = write_json_resp(
+            fd,
+            200u16,
+            "OK",
+            "",
+            std.json.encode(WebFleetRespJson {
+                ok: true,
+                local_host: policy.host_name.clone(),
+                count: cnt,
+                hosts: move all_nodes,
+            }),
+        )
+        return
+    }
+
+    // 3c. Cross-Machine Encrypted Clipboard: GET/POST /api/clip
+    if req.path == "/api/clip" && (req.method == "GET" || req.method == "POST") {
+        let need_orig = req.method == "POST"
+        if !check_web_origin_and_auth(fd, req, web_token, need_orig) {
+            return
+        }
+        if req.method == "GET" {
+            let target_host = parse_query_param(req.query, "host")
+            if hub_is_local_host(target_host, policy.host_name) {
+                let cresp = clip_store_get(clip_store)
+                let _ = write_json_resp(fd, 200u16, "OK", "", std.json.encode(cresp))
+                return
+            }
+            let .Some(tp) = hub_resolve_remote_host(policy, target_host) else {
+                let _ = write_json_resp(fd, 404u16, "Not Found", "", std.json.encode(WebErrJson { ok: false, error: "unknown fleet host: $target_host" }))
+                return
+            }
+            let cres: Result<ClipResp, BsshError> = try {
+                let conn = hub_pool_checkout(hub_pool, target_host, tp.0, tp.1)?
+                let gr: Result<ClipResp, BsshError> = try { conn.clip_get()? }
+                match gr {
+                    .Ok(r) => { hub_pool_checkin(hub_pool, target_host, tp.0, move conn); r }
+                    .Err(e) => { ClientConn.close(move conn); fail e }
+                }
+            }
+            match cres {
+                .Ok(r) => { let _ = write_json_resp(fd, 200u16, "OK", "", std.json.encode(r)) }
+                .Err(e) => { let _ = write_json_resp(fd, 502u16, "Bad Gateway", "", std.json.encode(WebErrJson { ok: false, error: "$e" })) }
+            }
+            return
+        } else {
+            let preq = match (try { std.json.decode<WebClipPostReq>(std.text.from_utf8_lossy(req.body))? }) {
+                .Ok(r) => r,
+                .Err(_) => {
+                    let _ = write_json_resp(fd, 400u16, "Bad Request", "", std.json.encode(WebErrJson { ok: false, error: "invalid JSON body" }))
+                    return
+                }
+            }
+            let local_res = clip_store_set(clip_store, preq.text.clone(), policy.host_name)
+            if !local_res.ok {
+                let _ = write_json_resp(fd, 400u16, "Bad Request", "", std.json.encode(local_res))
+                return
+            }
+            if !preq.host.is_empty() && !hub_is_local_host(preq.host, policy.host_name) {
+                if hub_resolve_remote_host(policy, preq.host) is .Some(tp) {
+                    let _ = try {
+                        let conn = hub_pool_checkout(hub_pool, preq.host, tp.0, tp.1)?
+                        let sr: Result<ClipResp, BsshError> = try { conn.clip_set(preq.text, policy.host_name)? }
+                        match sr {
+                            .Ok(_) => hub_pool_checkin(hub_pool, preq.host, tp.0, move conn),
+                            .Err(_) => ClientConn.close(move conn),
+                        }
+                        true
+                    } catch {
+                        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+                    }
+                }
+            }
+            let _ = write_json_resp(fd, 200u16, "OK", "", std.json.encode(local_res))
+            return
+        }
+    }
+
+    // 3d. Federated Per-Host REST API: /api/hosts/:host/sessions & /api/hosts/:host/exec
+    if handle_federated_hosts_api(fd, req, web_token, pty_mgr, hub_pool, policy) {
         return
     }
 

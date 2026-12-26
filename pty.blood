@@ -35,6 +35,30 @@ pub shareable extern service PtyShim {
         timeout_ms: i32,
         @ptr mut ready_mask: [u8],
     ) -> i32 = "bssh_pty_poll_many";
+    fn sysinfo(
+        mut out_load1_x100: u32,
+        mut out_load5_x100: u32,
+        mut out_cpu_cores: u32,
+        mut out_cpu_pct_x10: u32,
+        mut out_mem_total_mb: u64,
+        mut out_mem_free_mb: u64,
+        mut out_disk_free_gb: u64,
+        mut out_os_id: u32,
+        mut out_arch_id: u32,
+    ) -> i32 = "bssh_pty_sysinfo";
+    fn clonefile(src_path: std.ffi.CStr, dst_path: std.ffi.CStr) -> i32 = "bssh_pty_clonefile";
+    fn kill_pgid(pgid: i32) -> i32 = "bssh_pty_kill_pgid";
+    fn spawn_exec(
+        @ptr argv_nul: [u8],
+        argv_nul_len: u32,
+        argc: u32,
+        cwd: std.ffi.CStr,
+        @ptr stdin_bytes: [u8],
+        stdin_len: u32,
+        mut out_pid: i32,
+        mut out_stdout_fd: i32,
+        mut out_stderr_fd: i32,
+    ) -> i32 = "bssh_pty_spawn_exec";
 }
 
 // --- Bounded Circular Scrollback Ring Buffer (256 KB/session) ---

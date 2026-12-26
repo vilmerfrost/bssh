@@ -416,7 +416,7 @@ pub fn parse_hosts_toml(text: str, home_dir: str) -> Vec<BsshHostConfig> {
     out
 }
 
-/// Loads all configured hosts from `hosts.toml` + read-only SSH config (isolated tests stay isolated!).
+/// Loads all configured hosts from `fleet.toml` + `hosts.toml` + read-only SSH config (isolated tests stay isolated!).
 pub fn load_all_hosts(
     paths: BsshPaths,
     ssh_config_override: str,
@@ -424,6 +424,34 @@ pub fn load_all_hosts(
     let home = std.sys.Env.var("HOME") ?? ""
     let out: Vec<BsshHostConfig> = Vec.new()
     let seen: Set<str> = Set.new()
+
+    let fleet_toml_path = std.path.join(paths.config_dir, "fleet.toml")
+    if fs_exists_quiet(fleet_toml_path) {
+        let txt_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(fleet_toml_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if txt_opt is .Some(txt) {
+            let fc = parse_fleet_toml(txt, home)
+            for h in move fc.hosts {
+                if !seen.contains(h.name) {
+                    seen.insert(h.name.clone())
+                    out.push(BsshHostConfig {
+                        alias: h.name,
+                        addr: h.addr,
+                        key: h.key,
+                        user: h.user,
+                        hostname: h.hostname,
+                        ssh_port: h.ssh_port,
+                        fallback_ssh: h.ssh_fallback,
+                        source: "fleet.toml",
+                    })
+                }
+            }
+        }
+    }
 
     if fs_exists_quiet(paths.hosts_toml_path) {
         let txt_opt: Option<str> = try {

@@ -190,6 +190,47 @@ pub fn ClientConn.ping_once(mut c: ClientConn) -> u64 needs { std.sys.Net } fail
     (t1 - t0) / 1000u64
 }
 
+/// Captures stdout/stderr in memory without touching `std.sys.Stdio` (safe inside parallel `PoolTasks` workers).
+pub fn ClientConn.exec_direct_capture(
+    mut c: ClientConn,
+    req: ExecReq,
+) -> ExecResult needs { std.sys.Net } fails { BsshError } {
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    let t0 = std.perf.now_ns()
+    let wire = encode_exec_req(req)
+    write_encrypted_frame(c.fd, mut c.tx, FT_EXEC_REQ, 0u16, sid, wire)?
+
+    let stdout_buf = std.bytes.Bytes.with_capacity(1024)
+    let stderr_buf = std.bytes.Bytes.with_capacity(256)
+    while true {
+        let frame = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+        if frame.frame_type == FT_EXEC_STDOUT {
+            stdout_buf.push_bytes(frame.payload)
+        } else if frame.frame_type == FT_EXEC_STDERR {
+            stderr_buf.push_bytes(frame.payload)
+        } else if frame.frame_type == FT_EXEC_EXIT {
+            let ex = decode_exec_exit(frame.payload)?
+            let t1 = std.perf.now_ns()
+            return ExecResult {
+                exit_code: ex.code,
+                timed_out: ex.timed_out,
+                stdout: stdout_buf.into_vec(),
+                stderr: stderr_buf.into_vec(),
+                remote_elapsed_us: ex.elapsed_us,
+                total_elapsed_us: (t1 - t0) / 1000u64,
+                err_msg: ex.err_msg,
+            }
+        } else if frame.frame_type == FT_ERROR {
+            let msg = std.text.from_utf8_lossy(frame.payload)
+            fail BsshError.Proto { msg: "remote error: $msg" }
+        } else {
+            fail BsshError.Proto { msg: "unexpected frame during exec: ${frame.frame_type}" }
+        }
+    }
+    fail BsshError.Proto { msg: "exec stream ended without exit frame" }
+}
+
 pub fn ClientConn.exec_direct(
     mut c: ClientConn,
     req: ExecReq,
@@ -839,6 +880,39 @@ pub fn run_ping_command(
     PingStats { count: sorted.len(), min_us, median_us, p95_us, max_us, avg_us, samples_us: samples }
 }
 
+pub struct SyncLaneRequest {
+    pub local_dir: str,
+    pub target_spec: str,
+    pub key_path: str,
+    pub workspace_lane: str = "",
+}
+
+/// High-level `bssh sync` with optional `--workspace-lane <lane>` isolation.
+pub fn run_sync_command_lane(
+    req: SyncLaneRequest,
+    opts: SyncOptions,
+) -> (SyncReport, str) needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    check_killswitch()?
+    let (addr_str, remote_dir) = parse_sync_target(req.target_spec)?
+    let kp = load_ed25519_keypair(req.key_path)?
+    let conn = ClientConn.connect(addr_str, kp)?
+    let res: Result<(SyncReport, str), BsshError> = try {
+        let target_dir = if !req.workspace_lane.is_empty() {
+            let prep = conn.prepare_workspace_lane(remote_dir, req.workspace_lane)?
+            prep.lane_dir
+        } else {
+            remote_dir.clone()
+        }
+        let rep = conn.sync_dir(req.local_dir, target_dir, opts)?
+        (rep, target_dir)
+    }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
 /// High-level `bssh sync`: checks `BSSH_OFF=1` and executes content-addressed zstd delta sync.
 pub fn run_sync_command(
     local_dir: str,
@@ -846,16 +920,14 @@ pub fn run_sync_command(
     key_path: str,
     opts: SyncOptions,
 ) -> SyncReport needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
-    check_killswitch()?
-    let (addr_str, remote_dir) = parse_sync_target(target_spec)?
-    let kp = load_ed25519_keypair(key_path)?
-    let conn = ClientConn.connect(addr_str, kp)?
-    let res: Result<SyncReport, BsshError> = try {
-        conn.sync_dir(local_dir, remote_dir, opts)?
-    }
-    ClientConn.close(move conn)
-    match res {
-        .Ok(r) => r,
-        .Err(e) => fail e,
-    }
+    let (rep, _) = run_sync_command_lane(
+        SyncLaneRequest {
+            local_dir: local_dir.clone(),
+            target_spec: target_spec.clone(),
+            key_path: key_path.clone(),
+            workspace_lane: "",
+        },
+        opts,
+    )?
+    rep
 }

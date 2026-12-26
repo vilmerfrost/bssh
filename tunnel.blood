@@ -1,0 +1,575 @@
+namespace bssh
+
+// --- Slice 4: Cross-Machine Encrypted Clipboard & Multiplexed Encrypted TCP Port Forwarding ---
+
+pub const CLIP_MAX_BYTES: u64 = 262_144 // 256 KB strict clipboard cap
+pub const PORT_CHUNK_BYTES: u64 = 32_768
+pub const PORT_TUNNEL_WORKERS: u64 = 8
+
+// === 1. Cross-Machine Encrypted Clipboard (`bssh clip get|set` & `/api/clip`) ===
+
+@derive(std.Json)
+pub struct ClipSetReq {
+    pub text: str,
+    pub source_host: str = "",
+}
+
+@derive(std.Json)
+pub struct ClipResp {
+    pub ok: bool,
+    pub text: str,
+    pub bytes: u64,
+    pub source_host: str,
+    pub updated_ms: u64,
+    pub err_msg: str,
+}
+
+pub struct ClipboardStore {
+    pub text: str,
+    pub source_host: str,
+    pub updated_ms: u64,
+}
+
+pub fn ClipboardStore.new(host_name: str) -> ClipboardStore {
+    ClipboardStore {
+        text: "",
+        source_host: host_name.clone(),
+        updated_ms: 0,
+    }
+}
+
+/// Validates clipboard payload against size cap (256 KB) and secret-free hygiene (no raw private keys).
+pub fn validate_clipboard_text(text: str) -> Result<(), str> {
+    if text.len() > CLIP_MAX_BYTES {
+        return .Err("clipboard payload exceeds max size (${text.len()} > $CLIP_MAX_BYTES bytes)")
+    }
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+        return .Err("clipboard refused: raw private key blocks are blocked by secret hygiene policy")
+    }
+    .Ok(())
+}
+
+pub fn clip_store_get(store: view Mutex<ClipboardStore>) -> ClipResp {
+    store.with { s =>
+        ClipResp {
+            ok: true,
+            text: s.text.clone(),
+            bytes: s.text.len(),
+            source_host: s.source_host.clone(),
+            updated_ms: s.updated_ms,
+            err_msg: "",
+        }
+    }
+}
+
+pub fn clip_store_set(
+    store: view Mutex<ClipboardStore>,
+    text: str,
+    source_host: str,
+) -> ClipResp {
+    if validate_clipboard_text(text) is .Err(msg) {
+        return ClipResp {
+            ok: false,
+            text: "",
+            bytes: 0,
+            source_host: "",
+            updated_ms: 0,
+            err_msg: msg,
+        }
+    }
+    let ts_ms = std.perf.now_ns() / 1_000_000u64
+    store.with { mut s =>
+        s.text = text.clone()
+        if !source_host.is_empty() {
+            s.source_host = source_host.clone()
+        }
+        s.updated_ms = ts_ms
+        ClipResp {
+            ok: true,
+            text: s.text.clone(),
+            bytes: s.text.len(),
+            source_host: s.source_host.clone(),
+            updated_ms: s.updated_ms,
+            err_msg: "",
+        }
+    }
+}
+
+pub fn ClientConn.clip_get(mut c: ClientConn) -> ClipResp needs { std.sys.Net } fails { BsshError } {
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    write_encrypted_frame(c.fd, mut c.tx, FT_CLIP_GET_REQ, 0u16, sid, "")?
+    let resp = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+    if resp.frame_type != FT_CLIP_GET_RESP {
+        fail BsshError.Proto { msg: "unexpected clip get response frame ${resp.frame_type}" }
+    }
+    let txt = std.text.from_utf8_lossy(resp.payload)
+    try {
+        std.json.decode<ClipResp>(txt)?
+    } catch {
+        e => fail BsshError.Proto { msg: "invalid clip get json: ${e.format()}" }
+    }
+}
+
+pub fn ClientConn.clip_set(mut c: ClientConn, text: str, source_host: str) -> ClipResp needs { std.sys.Net } fails { BsshError } {
+    if validate_clipboard_text(text) is .Err(msg) {
+        fail BsshError.Config { msg }
+    }
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    let req_json = std.json.encode(ClipSetReq { text: text.clone(), source_host: source_host.clone() })
+    write_encrypted_frame(c.fd, mut c.tx, FT_CLIP_SET_REQ, 0u16, sid, req_json)?
+    let resp = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+    if resp.frame_type != FT_CLIP_SET_RESP {
+        fail BsshError.Proto { msg: "unexpected clip set response frame ${resp.frame_type}" }
+    }
+    let txt = std.text.from_utf8_lossy(resp.payload)
+    try {
+        std.json.decode<ClipResp>(txt)?
+    } catch {
+        e => fail BsshError.Proto { msg: "invalid clip set json: ${e.format()}" }
+    }
+}
+
+pub fn run_clip_get_command(
+    addr_str: str,
+    key_path: str,
+) -> ClipResp needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    check_killswitch()?
+    let kp = load_ed25519_keypair(key_path)?
+    let conn = ClientConn.connect(addr_str, kp)?
+    let res: Result<ClipResp, BsshError> = try { conn.clip_get()? }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn run_clip_set_command(
+    addr_str: str,
+    key_path: str,
+    req: ClipSetReq,
+) -> ClipResp needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    check_killswitch()?
+    let kp = load_ed25519_keypair(key_path)?
+    let conn = ClientConn.connect(addr_str, kp)?
+    let res: Result<ClipResp, BsshError> = try { conn.clip_set(req.text, req.source_host)? }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+// === 2. Multiplexed Encrypted TCP Port Forwarding (`bssh port`) ===
+
+@derive(std.Json)
+pub struct PortOpenReq {
+    pub remote_addr: str,
+}
+
+@derive(std.Json)
+pub struct PortOpenResp {
+    pub ok: bool,
+    pub err_msg: str,
+}
+
+pub struct DaemonPortSlot {
+    pub stream_id: u32,
+    pub sink: std.sync.Sink<Vec<u8>>,
+}
+
+pub fn daemon_port_dispatch(slots: view Mutex<Vec<DaemonPortSlot>>, stream_id: u32, move data: Vec<u8>) {
+    slots.with { mut v =>
+        for i in 0..v.len() {
+            if v[i].stream_id == stream_id {
+                let _ = v[i].sink.try_send(move data)
+                return
+            }
+        }
+    }
+}
+
+pub fn daemon_port_close_slot(slots: view Mutex<Vec<DaemonPortSlot>>, stream_id: u32) {
+    slots.with { mut v =>
+        let found: Option<u64> = .None
+        for i in 0..v.len() {
+            if v[i].stream_id == stream_id {
+                found = .Some(i)
+                break
+            }
+        }
+        if found is .Some(idx) {
+            if (try { v.pop()? }) is .Ok(last) {
+                let removed = if idx < v.len() {
+                    std.mem.replace(mut v[idx], move last)
+                } else {
+                    move last
+                }
+                let DaemonPortSlot { stream_id: _, sink } = move removed
+                std.sync.Sink.release(move sink)
+            }
+        }
+    }
+}
+
+pub fn daemon_port_close_all(slots: view Mutex<Vec<DaemonPortSlot>>) {
+    slots.with { mut v =>
+        while !v.is_empty() {
+            if (try { v.pop()? }) is .Ok(slot) {
+                let DaemonPortSlot { stream_id: _, sink } = move slot
+                std.sync.Sink.release(move sink)
+            }
+        }
+    }
+}
+
+/// Daemon-side TCP port tunnel bridge: connects to `remote_addr` and bidirectionally forwards
+/// raw TCP bytes over the existing ChaCha20-Poly1305 encrypted `bssh` connection on `stream_id`.
+pub fn daemon_run_port_bridge(
+    client_fd: std.os.Fd,
+    tx_lock: view Mutex<CipherState>,
+    port_slots: view Mutex<Vec<DaemonPortSlot>>,
+    stream_id: u32,
+    remote_addr_str: str,
+    move rx_ch: std.sync.Channel<Vec<u8>>,
+    last_activity_ns: Atomic<u64>,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    defer {
+        daemon_port_close_slot(port_slots, stream_id)
+        std.sync.Channel.release(move rx_ch)
+    }
+
+    let sa_res: Result<std.sys.SocketAddr, BsshError> = try { parse_remote_addr(remote_addr_str)? }
+    let .Ok(sa) = sa_res else {
+        let _ = send_best_effort(
+            client_fd,
+            tx_lock,
+            FT_PORT_OPEN_RESP,
+            0u16,
+            stream_id,
+            std.json.encode(PortOpenResp { ok: false, err_msg: "invalid remote_addr: $remote_addr_str" }),
+        )
+        return
+    }
+
+    let rfd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    }
+    let .Ok(rfd) = rfd_res else {
+        let _ = send_best_effort(
+            client_fd,
+            tx_lock,
+            FT_PORT_OPEN_RESP,
+            0u16,
+            stream_id,
+            std.json.encode(PortOpenResp { ok: false, err_msg: "failed to connect to $remote_addr_str" }),
+        )
+        return
+    }
+    defer std.sys.Net.close_quiet(move rfd)
+
+    if !send_best_effort(
+        client_fd,
+        tx_lock,
+        FT_PORT_OPEN_RESP,
+        0u16,
+        stream_id,
+        std.json.encode(PortOpenResp { ok: true, err_msg: "" }),
+    ) {
+        return
+    }
+
+    let done = Atomic.new(false)
+    scope {
+        // Task 1: Forward encrypted client FT_PORT_DATA -> target TCP socket (empty chunk = TCP half-close SHUT_WR)
+        let writer = fork {
+            while !done.load(std.sync.Ordering.Acquire) {
+                let chunk_res: Result<Vec<u8>, std.sync.ChannelClosed> = try { rx_ch.recv()? }
+                let .Ok(chunk) = chunk_res else { break }
+                if chunk.is_empty() {
+                    let _ = try_shutdown_write(rfd)
+                    break
+                }
+                last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
+                let wres: Result<(), std.sys.IoError> = try { std.sys.Net.send(rfd, chunk)? }
+                if wres is .Err(_) {
+                    break
+                }
+            }
+            let _ = try_shutdown_write(rfd)
+        }
+
+        // Task 2: Read target TCP socket -> encrypted FT_PORT_DATA -> client
+        let buf = std.bytes.Bytes.with_capacity(PORT_CHUNK_BYTES)
+        while !done.load(std.sync.Ordering.Acquire) {
+            buf.clear()
+            let rres: Result<u64, std.sys.IoError> = try { std.sys.Net.recv(rfd, mut buf)? }
+            match rres {
+                .Ok(n) => {
+                    if n == 0 {
+                        break
+                    }
+                    last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
+                    if !send_chunks_best_effort(client_fd, tx_lock, FT_PORT_DATA, stream_id, buf) {
+                        break
+                    }
+                }
+                .Err(_) => break,
+            }
+        }
+        done.store(true, std.sync.Ordering.Release)
+        let _ = send_best_effort(client_fd, tx_lock, FT_PORT_CLOSE, 0u16, stream_id, "")
+        daemon_port_close_slot(port_slots, stream_id)
+        std.tasks.Task.join_ok(move writer)
+    }
+}
+
+priv fn handle_local_port_client(
+    move local_fd: std.os.Fd,
+    upstream_fd: std.os.Fd,
+    upstream_tx: view Mutex<CipherState>,
+    slots: view Mutex<Vec<StreamSlot>>,
+    next_stream_id: Atomic<u64>,
+    remote_addr: str,
+) needs { std.sys.Net, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move local_fd)
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(local_fd, false)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb_ok {
+        return
+    }
+
+    let sid = next_stream_id.fetch_add(1, std.sync.Ordering.Relaxed).to_u32()
+    let ch = register_stream(slots, sid)
+    defer {
+        unregister_stream(slots, sid)
+        std.sync.Channel.release(move ch)
+    }
+
+    let open_json = std.json.encode(PortOpenReq { remote_addr: remote_addr.clone() })
+    let sres: Result<(), BsshError> = try {
+        send_encrypted_locked(upstream_fd, upstream_tx, FT_PORT_OPEN_REQ, 0u16, sid, open_json)?
+    }
+    if sres is .Err(_) {
+        return
+    }
+
+    // Wait for FT_PORT_OPEN_RESP
+    let resp_res: Result<Frame, std.sync.ChannelClosed> = try { ch.recv()? }
+    let .Ok(resp_fr) = resp_res else { return }
+    if resp_fr.frame_type != FT_PORT_OPEN_RESP {
+        return
+    }
+    let open_resp_res: Result<PortOpenResp, std.json.Bad> = try {
+        std.json.decode<PortOpenResp>(std.text.from_utf8_lossy(resp_fr.payload))?
+    }
+    let .Ok(open_resp) = open_resp_res else { return }
+    if !open_resp.ok {
+        return
+    }
+
+    let done = Atomic.new(false)
+    scope {
+        // Upstream FT_PORT_DATA -> local TCP socket
+        let downstream = fork {
+            while !done.load(std.sync.Ordering.Acquire) {
+                let fr_res: Result<Frame, std.sync.ChannelClosed> = try { ch.recv()? }
+                let .Ok(fr) = fr_res else { break }
+                if fr.frame_type == FT_PORT_DATA {
+                    if !fr.payload.is_empty() {
+                        let wr: Result<(), std.sys.IoError> = try { std.sys.Net.send(local_fd, fr.payload)? }
+                        if wr is .Err(_) {
+                            break
+                        }
+                    }
+                } else if fr.frame_type == FT_PORT_CLOSE || fr.frame_type == FT_ERROR {
+                    break
+                }
+            }
+            done.store(true, std.sync.Ordering.Release)
+            let _ = try_shutdown_write(local_fd)
+        }
+
+        // Local TCP socket -> encrypted FT_PORT_DATA -> upstream daemon
+        // Supports full-duplex TCP half-close: on local EOF, send 0-byte FT_PORT_DATA (remote SHUT_WR)
+        // and wait for downstream to finish draining remote response before closing stream!
+        let rbuf = std.bytes.Bytes.with_capacity(PORT_CHUNK_BYTES)
+        let upload_err = false
+        while !done.load(std.sync.Ordering.Acquire) {
+            rbuf.clear()
+            let rd: Result<u64, std.sys.IoError> = try { std.sys.Net.recv(local_fd, mut rbuf)? }
+            match rd {
+                .Ok(n) => {
+                    if n == 0 {
+                        let _ = send_best_effort(upstream_fd, upstream_tx, FT_PORT_DATA, 0u16, sid, "")
+                        break
+                    }
+                    if !send_chunks_best_effort(upstream_fd, upstream_tx, FT_PORT_DATA, sid, rbuf) {
+                        upload_err = true
+                        break
+                    }
+                }
+                .Err(_) => {
+                    upload_err = true
+                    break
+                }
+            }
+        }
+        if upload_err {
+            done.store(true, std.sync.Ordering.Release)
+            let _ = send_best_effort(upstream_fd, upstream_tx, FT_PORT_CLOSE, 0u16, sid, "")
+            unregister_stream(slots, sid)
+        }
+        std.tasks.Task.join_ok(move downstream)
+        let _ = send_best_effort(upstream_fd, upstream_tx, FT_PORT_CLOSE, 0u16, sid, "")
+        unregister_stream(slots, sid)
+    }
+}
+
+priv fn tunnel_close_poller(mut p: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.close(mut p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub struct PortTunnelConfig {
+    pub daemon_addr: str,
+    pub key_path: str,
+    pub local_addr: str,
+    pub remote_addr: str,
+    pub allow_public: bool = false,
+}
+
+/// Fork-safe core encrypted TCP port forwarder (callers check `BSSH_OFF` beforehand).
+pub fn run_port_tunnel_core(
+    cfg: PortTunnelConfig,
+    stop_flag: Atomic<bool>,
+    ready: std.sync.WaitFlag,
+    bound_port_out: Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    let local_sa = parse_listen_addr(cfg.local_addr, cfg.allow_public)?
+    let _ = parse_remote_addr(cfg.remote_addr)?
+
+    let kp = load_ed25519_keypair(cfg.key_path)?
+    let conn = ClientConn.connect(cfg.daemon_addr, kp)?
+    let ClientConn { fd: upstream_fd, rbuf: up_rbuf, tx: up_tx, rx: up_rx, next_stream: _ } = move conn
+    defer std.sys.Net.close_quiet(move upstream_fd)
+
+    let listener = try {
+        std.sys.Net.listen(local_sa, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 })?
+    } catch {
+        e => fail io_err(e)
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let bound_port = try { std.sys.Net.local_port(listener)? } catch { e => fail io_err(e) }
+    bound_port_out.store(bound_port.to_u64(), std.sync.Ordering.Release)
+    try { std.sys.Net.set_nonblocking(listener, true)? } catch { e => fail io_err(e) }
+
+    let poller = try { std.sys.Poll.open()? } catch { e => fail io_err(e) }
+    defer { let _ = tunnel_close_poller(mut poller) }
+    try {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    } catch {
+        e => fail io_err(e)
+    }
+    ready.notify_all()
+
+    let upstream_tx = Mutex.new(up_tx)
+    defer { let _ = Mutex.into_inner(move upstream_tx) }
+    let up_rbuf_box = Mutex.new(move up_rbuf)
+    defer { let _ = Mutex.into_inner(move up_rbuf_box) }
+    let slots = Mutex.new(Vec.new<StreamSlot>())
+    defer {
+        let leftover = Mutex.into_inner(move slots)
+        for slot in move leftover {
+            let StreamSlot { stream_id: _, sink } = move slot
+            std.sync.Sink.release(move sink)
+        }
+    }
+    let next_stream_id = Atomic.new(1u64)
+    let upstream_alive = Atomic.new(true)
+    let local_ch = std.sync.Channel.new<std.os.Fd>(0)
+
+    scope {
+        let reader_task = fork {
+            let rbuf = up_rbuf_box.with { mut b => std.mem.replace(mut b, std.bytes.Bytes.new()) }
+            let rx = up_rx
+            while true {
+                let fr_res: Result<Frame, BsshError> = try {
+                    read_encrypted_frame(upstream_fd, mut rbuf, mut rx)?
+                }
+                let .Ok(frame) = fr_res else {
+                    break
+                }
+                dispatch_demux_frame(slots, move frame)
+            }
+            upstream_alive.store(false, std.sync.Ordering.Release)
+            close_all_demux_streams(slots)
+        }
+
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(PORT_TUNNEL_WORKERS)
+        for _ in 0..PORT_TUNNEL_WORKERS {
+            let t = fork {
+                while true {
+                    let got: Result<std.os.Fd, std.sync.ChannelClosed> = try { local_ch.recv()? }
+                    let .Ok(lfd) = got else { break }
+                    handle_local_port_client(move lfd, upstream_fd, upstream_tx, slots, next_stream_id, cfg.remote_addr)
+                }
+            }
+            workers.push(move t)
+        }
+
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+        while !stop_flag.load(std.sync.Ordering.Acquire) && upstream_alive.load(std.sync.Ordering.Acquire) {
+            let n_res: Result<u64, std.sys.IoError> = try {
+                std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000u64))?
+            }
+            if n_res is .Ok(n) && n > 0 {
+                while true {
+                    let acc: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(listener)? }
+                    match acc {
+                        .Ok(lfd) => {
+                            match local_ch.try_send(move lfd) {
+                                .Ok(_) => (),
+                                .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                                .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                            }
+                        }
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        let _ = send_best_effort(upstream_fd, upstream_tx, FT_CLOSE, 0u16, 0u32, "")
+        let _ = try_shutdown_write(upstream_fd)
+        std.sync.Channel.close(local_ch)
+        for w in move workers {
+            std.tasks.Task.join_ok(move w)
+        }
+        std.tasks.Task.join_ok(move reader_task)
+    }
+    std.sync.Channel.close_drain(move local_ch) { move lfd => std.sys.Net.close_quiet(move lfd) }
+}
+
+/// Runs a multiplexed encrypted TCP port forwarder (`local_addr` -> encrypted `bssh` -> `remote_addr`)
+/// honoring `BSSH_OFF=1`, until `stop_flag` becomes true or upstream closes.
+pub fn run_port_tunnel_signaled(
+    cfg: PortTunnelConfig,
+    stop_flag: Atomic<bool>,
+    ready: std.sync.WaitFlag,
+    bound_port_out: Atomic<u64>,
+) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    check_killswitch()?
+    run_port_tunnel_core(cfg, stop_flag, ready, bound_port_out)?
+}

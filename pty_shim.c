@@ -23,9 +23,15 @@
 
 #ifdef __APPLE__
 #include <util.h>
+#include <sys/sysctl.h>
+#include <sys/clonefile.h>
+#include <mach/mach.h>
 #elif defined(__linux__)
 #include <pty.h>
+#include <sys/sysinfo.h>
 #endif
+#include <sys/statvfs.h>
+#include <sys/utsname.h>
 
 static int bssh_open_pty_pair(int *master_fd, int *slave_fd, uint16_t rows, uint16_t cols) {
     struct winsize ws;
@@ -393,4 +399,273 @@ int32_t bssh_pty_poll_many(
         }
     }
     return ready;
+}
+
+// --- Slice 4: Sub-millisecond native OS telemetry (0 shell spawns!) ---
+
+int32_t bssh_pty_sysinfo(
+    uint32_t *out_load1_x100,
+    uint32_t *out_load5_x100,
+    uint32_t *out_cpu_cores,
+    uint32_t *out_cpu_pct_x10,
+    uint64_t *out_mem_total_mb,
+    uint64_t *out_mem_free_mb,
+    uint64_t *out_disk_free_gb,
+    uint32_t *out_os_id,
+    uint32_t *out_arch_id
+) {
+    double loads[3] = {0.0, 0.0, 0.0};
+    if (getloadavg(loads, 3) < 0) {
+        loads[0] = 0.0;
+        loads[1] = 0.0;
+    }
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+
+    uint32_t load1 = (uint32_t)(loads[0] >= 0.0 ? (loads[0] * 100.0 + 0.5) : 0.0);
+    uint32_t load5 = (uint32_t)(loads[1] >= 0.0 ? (loads[1] * 100.0 + 0.5) : 0.0);
+    double pct_d = (loads[0] / (double)ncpu) * 1000.0;
+    if (pct_d < 0.0) pct_d = 0.0;
+    if (pct_d > 1000.0) pct_d = 1000.0;
+    uint32_t cpu_pct_x10 = (uint32_t)(pct_d + 0.5);
+
+    uint64_t mem_total_mb = 0;
+    uint64_t mem_free_mb = 0;
+
+#ifdef __APPLE__
+    uint64_t memsize = 0;
+    size_t mlen = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &mlen, NULL, 0) == 0) {
+        mem_total_mb = memsize / (1024ULL * 1024ULL);
+    }
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t vcount = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &vcount) == KERN_SUCCESS) {
+        long psz = sysconf(_SC_PAGESIZE);
+        if (psz <= 0) psz = 4096;
+        uint64_t avail_pages = (uint64_t)vm.free_count + (uint64_t)vm.inactive_count + (uint64_t)vm.speculative_count;
+        mem_free_mb = (avail_pages * (uint64_t)psz) / (1024ULL * 1024ULL);
+    }
+    if (mem_free_mb > mem_total_mb && mem_total_mb > 0) {
+        mem_free_mb = mem_total_mb;
+    }
+#elif defined(__linux__)
+    struct sysinfo si;
+    if (sysinfo(&si) == 0) {
+        uint64_t unit = (uint64_t)(si.mem_unit > 0 ? si.mem_unit : 1);
+        mem_total_mb = ((uint64_t)si.totalram * unit) / (1024ULL * 1024ULL);
+        mem_free_mb = (((uint64_t)si.freeram + (uint64_t)si.bufferram) * unit) / (1024ULL * 1024ULL);
+    }
+    int mfd = open("/proc/meminfo", O_RDONLY);
+    if (mfd >= 0) {
+        char mbuf[2048];
+        ssize_t n = read(mfd, mbuf, sizeof(mbuf) - 1);
+        close(mfd);
+        if (n > 0) {
+            mbuf[n] = '\0';
+            const char *p = strstr(mbuf, "MemAvailable:");
+            if (p) {
+                p += 13;
+                while (*p == ' ' || *p == '\t') p++;
+                unsigned long long kb = strtoull(p, NULL, 10);
+                if (kb > 0) {
+                    mem_free_mb = (uint64_t)(kb / 1024ULL);
+                }
+            }
+        }
+    }
+#endif
+
+    uint64_t disk_free_gb = 0;
+    struct statvfs sv;
+    if (statvfs("/", &sv) == 0) {
+        uint64_t frsize = (uint64_t)(sv.f_frsize > 0 ? sv.f_frsize : sv.f_bsize);
+        disk_free_gb = ((uint64_t)sv.f_bavail * frsize) / (1024ULL * 1024ULL * 1024ULL);
+    }
+
+    uint32_t os_id = 0;
+    uint32_t arch_id = 0;
+    struct utsname u;
+    if (uname(&u) == 0) {
+        if (strcmp(u.sysname, "Darwin") == 0) os_id = 1;
+        else if (strcmp(u.sysname, "Linux") == 0) os_id = 2;
+
+        if (strcmp(u.machine, "arm64") == 0 || strcmp(u.machine, "aarch64") == 0) arch_id = 1;
+        else if (strcmp(u.machine, "x86_64") == 0 || strcmp(u.machine, "amd64") == 0) arch_id = 2;
+    }
+
+    if (out_load1_x100) *out_load1_x100 = load1;
+    if (out_load5_x100) *out_load5_x100 = load5;
+    if (out_cpu_cores) *out_cpu_cores = (uint32_t)ncpu;
+    if (out_cpu_pct_x10) *out_cpu_pct_x10 = cpu_pct_x10;
+    if (out_mem_total_mb) *out_mem_total_mb = mem_total_mb;
+    if (out_mem_free_mb) *out_mem_free_mb = mem_free_mb;
+    if (out_disk_free_gb) *out_disk_free_gb = disk_free_gb;
+    if (out_os_id) *out_os_id = os_id;
+    if (out_arch_id) *out_arch_id = arch_id;
+    return 0;
+}
+
+// Fast CoW directory/file clone (macOS APFS clonefile, clean -ENOTSUP fallback on Linux).
+int32_t bssh_pty_clonefile(const char *src_path, const char *dst_path) {
+    if (!src_path || !dst_path || src_path[0] == '\0' || dst_path[0] == '\0') {
+        return -EINVAL;
+    }
+#ifdef __APPLE__
+    if (clonefile(src_path, dst_path, 0) != 0) {
+        return -errno;
+    }
+    return 0;
+#else
+    (void)src_path;
+    (void)dst_path;
+    return -ENOTSUP;
+#endif
+}
+
+// Cleanly terminates an entire process group (SIGTERM -> SIGKILL).
+int32_t bssh_pty_kill_pgid(int32_t pgid) {
+    if (pgid <= 0) {
+        return 0;
+    }
+    (void)kill(-(pid_t)pgid, SIGTERM);
+    (void)kill((pid_t)pgid, SIGTERM);
+    for (int i = 0; i < 15; i++) {
+        bssh_sleep_ms(10);
+        if (kill(-(pid_t)pgid, 0) != 0 && errno == ESRCH &&
+            kill((pid_t)pgid, 0) != 0 && errno == ESRCH) {
+            return 0;
+        }
+    }
+    (void)kill(-(pid_t)pgid, SIGKILL);
+    (void)kill((pid_t)pgid, SIGKILL);
+    for (int i = 0; i < 20; i++) {
+        bssh_sleep_ms(10);
+        if (kill(-(pid_t)pgid, 0) != 0 && errno == ESRCH &&
+            kill((pid_t)pgid, 0) != 0 && errno == ESRCH) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+// Spawns a command in its own process group (`setsid`), returning exact child PID and non-blocking stdout/stderr fds.
+// `argv_nul` contains `argc` NUL-terminated strings concatenated back-to-back.
+// Optional `stdin_bytes` (length `stdin_len`) are written to the child's stdin pipe and closed immediately.
+int32_t bssh_pty_spawn_exec(
+    const uint8_t *argv_nul,
+    uint32_t argv_nul_len,
+    uint32_t argc,
+    const char *cwd,
+    const uint8_t *stdin_bytes,
+    uint32_t stdin_len,
+    int32_t *out_pid,
+    int32_t *out_stdout_fd,
+    int32_t *out_stderr_fd
+) {
+    if (!argv_nul || argc == 0 || argc > 512 || !out_pid || !out_stdout_fd || !out_stderr_fd) {
+        return -EINVAL;
+    }
+    char *argv_ptrs[513];
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < argc; i++) {
+        if (off >= argv_nul_len) {
+            return -EINVAL;
+        }
+        argv_ptrs[i] = (char *)(argv_nul + off);
+        while (off < argv_nul_len && argv_nul[off] != 0) {
+            off++;
+        }
+        if (off >= argv_nul_len) {
+            return -EINVAL;
+        }
+        off++; // skip NUL
+    }
+    argv_ptrs[argc] = NULL;
+
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    int in_pipe[2] = {-1, -1};
+    if (pipe(out_pipe) != 0) {
+        return -errno;
+    }
+    if (pipe(err_pipe) != 0) {
+        int e = errno;
+        close(out_pipe[0]); close(out_pipe[1]);
+        return -e;
+    }
+    if (stdin_len > 0 && stdin_bytes) {
+        if (pipe(in_pipe) != 0) {
+            int e = errno;
+            close(out_pipe[0]); close(out_pipe[1]);
+            close(err_pipe[0]); close(err_pipe[1]);
+            return -e;
+        }
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        if (in_pipe[0] >= 0) { close(in_pipe[0]); close(in_pipe[1]); }
+        return -e;
+    }
+
+    if (pid == 0) {
+        (void)setsid();
+        (void)setpgid(0, 0);
+
+        if (in_pipe[0] >= 0) {
+            (void)dup2(in_pipe[0], STDIN_FILENO);
+        } else {
+            int devnull = open("/dev/null", O_RDONLY);
+            if (devnull >= 0) {
+                (void)dup2(devnull, STDIN_FILENO);
+                close(devnull);
+            }
+        }
+        (void)dup2(out_pipe[1], STDOUT_FILENO);
+        (void)dup2(err_pipe[1], STDERR_FILENO);
+
+        long max_fd = sysconf(_SC_OPEN_MAX);
+        if (max_fd < 0 || max_fd > 1024) max_fd = 1024;
+        for (int fd = 3; fd < (int)max_fd; fd++) {
+            close(fd);
+        }
+
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+
+        if (cwd && cwd[0] != '\0') {
+            (void)chdir(cwd);
+        }
+        execvp(argv_ptrs[0], argv_ptrs);
+        _exit(127);
+    }
+
+    // Parent
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    if (in_pipe[0] >= 0) {
+        close(in_pipe[0]);
+        (void)bssh_pty_write(in_pipe[1], stdin_bytes, stdin_len);
+        close(in_pipe[1]);
+    }
+
+    int fl1 = fcntl(out_pipe[0], F_GETFL, 0);
+    if (fl1 >= 0) (void)fcntl(out_pipe[0], F_SETFL, fl1 | O_NONBLOCK);
+    int fd1 = fcntl(out_pipe[0], F_GETFD, 0);
+    if (fd1 >= 0) (void)fcntl(out_pipe[0], F_SETFD, fd1 | FD_CLOEXEC);
+
+    int fl2 = fcntl(err_pipe[0], F_GETFL, 0);
+    if (fl2 >= 0) (void)fcntl(err_pipe[0], F_SETFL, fl2 | O_NONBLOCK);
+    int fd2 = fcntl(err_pipe[0], F_GETFD, 0);
+    if (fd2 >= 0) (void)fcntl(err_pipe[0], F_SETFD, fd2 | FD_CLOEXEC);
+
+    *out_pid = (int32_t)pid;
+    *out_stdout_fd = (int32_t)out_pipe[0];
+    *out_stderr_fd = (int32_t)err_pipe[0];
+    return 0;
 }

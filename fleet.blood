@@ -1,0 +1,912 @@
+namespace bssh
+
+// --- Multi-Host Fleet Registry (`fleet.toml`), Live Telemetry & Parallel `@group` Fan-Out ---
+
+@derive(std.Json)
+pub struct FleetHostConfig {
+    pub name: str,
+    pub addr: str,
+    pub key: str = "",
+    pub tags: Vec<str> = Vec.new(),
+    pub max_jobs: u32 = 4u32,
+    pub allow_sudo: bool = false,
+    pub ssh_fallback: bool = false,
+    pub user: str = "",
+    pub hostname: str = "",
+    pub ssh_port: u16 = 22u16,
+}
+
+@derive(std.Json)
+pub struct FleetGroupConfig {
+    pub name: str,
+    pub members: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct FleetConfig {
+    pub hosts: Vec<FleetHostConfig>,
+    pub groups: Vec<FleetGroupConfig>,
+}
+
+@derive(std.Json)
+pub struct SysInfo {
+    pub host_name: str,
+    pub os: str,
+    pub arch: str,
+    pub cpu_cores: u32,
+    pub cpu_pct_x10: u32,
+    pub load1_x100: u32,
+    pub load5_x100: u32,
+    pub mem_total_mb: u64,
+    pub mem_free_mb: u64,
+    pub disk_free_gb: u64,
+    pub active_ptys: u32,
+    pub active_jobs: u32,
+    pub max_jobs: u32,
+    pub uptime_s: u64,
+    pub allow_sudo: bool,
+}
+
+@derive(std.Json)
+pub struct FleetNodeTelemetry {
+    pub name: str,
+    pub addr: str,
+    pub tags: Vec<str>,
+    pub reachable: bool,
+    pub rtt_us: u64,
+    pub os: str,
+    pub arch: str,
+    pub cpu_cores: u32,
+    pub cpu_pct_x10: u32,
+    pub load1_x100: u32,
+    pub mem_total_mb: u64,
+    pub mem_free_mb: u64,
+    pub disk_free_gb: u64,
+    pub active_ptys: u32,
+    pub active_jobs: u32,
+    pub max_jobs: u32,
+    pub uptime_s: u64,
+    pub allow_sudo: bool,
+    pub err_msg: str,
+}
+
+@derive(std.Json)
+pub struct GroupHostExecResult {
+    pub host: str,
+    pub addr: str,
+    pub ok: bool,
+    pub exit_code: u8,
+    pub timed_out: bool,
+    pub filtered: bool,
+    pub stdout: str,
+    pub stderr: str,
+    pub bytes_raw: u64,
+    pub bytes_wire: u64,
+    pub bytes_saved_pct: f64,
+    pub elapsed_ms: u64,
+    pub err_msg: str,
+}
+
+@derive(std.Json)
+pub struct GroupExecReport {
+    pub ok: bool,
+    pub group: str,
+    pub total: u64,
+    pub succeeded: u64,
+    pub failed: u64,
+    pub elapsed_ms: u64,
+    pub results: Vec<GroupHostExecResult>,
+}
+
+// --- Pure-Blood `fleet.toml` Parser ---
+
+priv fn fleet_strip_comment(line: str) -> str {
+    let in_dq = false
+    let in_sq = false
+    for i in 0..line.len() {
+        let ch = line.byte(i)
+        if ch == 34u8 && !in_sq {
+            in_dq = !in_dq
+        } else if ch == 39u8 && !in_dq {
+            in_sq = !in_sq
+        } else if ch == 35u8 && !in_dq && !in_sq {
+            return line[0..i].trim()
+        }
+    }
+    line.trim()
+}
+
+priv fn fleet_unquote(v: str) -> str {
+    let t = v.trim()
+    if t.len() >= 2 {
+        let f = t.byte(0)
+        let l = t.byte(t.len() - 1)
+        if (f == 34u8 && l == 34u8) || (f == 39u8 && l == 39u8) {
+            return t[1..(t.len() - 1)].clone()
+        }
+    }
+    t
+}
+
+priv fn fleet_parse_str_array(raw: str) -> Vec<str> {
+    let t = raw.trim()
+    let out: Vec<str> = Vec.new()
+    if !t.starts_with("[") || !t.ends_with("]") || t.len() < 2 {
+        return out
+    }
+    let inner = t[1..(t.len() - 1)].trim()
+    if inner.is_empty() {
+        return out
+    }
+    let parts = inner.split(",")
+    for p in parts {
+        let item = fleet_unquote(p)
+        if !item.is_empty() {
+            out.push(item)
+        }
+    }
+    out
+}
+
+priv fn fleet_parse_u64(raw: str, fallback: u64) -> u64 {
+    let t = fleet_unquote(raw)
+    try {
+        std.num.parse_u64(t)?
+    } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+priv fn fleet_parse_bool(raw: str) -> bool {
+    let t = ascii_lower(fleet_unquote(raw))
+    t == "true" || t == "1" || t == "yes"
+}
+
+/// Parses declarative `<config_dir>/fleet.toml` with `[[hosts]]` entries and `[groups]` mappings.
+pub fn parse_fleet_toml(text: str, home_dir: str) -> FleetConfig {
+    let hosts: Vec<FleetHostConfig> = Vec.new()
+    let groups: Vec<FleetGroupConfig> = Vec.new()
+    let section = ""
+    let has_host = false
+    let cur = FleetHostConfig { name: "", addr: "" }
+
+    let lines = text.lines()
+    for raw_line in lines {
+        let line = fleet_strip_comment(raw_line)
+        if line.is_empty() {
+            continue
+        }
+        if line == "[[hosts]]" || line == "[[host]]" {
+            if has_host && !cur.name.is_empty() {
+                hosts.push(move cur)
+            }
+            cur = FleetHostConfig { name: "", addr: "" }
+            has_host = true
+            section = "host"
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") && line.len() > 2 {
+            if has_host && !cur.name.is_empty() {
+                hosts.push(move cur)
+                cur = FleetHostConfig { name: "", addr: "" }
+                has_host = false
+            }
+            let sec = ascii_lower(line[1..(line.len() - 1)].trim())
+            if sec == "groups" {
+                section = "groups"
+            } else if sec.starts_with("hosts.") && sec.len() > 6 {
+                let alias = fleet_unquote(sec[6..sec.len()].trim())
+                cur = FleetHostConfig { name: alias, addr: "" }
+                has_host = true
+                section = "host"
+            } else {
+                section = sec
+            }
+            continue
+        }
+
+        let eq_res: Result<u64, std.NotFound> = try { line.find("=")? }
+        let .Ok(pos) = eq_res else { continue }
+        let k = ascii_lower(line[0..pos].trim())
+        let vraw = line[(pos + 1)..line.len()].trim()
+
+        if section == "host" && has_host {
+            if k == "name" || k == "alias" {
+                cur.name = fleet_unquote(vraw)
+            } else if k == "addr" {
+                cur.addr = fleet_unquote(vraw)
+            } else if k == "key" || k == "identity_file" {
+                cur.key = expand_tilde_with_home(fleet_unquote(vraw), home_dir)
+            } else if k == "tags" {
+                cur.tags = fleet_parse_str_array(vraw)
+            } else if k == "max_jobs" {
+                let mj = fleet_parse_u64(vraw, 4)
+                cur.max_jobs = if mj == 0 { 1u32 } else { std.num.min(mj, 1024u64).to_u32() }
+            } else if k == "allow_sudo" {
+                cur.allow_sudo = fleet_parse_bool(vraw)
+            } else if k == "ssh_fallback" || k == "fallback_ssh" {
+                cur.ssh_fallback = fleet_parse_bool(vraw)
+            } else if k == "user" {
+                cur.user = fleet_unquote(vraw)
+            } else if k == "hostname" {
+                cur.hostname = fleet_unquote(vraw)
+            } else if k == "port" || k == "ssh_port" {
+                let p = fleet_parse_u64(vraw, 22)
+                if p > 0 && p <= 65535 {
+                    cur.ssh_port = p.to_u16()
+                }
+            }
+        } else if section == "groups" {
+            let members = fleet_parse_str_array(vraw)
+            if !k.is_empty() {
+                groups.push(FleetGroupConfig { name: k, members })
+            }
+        }
+    }
+
+    if has_host && !cur.name.is_empty() {
+        hosts.push(move cur)
+    }
+    FleetConfig { hosts, groups }
+}
+
+/// Loads fleet configuration from `<config_dir>/fleet.toml` (falling back/merging `hosts.toml`)
+/// without reading process environment variables (100% safe inside parallel worker threads).
+pub fn load_fleet_config_with_home(config_dir: str, home_dir: str) -> FleetConfig needs { std.sys.Fs } {
+    let eff_dir = if !config_dir.trim().is_empty() {
+        config_dir.trim()
+    } else if !home_dir.is_empty() {
+        std.path.join(home_dir, ".config/bssh")
+    } else {
+        "/tmp/bssh-config"
+    }
+    let fleet_path = std.path.join(eff_dir, "fleet.toml")
+    let hosts_path = std.path.join(eff_dir, "hosts.toml")
+    let hosts: Vec<FleetHostConfig> = Vec.new()
+    let groups: Vec<FleetGroupConfig> = Vec.new()
+    let seen: Set<str> = Set.new()
+
+    let fleet_exists = try { std.sys.Fs.exists(fleet_path)? } catch { std.sys.IoError { .. } => false }
+    if fleet_exists {
+        let txt_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(fleet_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if txt_opt is .Some(txt) {
+            let parsed = parse_fleet_toml(txt, home_dir)
+            for h in move parsed.hosts {
+                if !seen.contains(h.name) {
+                    seen.insert(h.name.clone())
+                    hosts.push(move h)
+                }
+            }
+            for g in move parsed.groups {
+                groups.push(move g)
+            }
+        }
+    }
+
+    // Merge any additional hosts from hosts.toml
+    let legacy_exists = try { std.sys.Fs.exists(hosts_path)? } catch { std.sys.IoError { .. } => false }
+    if legacy_exists {
+        let txt_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(hosts_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if txt_opt is .Some(txt) {
+            let parsed = parse_hosts_toml(txt, home_dir)
+            for h in move parsed {
+                if !seen.contains(h.alias) {
+                    seen.insert(h.alias.clone())
+                    hosts.push(FleetHostConfig {
+                        name: h.alias,
+                        addr: h.addr,
+                        key: h.key,
+                        tags: Vec.new(),
+                        max_jobs: 4u32,
+                        allow_sudo: false,
+                        ssh_fallback: h.fallback_ssh,
+                        user: h.user,
+                        hostname: h.hostname,
+                        ssh_port: h.ssh_port,
+                    })
+                }
+            }
+        }
+    }
+
+    FleetConfig { hosts, groups }
+}
+
+/// Loads fleet configuration from `<config_dir>/fleet.toml` (falling back/merging `hosts.toml`).
+pub fn load_fleet_config(config_dir_override: str) -> FleetConfig needs { std.sys.Env, std.sys.Fs } {
+    let paths = resolve_bssh_paths_for(config_dir_override)
+    let home = std.sys.Env.var("HOME") ?? ""
+    load_fleet_config_with_home(paths.config_dir, home)
+}
+
+pub fn find_fleet_host(fleet: FleetConfig, name: str) -> Option<FleetHostConfig> {
+    for h in fleet.hosts {
+        if h.name == name {
+            return .Some(FleetHostConfig {
+                name: h.name.clone(),
+                addr: h.addr.clone(),
+                key: h.key.clone(),
+                tags: h.tags.clone(),
+                max_jobs: h.max_jobs,
+                allow_sudo: h.allow_sudo,
+                ssh_fallback: h.ssh_fallback,
+                user: h.user.clone(),
+                hostname: h.hostname.clone(),
+                ssh_port: h.ssh_port,
+            })
+        }
+    }
+    .None
+}
+
+priv fn host_has_tag(h: FleetHostConfig, tag: str) -> bool {
+    for t in h.tags {
+        if ascii_eq_ci(t, tag) {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolves `@group` (or `group`) against explicit `[groups]` first, then tag match, then `all`.
+pub fn resolve_fleet_group(fleet: FleetConfig, group_spec: str) -> Vec<FleetHostConfig> {
+    let raw = group_spec.trim()
+    let gname = if raw.starts_with("@") && raw.len() > 1 {
+        raw[1..raw.len()].clone()
+    } else {
+        raw
+    }
+    let out: Vec<FleetHostConfig> = Vec.new()
+    let seen: Set<str> = Set.new()
+
+    // 1. Explicit [groups] table entry
+    for g in fleet.groups {
+        if ascii_eq_ci(g.name, gname) {
+            for m in g.members {
+                if !seen.contains(m) {
+                    if find_fleet_host(fleet, m) is .Some(h) {
+                        seen.insert(m.clone())
+                        out.push(move h)
+                    }
+                }
+            }
+            return out
+        }
+    }
+
+    // 2. `@all` matches all configured hosts
+    if ascii_eq_ci(gname, "all") {
+        for h in fleet.hosts {
+            if !seen.contains(h.name) {
+                seen.insert(h.name.clone())
+                out.push(FleetHostConfig {
+                    name: h.name.clone(),
+                    addr: h.addr.clone(),
+                    key: h.key.clone(),
+                    tags: h.tags.clone(),
+                    max_jobs: h.max_jobs,
+                    allow_sudo: h.allow_sudo,
+                    ssh_fallback: h.ssh_fallback,
+                    user: h.user.clone(),
+                    hostname: h.hostname.clone(),
+                    ssh_port: h.ssh_port,
+                })
+            }
+        }
+        return out
+    }
+
+    // 3. Tag-based implicit group match
+    for h in fleet.hosts {
+        if host_has_tag(h, gname) && !seen.contains(h.name) {
+            seen.insert(h.name.clone())
+            out.push(FleetHostConfig {
+                name: h.name.clone(),
+                addr: h.addr.clone(),
+                key: h.key.clone(),
+                tags: h.tags.clone(),
+                max_jobs: h.max_jobs,
+                allow_sudo: h.allow_sudo,
+                ssh_fallback: h.ssh_fallback,
+                user: h.user.clone(),
+                hostname: h.hostname.clone(),
+                ssh_port: h.ssh_port,
+            })
+        }
+    }
+    out
+}
+
+// --- Native Sub-Millisecond OS Telemetry (`FT_SYSINFO_REQ` / `FT_SYSINFO_RESP`) ---
+
+/// Collects real OS CPU/RAM/disk/os/arch/uptime metrics natively in `<0.1 ms` with ZERO shell spawns!
+pub fn collect_local_sysinfo(
+    host_name: str,
+    active_ptys: u32,
+    active_jobs: u32,
+    max_jobs: u32,
+    allow_sudo: bool,
+    started_ns: u64,
+) -> SysInfo needs { PtyShim } {
+    let load1_x100: u32 = 0u32
+    let load5_x100: u32 = 0u32
+    let cpu_cores: u32 = 1u32
+    let cpu_pct_x10: u32 = 0u32
+    let mem_total_mb: u64 = 0u64
+    let mem_free_mb: u64 = 0u64
+    let disk_free_gb: u64 = 0u64
+    let os_id: u32 = 0u32
+    let arch_id: u32 = 0u32
+
+    let _ = PtyShim.sysinfo(
+        mut load1_x100,
+        mut load5_x100,
+        mut cpu_cores,
+        mut cpu_pct_x10,
+        mut mem_total_mb,
+        mut mem_free_mb,
+        mut disk_free_gb,
+        mut os_id,
+        mut arch_id,
+    )
+
+    let os_str = if os_id == 1u32 {
+        "macos"
+    } else if os_id == 2u32 {
+        "linux"
+    } else {
+        "unix"
+    }
+    let arch_str = if arch_id == 1u32 {
+        "arm64"
+    } else if arch_id == 2u32 {
+        "x86_64"
+    } else {
+        "unknown"
+    }
+    let now = std.perf.now_ns()
+    let uptime_s = if now >= started_ns { (now - started_ns) / 1_000_000_000u64 } else { 0u64 }
+
+    SysInfo {
+        host_name: host_name.clone(),
+        os: os_str,
+        arch: arch_str,
+        cpu_cores,
+        cpu_pct_x10,
+        load1_x100,
+        load5_x100,
+        mem_total_mb,
+        mem_free_mb,
+        disk_free_gb,
+        active_ptys,
+        active_jobs,
+        max_jobs,
+        uptime_s,
+        allow_sudo,
+    }
+}
+
+pub fn encode_sysinfo(info: SysInfo) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(96)
+    push_lp_str(mut b, info.host_name)
+    push_lp_str(mut b, info.os)
+    push_lp_str(mut b, info.arch)
+    b.push_u32_be(info.cpu_cores)
+    b.push_u32_be(info.cpu_pct_x10)
+    b.push_u32_be(info.load1_x100)
+    b.push_u32_be(info.load5_x100)
+    b.push_u64_be(info.mem_total_mb)
+    b.push_u64_be(info.mem_free_mb)
+    b.push_u64_be(info.disk_free_gb)
+    b.push_u32_be(info.active_ptys)
+    b.push_u32_be(info.active_jobs)
+    b.push_u32_be(info.max_jobs)
+    b.push_u64_be(info.uptime_s)
+    b.push_byte(if info.allow_sudo { 1u8 } else { 0u8 })
+    b.into_vec()
+}
+
+pub fn decode_sysinfo(data: [u8]) -> SysInfo fails { BsshError } {
+    let pos: u64 = 0
+    let host_name = read_lp_str(data, mut pos)?
+    let os = read_lp_str(data, mut pos)?
+    let arch = read_lp_str(data, mut pos)?
+    let cpu_cores = read_u32_at(data, mut pos)?
+    let cpu_pct_x10 = read_u32_at(data, mut pos)?
+    let load1_x100 = read_u32_at(data, mut pos)?
+    let load5_x100 = read_u32_at(data, mut pos)?
+    let mem_total_mb = read_u64_at(data, mut pos)?
+    let mem_free_mb = read_u64_at(data, mut pos)?
+    let disk_free_gb = read_u64_at(data, mut pos)?
+    let active_ptys = read_u32_at(data, mut pos)?
+    let active_jobs = read_u32_at(data, mut pos)?
+    let max_jobs = read_u32_at(data, mut pos)?
+    let uptime_s = read_u64_at(data, mut pos)?
+    let allow_sudo = read_u8_at(data, mut pos)? != 0u8
+    SysInfo {
+        host_name,
+        os,
+        arch,
+        cpu_cores,
+        cpu_pct_x10,
+        load1_x100,
+        load5_x100,
+        mem_total_mb,
+        mem_free_mb,
+        disk_free_gb,
+        active_ptys,
+        active_jobs,
+        max_jobs,
+        uptime_s,
+        allow_sudo,
+    }
+}
+
+pub fn ClientConn.query_sysinfo(mut c: ClientConn) -> (SysInfo, u64) needs { std.sys.Net } fails { BsshError } {
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    let t0 = std.perf.now_ns()
+    write_encrypted_frame(c.fd, mut c.tx, FT_SYSINFO_REQ, 0u16, sid, "")?
+    let resp = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+    let rtt_us = (std.perf.now_ns() - t0) / 1000u64
+    if resp.frame_type != FT_SYSINFO_RESP {
+        fail BsshError.Proto { msg: "unexpected sysinfo response frame ${resp.frame_type}" }
+    }
+    let info = decode_sysinfo(resp.payload)?
+    (info, rtt_us)
+}
+
+pub fn query_host_sysinfo(
+    addr_str: str,
+    key_path: str,
+) -> (SysInfo, u64) needs { std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    let kp = load_ed25519_keypair(key_path)?
+    let conn = ClientConn.connect(addr_str, kp)?
+    let res: Result<(SysInfo, u64), BsshError> = try { conn.query_sysinfo()? }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(pair) => pair,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn probe_fleet_node_telemetry(
+    h: FleetHostConfig,
+    default_key: str,
+) -> FleetNodeTelemetry needs { std.sys.Net, std.sys.Random, std.sys.Fs } {
+    let eff_key = if !h.key.is_empty() { h.key.clone() } else { default_key.clone() }
+    if h.addr.is_empty() || h.ssh_fallback {
+        return FleetNodeTelemetry {
+            name: h.name.clone(),
+            addr: if !h.addr.is_empty() { h.addr.clone() } else { "${h.hostname}:${h.ssh_port}" },
+            tags: h.tags.clone(),
+            reachable: false,
+            rtt_us: 0,
+            os: "ssh",
+            arch: "",
+            cpu_cores: 0u32,
+            cpu_pct_x10: 0u32,
+            load1_x100: 0u32,
+            mem_total_mb: 0,
+            mem_free_mb: 0,
+            disk_free_gb: 0,
+            active_ptys: 0u32,
+            active_jobs: 0u32,
+            max_jobs: h.max_jobs,
+            uptime_s: 0,
+            allow_sudo: h.allow_sudo,
+            err_msg: "ssh-only host (no bssh daemon addr)",
+        }
+    }
+    let res: Result<(SysInfo, u64), BsshError> = try {
+        query_host_sysinfo(h.addr, eff_key)?
+    }
+    match res {
+        .Ok(pair) => {
+            let info = pair.0
+            let rtt_us = pair.1
+            // Respect the stricter max_jobs between daemon and fleet config
+            let eff_max = if h.max_jobs > 0u32 && info.max_jobs > 0u32 {
+                std.num.min(h.max_jobs.to_u64(), info.max_jobs.to_u64()).to_u32()
+            } else if info.max_jobs > 0u32 {
+                info.max_jobs
+            } else {
+                h.max_jobs
+            }
+            FleetNodeTelemetry {
+                name: h.name.clone(),
+                addr: h.addr.clone(),
+                tags: h.tags.clone(),
+                reachable: true,
+                rtt_us,
+                os: info.os,
+                arch: info.arch,
+                cpu_cores: info.cpu_cores,
+                cpu_pct_x10: info.cpu_pct_x10,
+                load1_x100: info.load1_x100,
+                mem_total_mb: info.mem_total_mb,
+                mem_free_mb: info.mem_free_mb,
+                disk_free_gb: info.disk_free_gb,
+                active_ptys: info.active_ptys,
+                active_jobs: info.active_jobs,
+                max_jobs: eff_max,
+                uptime_s: info.uptime_s,
+                allow_sudo: info.allow_sudo,
+                err_msg: "",
+            }
+        }
+        .Err(e) => FleetNodeTelemetry {
+            name: h.name.clone(),
+            addr: h.addr.clone(),
+            tags: h.tags.clone(),
+            reachable: false,
+            rtt_us: 0,
+            os: "",
+            arch: "",
+            cpu_cores: 0u32,
+            cpu_pct_x10: 0u32,
+            load1_x100: 0u32,
+            mem_total_mb: 0,
+            mem_free_mb: 0,
+            disk_free_gb: 0,
+            active_ptys: 0u32,
+            active_jobs: 0u32,
+            max_jobs: h.max_jobs,
+            uptime_s: 0,
+            allow_sudo: h.allow_sudo,
+            err_msg: "$e",
+        },
+    }
+}
+
+/// Probes live sub-millisecond `SYSINFO` telemetry across `hosts` in parallel using `PoolTasks`.
+pub fn probe_fleet_telemetry(
+    hosts: [FleetHostConfig],
+    default_key: str,
+) -> Vec<FleetNodeTelemetry> needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    let n = hosts.len()
+    let out: Vec<FleetNodeTelemetry> = Vec.with_capacity(n)
+    if n == 0 {
+        return out
+    }
+    scope {
+        let tasks: Vec<std.tasks.Task<FleetNodeTelemetry, std.tasks.NoError>> = Vec.with_capacity(n)
+        for idx in 0..n {
+            let t = fork {
+                probe_fleet_node_telemetry(hosts[idx], default_key)
+            }
+            tasks.push(move t)
+        }
+        for t in move tasks {
+            out.push(std.tasks.Task.join_ok(move t))
+        }
+    }
+    out
+}
+
+// --- Parallel `@group` Fan-Out (`bssh exec @group`, `bssh run @group`, `bssh update @group`) ---
+
+priv fn exec_on_one_group_host(
+    h: FleetHostConfig,
+    default_key: str,
+    argv: Vec<str>,
+    cwd: str,
+    timeout_ms: u64,
+    filter: bool,
+) -> GroupHostExecResult needs { std.sys.Net, std.sys.Random, std.sys.Fs } {
+    let t0 = std.perf.now_ns()
+    let eff_key = if !h.key.is_empty() { h.key.clone() } else { default_key.clone() }
+    if h.ssh_fallback || h.addr.is_empty() {
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        return GroupHostExecResult {
+            host: h.name.clone(),
+            addr: h.addr.clone(),
+            ok: false,
+            exit_code: 1u8,
+            timed_out: false,
+            filtered: false,
+            stdout: "",
+            stderr: "",
+            bytes_raw: 0,
+            bytes_wire: 0,
+            bytes_saved_pct: 0.0,
+            elapsed_ms,
+            err_msg: "ssh-only host requires direct bssh exec --fallback-ssh",
+        }
+    }
+
+    let kp_res: Result<Ed25519Keypair, BsshError> = try { load_ed25519_keypair(eff_key)? }
+    let .Ok(kp) = kp_res else {
+        let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        let emsg = match kp_res { .Err(e) => "$e", .Ok(_) => "" }
+        return GroupHostExecResult {
+            host: h.name.clone(),
+            addr: h.addr.clone(),
+            ok: false,
+            exit_code: 1u8,
+            timed_out: false,
+            filtered: filter,
+            stdout: "",
+            stderr: "",
+            bytes_raw: 0,
+            bytes_wire: 0,
+            bytes_saved_pct: 0.0,
+            elapsed_ms,
+            err_msg: emsg,
+        }
+    }
+    let conn_res: Result<ClientConn, BsshError> = try { ClientConn.connect(h.addr, kp)? }
+    let conn = match move conn_res {
+        .Ok(c) => move c,
+        .Err(e) => {
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            return GroupHostExecResult {
+                host: h.name.clone(),
+                addr: h.addr.clone(),
+                ok: false,
+                exit_code: 1u8,
+                timed_out: false,
+                filtered: filter,
+                stdout: "",
+                stderr: "",
+                bytes_raw: 0,
+                bytes_wire: 0,
+                bytes_saved_pct: 0.0,
+                elapsed_ms,
+                err_msg: "$e",
+            }
+        }
+    }
+
+    let out_res: Result<GroupHostExecResult, BsshError> = if filter {
+        try {
+            let (out_v, err_v, ex) = conn.exec_filtered_capture(FilteredExecReq {
+                cwd: cwd.clone(),
+                timeout_ms,
+                save_raw_log: true,
+                argv: argv.clone(),
+            })?
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            GroupHostExecResult {
+                host: h.name.clone(),
+                addr: h.addr.clone(),
+                ok: ex.code == 0u8 && !ex.timed_out,
+                exit_code: ex.code,
+                timed_out: ex.timed_out,
+                filtered: true,
+                stdout: redact_secrets_in_text(std.text.from_utf8_lossy(out_v)),
+                stderr: redact_secrets_in_text(std.text.from_utf8_lossy(err_v)),
+                bytes_raw: ex.bytes_raw,
+                bytes_wire: ex.bytes_wire,
+                bytes_saved_pct: compute_saved_pct(ex.bytes_raw, ex.bytes_wire),
+                elapsed_ms,
+                err_msg: ex.err_msg,
+            }
+        }
+    } else {
+        try {
+            let er = conn.exec_direct_capture(ExecReq {
+                cwd: cwd.clone(),
+                timeout_ms,
+                argv: argv.clone(),
+            })?
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            let wn = er.stdout.len() + er.stderr.len()
+            GroupHostExecResult {
+                host: h.name.clone(),
+                addr: h.addr.clone(),
+                ok: er.exit_code == 0u8 && !er.timed_out,
+                exit_code: er.exit_code,
+                timed_out: er.timed_out,
+                filtered: false,
+                stdout: redact_secrets_in_text(std.text.from_utf8_lossy(er.stdout)),
+                stderr: redact_secrets_in_text(std.text.from_utf8_lossy(er.stderr)),
+                bytes_raw: wn,
+                bytes_wire: wn,
+                bytes_saved_pct: 0.0,
+                elapsed_ms,
+                err_msg: er.err_msg,
+            }
+        }
+    }
+    ClientConn.close(move conn)
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    match out_res {
+        .Ok(r) => r,
+        .Err(e) => GroupHostExecResult {
+            host: h.name.clone(),
+            addr: h.addr.clone(),
+            ok: false,
+            exit_code: 1u8,
+            timed_out: false,
+            filtered: filter,
+            stdout: "",
+            stderr: "",
+            bytes_raw: 0,
+            bytes_wire: 0,
+            bytes_saved_pct: 0.0,
+            elapsed_ms,
+            err_msg: "$e",
+        },
+    }
+}
+
+/// Runs a command concurrently across every host in `@group` via `PoolTasks`.
+pub fn run_group_exec(
+    config_dir_override: str,
+    group_spec: str,
+    argv: Vec<str>,
+    cwd: str,
+    timeout_ms: u64,
+    filter: bool,
+    key_override: str,
+) -> GroupExecReport needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    check_killswitch()?
+    let t0 = std.perf.now_ns()
+    let paths = resolve_bssh_paths_for(config_dir_override)
+    let fleet = load_fleet_config(config_dir_override)
+    let members = resolve_fleet_group(fleet, group_spec)
+    if members.is_empty() {
+        fail BsshError.Config { msg: "no hosts found in fleet group '$group_spec' (check ${paths.config_dir}/fleet.toml)" }
+    }
+    let def_key = if !key_override.is_empty() { key_override } else { paths.key_path }
+    let n = members.len()
+    let results: Vec<GroupHostExecResult> = Vec.with_capacity(n)
+    scope {
+        let tasks: Vec<std.tasks.Task<GroupHostExecResult, std.tasks.NoError>> = Vec.with_capacity(n)
+        for idx in 0..n {
+            let t = fork {
+                exec_on_one_group_host(members[idx], def_key, argv, cwd, timeout_ms, filter)
+            }
+            tasks.push(move t)
+        }
+        for t in move tasks {
+            results.push(std.tasks.Task.join_ok(move t))
+        }
+    }
+    let succeeded: u64 = 0
+    let failed: u64 = 0
+    for r in results {
+        if r.ok {
+            succeeded = succeeded + 1
+        } else {
+            failed = failed + 1
+        }
+    }
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    GroupExecReport {
+        ok: failed == 0,
+        group: group_spec.clone(),
+        total: results.len(),
+        succeeded,
+        failed,
+        elapsed_ms,
+        results,
+    }
+}
+
+/// Runs parallel safe package/OS update (or `--dry-run` plan) across all hosts in `@group`.
+pub fn run_group_update(
+    config_dir_override: str,
+    group_spec: str,
+    dry_run: bool,
+    key_override: str,
+) -> GroupExecReport needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    let sh_cmd = if dry_run {
+        r#"os=$(uname -s); if [ "$os" = "Darwin" ]; then echo "[dry-run] macOS: brew update && brew outdated"; elif command -v apt-get >/dev/null 2>&1; then echo "[dry-run] Linux/apt: apt-get update && apt-get -s upgrade"; elif command -v dnf >/dev/null 2>&1; then echo "[dry-run] Linux/dnf: dnf check-update"; else echo "[dry-run] $os: no supported package manager detected"; fi"#
+    } else {
+        r#"os=$(uname -s); if [ "$os" = "Darwin" ]; then brew update && brew upgrade; elif command -v apt-get >/dev/null 2>&1; then apt-get update && apt-get -y upgrade; elif command -v dnf >/dev/null 2>&1; then dnf -y upgrade; else echo "$os: no supported package manager detected"; exit 1; fi"#
+    }
+    run_group_exec(config_dir_override, group_spec, ["/bin/sh", "-c", sh_cmd], "", 120_000, true, key_override)?
+}

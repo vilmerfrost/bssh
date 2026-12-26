@@ -2029,7 +2029,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
 
     let stop_flag = Atomic.new(false)
     let conn_count = Atomic.new(0u64)
-    let checks: Vec<TortureCheckItem> = Vec.with_capacity(16)
+    let checks: Vec<TortureCheckItem> = Vec.with_capacity(22)
     let passed: u64 = 0
 
     // Transfer linear listeners cleanly into the daemon fork via one-shot channels
@@ -2265,6 +2265,90 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
                 checks.push(TortureCheckItem { name: "service_manifests_doctor_and_zero_arg_mcp", passed: true, detail, elapsed_ms: d16 })
             }
             .Err(e) => checks.push(TortureCheckItem { name: "service_manifests_doctor_and_zero_arg_mcp", passed: false, detail: "$e", elapsed_ms: d16 }),
+        }
+
+        // Check 17 (Slice 4)
+        let t17 = std.perf.now_ns()
+        let r17: Result<str, BsshError> = try {
+            check_17_fleet_groups_and_live_telemetry(root, key_path, kp, auth_keys)?
+        }
+        let d17 = (std.perf.now_ns() - t17) / 1_000_000u64
+        match r17 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "fleet_groups_and_live_telemetry", passed: true, detail, elapsed_ms: d17 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "fleet_groups_and_live_telemetry", passed: false, detail: "$e", elapsed_ms: d17 }),
+        }
+
+        // Check 18 (Slice 4)
+        let t18 = std.perf.now_ns()
+        let r18: Result<str, BsshError> = try {
+            check_18_auto_pick_broker_and_job_cancel(root, key_path, auth_keys)?
+        }
+        let d18 = (std.perf.now_ns() - t18) / 1_000_000u64
+        match r18 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "auto_pick_broker_and_job_cancel", passed: true, detail, elapsed_ms: d18 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "auto_pick_broker_and_job_cancel", passed: false, detail: "$e", elapsed_ms: d18 }),
+        }
+
+        // Check 19 (Slice 4)
+        let t19 = std.perf.now_ns()
+        let r19: Result<str, BsshError> = try {
+            check_19_per_lane_isolated_workspaces(addr_str, kp, root)?
+        }
+        let d19 = (std.perf.now_ns() - t19) / 1_000_000u64
+        match r19 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "per_lane_isolated_workspaces", passed: true, detail, elapsed_ms: d19 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "per_lane_isolated_workspaces", passed: false, detail: "$e", elapsed_ms: d19 }),
+        }
+
+        // Check 20 (Slice 4)
+        let t20 = std.perf.now_ns()
+        let r20: Result<str, BsshError> = try {
+            check_20_sudo_policy_guard_enforcement(addr_str, key_path, auth_keys)?
+        }
+        let d20 = (std.perf.now_ns() - t20) / 1_000_000u64
+        match r20 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "sudo_policy_guard_enforcement", passed: true, detail, elapsed_ms: d20 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "sudo_policy_guard_enforcement", passed: false, detail: "$e", elapsed_ms: d20 }),
+        }
+
+        // Check 21 (Slice 4)
+        let t21 = std.perf.now_ns()
+        let r21: Result<str, BsshError> = try {
+            check_21_federated_hub_ws_switch_and_clipboard(root, key_path, auth_keys)?
+        }
+        let d21 = (std.perf.now_ns() - t21) / 1_000_000u64
+        match r21 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "federated_hub_ws_switch_and_clipboard", passed: true, detail, elapsed_ms: d21 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "federated_hub_ws_switch_and_clipboard", passed: false, detail: "$e", elapsed_ms: d21 }),
+        }
+
+        // Check 22 (Slice 4)
+        let t22 = std.perf.now_ns()
+        let r22: Result<str, BsshError> = try {
+            check_22_encrypted_port_tunnel_roundtrip(addr_str, key_path)?
+        }
+        let d22 = (std.perf.now_ns() - t22) / 1_000_000u64
+        match r22 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "encrypted_port_tunnel_roundtrip", passed: true, detail, elapsed_ms: d22 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "encrypted_port_tunnel_roundtrip", passed: false, detail: "$e", elapsed_ms: d22 }),
         }
 
         stop_flag.store(true, std.sync.Ordering.Release)

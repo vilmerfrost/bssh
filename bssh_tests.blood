@@ -719,11 +719,87 @@ test "hosts_toml_parser_completions_and_signed_pair_tokens" {
     assert !verify_signed_pair_token("wrong-secret", ptok)
 }
 
+test "fleet_toml_groups_sysinfo_codec_and_scoring" {
+    let toml = "# fleet mesh\n[[hosts]]\nname = \"home-pc\"\naddr = \"127.0.0.1:7723\"\nkey = \"~/keys/home\"\ntags = [\"linux\", \"gpu\"]\nmax_jobs = 8\nallow_sudo = false\n\n[[hosts]]\nname = \"vps-1\"\naddr = \"127.0.0.1:7724\"\ntags = [\"linux\", \"vps\"]\nmax_jobs = 4\n\n[groups]\nvps = [\"vps-1\"]\nlinux = [\"home-pc\", \"vps-1\"]\n"
+    let cfg = parse_fleet_toml(toml, "/home/demo")
+    assert cfg.hosts.len() == 2
+    assert cfg.hosts[0].name == "home-pc"
+    assert cfg.hosts[0].key == "/home/demo/keys/home"
+    assert cfg.hosts[0].max_jobs == 8u32
+    assert resolve_fleet_group(cfg, "@linux").len() == 2
+    assert resolve_fleet_group(cfg, "@vps").len() == 1
+    assert resolve_fleet_group(cfg, "gpu").len() == 1
+
+    let info = SysInfo {
+        host_name: "node-x",
+        os: "linux",
+        arch: "x86_64",
+        cpu_cores: 16u32,
+        cpu_pct_x10: 125u32,
+        load1_x100: 200u32,
+        load5_x100: 150u32,
+        mem_total_mb: 32768,
+        mem_free_mb: 24000,
+        disk_free_gb: 500,
+        active_ptys: 2u32,
+        active_jobs: 1u32,
+        max_jobs: 8u32,
+        uptime_s: 3600,
+        allow_sudo: false,
+    }
+    let dec = decode_sysinfo(encode_sysinfo(info))?
+    assert dec.host_name == "node-x"
+    assert dec.cpu_cores == 16u32
+    assert dec.mem_free_mb == 24000
+    assert dec.max_jobs == 8u32
+
+    // Scoring rejects saturated hosts & favors idle high-headroom low-RTT hosts
+    let busy = FleetNodeTelemetry {
+        name: "busy", addr: "127.0.0.1:1", tags: Vec.new(), reachable: true, rtt_us: 200,
+        os: "linux", arch: "x86_64", cpu_cores: 8u32, cpu_pct_x10: 800u32, load1_x100: 600u32,
+        mem_total_mb: 16384, mem_free_mb: 8000, disk_free_gb: 100, active_ptys: 0u32,
+        active_jobs: 4u32, max_jobs: 4u32, uptime_s: 10, allow_sudo: false, err_msg: "",
+    }
+    let idle = FleetNodeTelemetry {
+        name: "idle", addr: "127.0.0.1:2", tags: Vec.new(), reachable: true, rtt_us: 300,
+        os: "linux", arch: "x86_64", cpu_cores: 8u32, cpu_pct_x10: 50u32, load1_x100: 40u32,
+        mem_total_mb: 16384, mem_free_mb: 12000, disk_free_gb: 100, active_ptys: 0u32,
+        active_jobs: 0u32, max_jobs: 4u32, uptime_s: 10, allow_sudo: false, err_msg: "",
+    }
+    assert !score_host_candidate(busy, 0).eligible
+    let s_idle = score_host_candidate(idle, 4096)
+    assert s_idle.eligible
+    assert !score_host_candidate(idle, 32768).eligible
+}
+
+test "sudo_policy_lane_validation_and_clipboard_hygiene" {
+    // Lane validation
+    validate_lane_name("lane-1_test")?
+    assert (try { validate_lane_name("../escape")? }) is .Err(_)
+    assert (try { validate_lane_name("a/b")? }) is .Err(_)
+    assert (try { validate_lane_name("")? }) is .Err(_)
+
+    // Sudo policy checks
+    let good = SudoReq { role: "root", cwd: "", timeout_ms: 5000, dry_run: true, argv: ["/usr/bin/id"], stdin_secret: Vec.new() }
+    assert validate_sudo_policy(false, good) is .Err(_)
+    assert validate_sudo_policy(true, good) is .Ok(_)
+    let worker = SudoReq { role: "worker", cwd: "", timeout_ms: 5000, dry_run: true, argv: ["/usr/bin/id"], stdin_secret: Vec.new() }
+    assert validate_sudo_policy(true, worker) is .Err(_)
+    let sh_wrap = SudoReq { role: "root", cwd: "", timeout_ms: 5000, dry_run: true, argv: ["/bin/sh", "-c", "id"], stdin_secret: Vec.new() }
+    assert validate_sudo_policy(true, sh_wrap) is .Err(_)
+    let chained = SudoReq { role: "root", cwd: "", timeout_ms: 5000, dry_run: true, argv: ["/bin/echo", "a; b"], stdin_secret: Vec.new() }
+    assert validate_sudo_policy(true, chained) is .Err(_)
+
+    // Clipboard hygiene
+    assert validate_clipboard_text("hello fleet clip") is .Ok(_)
+    assert validate_clipboard_text("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----") is .Err(_)
+}
+
 test "full_torture_suite_passes_100_percent" {
     provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
         let rep = run_torture_suite()?
         assert rep.ok
-        assert rep.passed == 16
-        assert rep.total == 16
+        assert rep.passed == 22
+        assert rep.total == 22
     }
 }

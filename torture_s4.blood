@@ -1,0 +1,976 @@
+namespace bssh
+
+// --- Slice 4 Multi-Daemon Loopback Torture Checks (#17 - #22) ---
+
+priv fn bind_loopback_ephemeral() -> (std.os.Fd, u16) needs { std.sys.Net } fails { BsshError } {
+    let fd = try {
+        std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 },
+        )?
+    } catch {
+        e => fail io_err(e)
+    }
+    let port = try { std.sys.Net.local_port(fd)? } catch { e => {
+        std.sys.Net.close_quiet(move fd)
+        fail io_err(e)
+    } }
+    (move fd, port)
+}
+
+priv fn push_fd_ch(ch: std.sync.Channel<std.os.Fd>, move fd: std.os.Fd) needs { std.sys.Net } {
+    match ch.try_send(move fd) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+        .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+    }
+}
+
+priv fn wait_ws_contains(
+    mut ws: WsClientConn,
+    needle: str,
+    timeout_ms: u64,
+) -> (bool, str) needs { std.sys.Net, PtyShim } {
+    let acc = std.bytes.Bytes.with_capacity(1024)
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    while std.perf.now_ns() < deadline {
+        let rem_ms = std.num.max(20u64, (deadline - std.perf.now_ns()) / 1_000_000u64)
+        let fr_res: Result<Option<WsFrame>, BsshError> = try {
+            ws.read_frame_timeout(std.num.min(rem_ms, 200u64))?
+        }
+        match fr_res {
+            .Ok(.Some(fr)) => {
+                if fr.opcode == WS_OP_BINARY || fr.opcode == WS_OP_TEXT {
+                    acc.push_bytes(fr.payload)
+                    let txt = std.text.from_utf8_lossy(acc.view_of())
+                    if txt.contains(needle) {
+                        return (true, txt)
+                    }
+                }
+            }
+            .Ok(.None) => (),
+            .Err(_) => break,
+        }
+    }
+    (false, std.text.from_utf8_lossy(acc.into_vec()))
+}
+
+priv fn s4_run_daemon_quiet(
+    move fd: std.os.Fd,
+    move wopt: Option<std.os.Fd>,
+    web_token: str,
+    auth_keys: Vec<AuthorizedKey>,
+    policy: DaemonPolicy,
+    stop: Atomic<bool>,
+    cnt: Atomic<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } {
+    let _ = try {
+        serve_daemon_full(move fd, move wopt, web_token, auth_keys, 0, policy, stop, cnt)?
+        true
+    } catch {
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+    }
+}
+
+priv fn s4_sleep_ms(ms: i32) needs { PtyShim } {
+    let dummy: [i32; 1] = [-1i32]
+    let ready: [u8; 1] = [0u8]
+    let _ = PtyShim.poll_many(dummy, 0u32, ms, mut ready)
+}
+
+// === Check #17: 3-Node Fleet Registry, Sub-2ms Live Telemetry & Parallel @group Fan-Out ===
+
+pub fn check_17_fleet_groups_and_live_telemetry(
+    work_root: str,
+    key_path: str,
+    kp: Ed25519Keypair,
+    auth_keys: Vec<AuthorizedKey>,
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let cfg_dir = std.path.join(work_root, "s4_check17_cfg")
+    try { std.sys.Fs.make_dir_all(cfg_dir)? } catch { e => fail io_err(e) }
+
+    let ch_a = std.sync.Channel.new<std.os.Fd>(1)
+    defer std.sync.Channel.close_drain(move ch_a) { move fd => std.sys.Net.close_quiet(move fd) }
+    let ch_b = std.sync.Channel.new<std.os.Fd>(1)
+    defer std.sync.Channel.close_drain(move ch_b) { move fd => std.sys.Net.close_quiet(move fd) }
+    let ch_c = std.sync.Channel.new<std.os.Fd>(1)
+    defer std.sync.Channel.close_drain(move ch_c) { move fd => std.sys.Net.close_quiet(move fd) }
+
+    let (lfd_a, port_a) = bind_loopback_ephemeral()?
+    push_fd_ch(ch_a, move lfd_a)
+    let (lfd_b, port_b) = bind_loopback_ephemeral()?
+    push_fd_ch(ch_b, move lfd_b)
+    let (lfd_c, port_c) = bind_loopback_ephemeral()?
+    push_fd_ch(ch_c, move lfd_c)
+    let addr_a = "127.0.0.1:$port_a"
+    let addr_b = "127.0.0.1:$port_b"
+    let addr_c = "127.0.0.1:$port_c"
+
+    let fleet_toml = "[[hosts]]\nname = \"node-a\"\naddr = \"$addr_a\"\nkey = \"$key_path\"\ntags = [\"linux\", \"gpu\"]\nmax_jobs = 4\n\n[[hosts]]\nname = \"node-b\"\naddr = \"$addr_b\"\nkey = \"$key_path\"\ntags = [\"linux\", \"vps\"]\nmax_jobs = 4\n\n[[hosts]]\nname = \"node-c\"\naddr = \"$addr_c\"\nkey = \"$key_path\"\ntags = [\"linux\", \"vps\"]\nmax_jobs = 4\n\n[groups]\nlinux = [\"node-a\", \"node-b\", \"node-c\"]\nvps = [\"node-b\", \"node-c\"]\n"
+    write_file_atomic_mode(std.path.join(cfg_dir, "fleet.toml"), fleet_toml, 0o600u32)?
+
+    let stop = Atomic.new(false)
+    let cnt_a = Atomic.new(0u64)
+    let cnt_b = Atomic.new(0u64)
+    let cnt_c = Atomic.new(0u64)
+
+    let ak_a = auth_keys.clone()
+    let ak_b = auth_keys.clone()
+    let ak_c = auth_keys.clone()
+    let detail_res: Result<str, BsshError> = .Err(BsshError.Proto { msg: "uninitialized" })
+
+    scope {
+        let ta = fork {
+            if (try { ch_a.recv()? }) is .Ok(fd) {
+                s4_run_daemon_quiet(move fd, .None, "", ak_a, DaemonPolicy { host_name: "node-a", max_jobs: 4u32, started_ns: std.perf.now_ns() }, stop, cnt_a)
+            }
+        }
+        let tb = fork {
+            if (try { ch_b.recv()? }) is .Ok(fd) {
+                s4_run_daemon_quiet(move fd, .None, "", ak_b, DaemonPolicy { host_name: "node-b", max_jobs: 4u32, started_ns: std.perf.now_ns() }, stop, cnt_b)
+            }
+        }
+        let tc = fork {
+            if (try { ch_c.recv()? }) is .Ok(fd) {
+                s4_run_daemon_quiet(move fd, .None, "", ak_c, DaemonPolicy { host_name: "node-c", max_jobs: 4u32, started_ns: std.perf.now_ns() }, stop, cnt_c)
+            }
+        }
+
+        detail_res = try {
+            // 1. Measure warm SYSINFO telemetry latency on node-a (<2000 us target!)
+            let warm_conn = ClientConn.connect(addr_a, kp)?
+            let warm_q: Result<(SysInfo, u64), BsshError> = try {
+                let _ = warm_conn.query_sysinfo()?
+                warm_conn.query_sysinfo()?
+            }
+            ClientConn.close(move warm_conn)
+            let (info_a, warm_rtt_us) = match warm_q {
+                .Ok(p) => p,
+                .Err(e) => fail e,
+            }
+            if info_a.host_name != "node-a" || info_a.cpu_cores == 0u32 || info_a.mem_total_mb == 0 {
+                fail BsshError.Proto { msg: "invalid sysinfo fields from node-a" }
+            }
+            if warm_rtt_us >= 2000u64 {
+                fail BsshError.Proto { msg: "warm SYSINFO telemetry too slow: ${warm_rtt_us}us (expected <2000us)" }
+            }
+
+            // 2. Parallel 3-node fleet telemetry probe
+            let fleet = load_fleet_config(cfg_dir)
+            let members = resolve_fleet_group(fleet, "@linux")
+            if members.len() != 3 {
+                fail BsshError.Proto { msg: "expected 3 hosts in @linux, got ${members.len()}" }
+            }
+            let telems = probe_fleet_telemetry(members, key_path)
+            for t in telems {
+                if !t.reachable || t.cpu_cores == 0u32 || t.mem_total_mb == 0 {
+                    fail BsshError.Proto { msg: "telemetry probe failed for ${t.name}: ${t.err_msg}" }
+                }
+            }
+
+            // 3. Parallel @linux group fan-out exec + @vps update --dry-run
+            let grep = run_group_exec(cfg_dir, "@linux", ["/bin/sh", "-c", "printf 'fleet-ok'"], "", 5000, false, key_path)?
+            if !grep.ok || grep.succeeded != 3 || grep.total != 3 {
+                fail BsshError.Proto { msg: "@linux fan-out failed: ${grep.succeeded}/${grep.total}" }
+            }
+            for r in grep.results {
+                if r.stdout != "fleet-ok" {
+                    fail BsshError.Proto { msg: "unexpected stdout from ${r.host}: ${r.stdout}" }
+                }
+            }
+            let urep = run_group_update(cfg_dir, "@vps", true, key_path)?
+            if !urep.ok || urep.succeeded != 2 {
+                fail BsshError.Proto { msg: "@vps update --dry-run failed: ${urep.succeeded}/${urep.total}" }
+            }
+
+            "3 live nodes (node-a/b/c): warm SYSINFO=${warm_rtt_us}us (<2ms), os=${info_a.os}/${info_a.arch}, cores=${info_a.cpu_cores}, free_ram=${info_a.mem_free_mb}MB, @linux 3/3 + @vps dry-run 2/2 ok"
+        }
+
+        stop.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move ta)
+        std.tasks.Task.join_ok(move tb)
+        std.tasks.Task.join_ok(move tc)
+    }
+
+    match detail_res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+// === Check #18: Auto-Pick Broker Routing & Clean Process-Group Job Cancellation (0 Zombies) ===
+
+pub fn check_18_auto_pick_broker_and_job_cancel(
+    work_root: str,
+    key_path: str,
+    auth_keys: Vec<AuthorizedKey>,
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let cfg_dir = std.path.join(work_root, "s4_check18_cfg")
+    try { std.sys.Fs.make_dir_all(cfg_dir)? } catch { e => fail io_err(e) }
+    let child_pid_file = std.path.join(cfg_dir, "grandchild.pid")
+
+    let ch_a = std.sync.Channel.new<std.os.Fd>(1)
+    defer std.sync.Channel.close_drain(move ch_a) { move fd => std.sys.Net.close_quiet(move fd) }
+    let ch_b = std.sync.Channel.new<std.os.Fd>(1)
+    defer std.sync.Channel.close_drain(move ch_b) { move fd => std.sys.Net.close_quiet(move fd) }
+
+    let (lfd_a, port_a) = bind_loopback_ephemeral()?
+    push_fd_ch(ch_a, move lfd_a)
+    let (lfd_b, port_b) = bind_loopback_ephemeral()?
+    push_fd_ch(ch_b, move lfd_b)
+    let addr_a = "127.0.0.1:$port_a"
+    let addr_b = "127.0.0.1:$port_b"
+
+    let fleet_toml = "[[hosts]]\nname = \"node-a\"\naddr = \"$addr_a\"\nkey = \"$key_path\"\ntags = [\"linux\"]\nmax_jobs = 1\n\n[[hosts]]\nname = \"node-b\"\naddr = \"$addr_b\"\nkey = \"$key_path\"\ntags = [\"linux\"]\nmax_jobs = 4\n\n[groups]\nlinux = [\"node-a\", \"node-b\"]\n"
+    write_file_atomic_mode(std.path.join(cfg_dir, "fleet.toml"), fleet_toml, 0o600u32)?
+
+    let stop = Atomic.new(false)
+    let cnt_a = Atomic.new(0u64)
+    let cnt_b = Atomic.new(0u64)
+
+    let ak_a = auth_keys.clone()
+    let ak_b = auth_keys.clone()
+    let detail_res: Result<str, BsshError> = .Err(BsshError.Proto { msg: "uninitialized" })
+
+    scope {
+        let ta = fork {
+            if (try { ch_a.recv()? }) is .Ok(fd) {
+                s4_run_daemon_quiet(move fd, .None, "", ak_a, DaemonPolicy { host_name: "node-a", max_jobs: 1u32, started_ns: std.perf.now_ns() }, stop, cnt_a)
+            }
+        }
+        let tb = fork {
+            if (try { ch_b.recv()? }) is .Ok(fd) {
+                s4_run_daemon_quiet(move fd, .None, "", ak_b, DaemonPolicy { host_name: "node-b", max_jobs: 4u32, started_ns: std.perf.now_ns() }, stop, cnt_b)
+            }
+        }
+
+        detail_res = try {
+            // 1. Saturate node-a (max_jobs=1) with an async job that spawns a nested grandchild `sleep 60`
+            let runaway_cmd = "sleep 60 & echo $! > ${child_pid_file}; wait"
+            let sub_a = run_job_submit_command(
+                addr_a,
+                key_path,
+                JobSubmitReq {
+                    lane: "lane-sat",
+                    cwd: cfg_dir.clone(),
+                    timeout_ms: 30_000,
+                    filter: false,
+                    async_mode: true,
+                    argv: ["/bin/sh", "-c", runaway_cmd],
+                },
+            )?
+            if !sub_a.ok || sub_a.job.job_id.is_empty() || sub_a.job.pid <= 0 {
+                fail BsshError.Proto { msg: "failed to submit async saturation job on node-a: ${sub_a.err_msg}" }
+            }
+            let job_id = sub_a.job.job_id.clone()
+            let job_pid = sub_a.job.pid
+
+            // Wait for nested grandchild PID file to appear (max 1.5s)
+            let grandchild_pid: i32 = 0i32
+            for _ in 0..75 {
+                let exists = try { std.sys.Fs.exists(child_pid_file)? } catch { std.sys.IoError { .. } => false }
+                if exists {
+                    let txt_opt: Option<str> = try {
+                        .Some(std.sys.Fs.read_text(child_pid_file)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                        std.Malformed { .. } => .None,
+                    }
+                    if txt_opt is .Some(t) && !t.trim().is_empty() {
+                        let p_opt: Option<u64> = try {
+                            .Some(std.num.parse_u64(t.trim())?)
+                        } catch {
+                            std.Malformed { .. } => .None,
+                            std.Overflow { .. } => .None,
+                        }
+                        if p_opt is .Some(p) && p > 0 {
+                            grandchild_pid = p.to_i32()
+                            break
+                        }
+                    }
+                }
+                s4_sleep_ms(20)
+            }
+            if grandchild_pid <= 0 {
+                fail BsshError.Proto { msg: "nested grandchild sleep PID did not appear" }
+            }
+
+            // 2. Verify node-a rejects a 2nd concurrent job (enforcing max_jobs=1 cap!)
+            let sub_reject = run_job_submit_command(
+                addr_a,
+                key_path,
+                JobSubmitReq { lane: "overflow", cwd: "", timeout_ms: 5000, filter: false, async_mode: false, argv: ["/bin/echo", "nope"] },
+            )?
+            if sub_reject.ok || !sub_reject.err_msg.contains("max_jobs") {
+                fail BsshError.Proto { msg: "expected max_jobs rejection on saturated node-a" }
+            }
+
+            // 3. Auto-pick broker MUST skip saturated node-a and route straight to idle node-b!
+            let picked = pick_best_host(cfg_dir, "linux", 0, key_path)?
+            if !picked.ok || picked.chosen_host != "node-b" {
+                fail BsshError.Proto { msg: "auto_pick chose '${picked.chosen_host}' instead of idle 'node-b' (${picked.reason})" }
+            }
+
+            // 4. Verify MCP bssh_pick_host + bssh_run(auto_pick=true) routes to node-b cleanly
+            let mcp_cfg = McpConfig { ssh_config: "", mux_dir: "", config_dir: cfg_dir.clone() }
+            let m_pick_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bssh_pick_host\",\"arguments\":{\"group\":\"linux\"}}}\n"
+            let m_pick_out = std.text.from_utf8_lossy(mcp_process_stream_bytes(m_pick_req, mcp_cfg))
+            if !m_pick_out.contains("node-b") {
+                fail BsshError.Proto { msg: "MCP bssh_pick_host did not pick node-b: $m_pick_out" }
+            }
+
+            // 5. Cancel runaway job on node-a and verify BOTH shell PID & nested grandchild PID are dead (0 zombies!)
+            let cancel_resp = run_job_cancel_command(addr_a, key_path, job_id)?
+            if !cancel_resp.ok || !cancel_resp.was_running {
+                fail BsshError.Proto { msg: "cancel job failed: ${cancel_resp.err_msg}" }
+            }
+
+            let reaped_ok = for _ in 0..50 {
+                let jl = run_job_list_command(addr_a, key_path)?
+                if jl.active_jobs == 0u32 && PtyShim.pid_alive(job_pid) == 0 && PtyShim.pid_alive(grandchild_pid) == 0 {
+                    break true
+                }
+                s4_sleep_ms(20)
+            } else {
+                false
+            }
+            if !reaped_ok {
+                fail BsshError.Proto { msg: "cancelled process group left live orphan (job_pid=$job_pid, grandchild=$grandchild_pid)" }
+            }
+
+            let logs = run_job_logs_command(addr_a, key_path, job_id)?
+            if !logs.ok || logs.status != "cancelled" {
+                fail BsshError.Proto { msg: "expected cancelled status in job logs, got ${logs.status}" }
+            }
+
+            "saturated node-a (1/1 max_jobs) -> auto_pick routed to idle node-b (score=${picked.score}), cancel($job_id) reaped pgid=$job_pid + grandchild=$grandchild_pid (0 zombies)"
+        }
+
+        stop.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move ta)
+        std.tasks.Task.join_ok(move tb)
+    }
+
+    match detail_res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+// === Check #19: Per-Lane Isolated Remote Workspaces (0 Cross-Contamination) ===
+
+pub fn check_19_per_lane_isolated_workspaces(
+    addr_str: str,
+    kp: Ed25519Keypair,
+    work_root: str,
+) -> str needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    let src1 = std.path.join(work_root, "lane_src_1")
+    let src2 = std.path.join(work_root, "lane_src_2")
+    let remote_base = std.path.join(work_root, "lane_remote_base")
+    let golden_seed = std.path.join(remote_base, ".bssh-workspaces/golden")
+    try {
+        std.sys.Fs.make_dir_all(src1)?
+        std.sys.Fs.make_dir_all(src2)?
+        std.sys.Fs.make_dir_all(golden_seed)?
+    } catch {
+        e => fail io_err(e)
+    }
+
+    // Seed warm golden mirror with shared file, plus unique per-lane files
+    write_file_atomic_mode(std.path.join(golden_seed, "shared.txt"), "GOLDEN_SHARED\n", 0o644u32)?
+    write_file_atomic_mode(std.path.join(src1, "shared.txt"), "GOLDEN_SHARED\n", 0o644u32)?
+    write_file_atomic_mode(std.path.join(src1, "lane.txt"), "LANE_ONE_ONLY\n", 0o644u32)?
+    write_file_atomic_mode(std.path.join(src1, "only_one.txt"), "111\n", 0o644u32)?
+
+    write_file_atomic_mode(std.path.join(src2, "shared.txt"), "GOLDEN_SHARED\n", 0o644u32)?
+    write_file_atomic_mode(std.path.join(src2, "lane.txt"), "LANE_TWO_ONLY\n", 0o644u32)?
+    write_file_atomic_mode(std.path.join(src2, "only_two.txt"), "222\n", 0o644u32)?
+
+    let r1: Result<(str, str, bool), BsshError> = .Err(BsshError.Proto { msg: "uninit" })
+    let r2: Result<(str, str, bool), BsshError> = .Err(BsshError.Proto { msg: "uninit" })
+
+    scope {
+        let t1 = fork {
+            let res: Result<(str, str, bool), BsshError> = try {
+                let conn = ClientConn.connect(addr_str, kp)?
+                let inner: Result<(str, str, bool), BsshError> = try {
+                    let prep = conn.prepare_workspace_lane(remote_base, "lane-1")?
+                    let _ = conn.sync_dir(src1, prep.lane_dir, SyncOptions { delete_extra: true, dry_run: false })?
+                    let er = conn.exec_direct_capture(ExecReq {
+                        cwd: prep.lane_dir.clone(),
+                        timeout_ms: 5000,
+                        argv: ["/bin/sh", "-c", "cat lane.txt && test -f only_one.txt && test ! -e only_two.txt && printf 'ISOLATED_1'"],
+                    })?
+                    if er.exit_code != 0u8 {
+                        fail BsshError.Proto { msg: "lane-1 isolation check failed (exit=${er.exit_code})" }
+                    }
+                    (prep.lane_dir, std.text.from_utf8_lossy(er.stdout), prep.cow_cloned)
+                }
+                ClientConn.close(move conn)
+                match inner { .Ok(v) => v, .Err(e) => fail e }
+            }
+            res
+        }
+        let t2 = fork {
+            let res: Result<(str, str, bool), BsshError> = try {
+                let conn = ClientConn.connect(addr_str, kp)?
+                let inner: Result<(str, str, bool), BsshError> = try {
+                    let prep = conn.prepare_workspace_lane(remote_base, "lane-2")?
+                    let _ = conn.sync_dir(src2, prep.lane_dir, SyncOptions { delete_extra: true, dry_run: false })?
+                    let er = conn.exec_direct_capture(ExecReq {
+                        cwd: prep.lane_dir.clone(),
+                        timeout_ms: 5000,
+                        argv: ["/bin/sh", "-c", "cat lane.txt && test -f only_two.txt && test ! -e only_one.txt && printf 'ISOLATED_2'"],
+                    })?
+                    if er.exit_code != 0u8 {
+                        fail BsshError.Proto { msg: "lane-2 isolation check failed (exit=${er.exit_code})" }
+                    }
+                    (prep.lane_dir, std.text.from_utf8_lossy(er.stdout), prep.cow_cloned)
+                }
+                ClientConn.close(move conn)
+                match inner { .Ok(v) => v, .Err(e) => fail e }
+            }
+            res
+        }
+        r1 = std.tasks.Task.join_ok(move t1)
+        r2 = std.tasks.Task.join_ok(move t2)
+    }
+
+    let (dir1, out1, cow1) = match r1 { .Ok(v) => v, .Err(e) => fail e }
+    let (dir2, out2, cow2) = match r2 { .Ok(v) => v, .Err(e) => fail e }
+    if dir1 == dir2 {
+        fail BsshError.Proto { msg: "lane-1 and lane-2 resolved to same directory!" }
+    }
+    if !out1.contains("LANE_ONE_ONLY") || out1.contains("LANE_TWO_ONLY") {
+        fail BsshError.Proto { msg: "lane-1 cross-contaminated: $out1" }
+    }
+    if !out2.contains("LANE_TWO_ONLY") || out2.contains("LANE_ONE_ONLY") {
+        fail BsshError.Proto { msg: "lane-2 cross-contaminated: $out2" }
+    }
+    "concurrent lane-1 & lane-2 isolated cleanly (cow_cloned=${cow1}/${cow2}, 0 cross-contamination)"
+}
+
+// === Check #20: Strict Safe `sudo` Policy Guard Enforcement ===
+
+pub fn check_20_sudo_policy_guard_enforcement(
+    default_daemon_addr: str,
+    key_path: str,
+    auth_keys: Vec<AuthorizedKey>,
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let sentinel_secret = "SUPER_SECRET_SUDO_PW_98765"
+
+    // 1. Default daemon (--allow-sudo OFF) MUST deny even role=root safe commands
+    let r_def = run_sudo_command(
+        default_daemon_addr,
+        key_path,
+        SudoReq {
+            role: "root",
+            cwd: "",
+            timeout_ms: 5000,
+            dry_run: true,
+            argv: ["/usr/bin/id"],
+            stdin_secret: std.bytes.of_str(sentinel_secret),
+        },
+    )?
+    if r_def.allowed || r_def.ok {
+        fail BsshError.Auth { msg: "default daemon allowed sudo when --allow-sudo is off!" }
+    }
+    if r_def.err_msg.contains(sentinel_secret) || r_def.stdout.contains(sentinel_secret) || r_def.stderr.contains(sentinel_secret) {
+        fail BsshError.Auth { msg: "sudo secret leaked in default-deny response!" }
+    }
+
+    // Spawn a second isolated loopback daemon with `--allow-sudo` enabled
+    let (lfd, port) = bind_loopback_ephemeral()?
+    let sudo_addr = "127.0.0.1:$port"
+    let stop = Atomic.new(false)
+    let cnt = Atomic.new(0u64)
+    let lch = std.sync.Channel.new<std.os.Fd>(1)
+    push_fd_ch(lch, move lfd)
+
+    let ak = auth_keys.clone()
+    let detail_res: Result<str, BsshError> = .Err(BsshError.Proto { msg: "uninit" })
+
+    scope {
+        let dtask = fork {
+            if (try { lch.recv()? }) is .Ok(fd) {
+                s4_run_daemon_quiet(
+                    move fd,
+                    .None,
+                    "",
+                    ak,
+                    DaemonPolicy { host_name: "sudo-node", max_jobs: 2u32, allow_sudo: true, started_ns: std.perf.now_ns() },
+                    stop,
+                    cnt,
+                )
+            }
+        }
+
+        detail_res = try {
+            // 2. role=worker MUST be hard-blocked even with --allow-sudo ON
+            let r_worker = run_sudo_command(
+                sudo_addr,
+                key_path,
+                SudoReq {
+                    role: "worker",
+                    cwd: "",
+                    timeout_ms: 5000,
+                    dry_run: true,
+                    argv: ["/usr/bin/id"],
+                    stdin_secret: std.bytes.of_str(sentinel_secret),
+                },
+            )?
+            if r_worker.allowed || r_worker.ok || r_worker.err_msg.contains(sentinel_secret) {
+                fail BsshError.Auth { msg: "role=worker was not hard-blocked or leaked secret" }
+            }
+
+            // 3. Shell wrapper (/bin/sh -c ...) MUST be rejected
+            let r_shell = run_sudo_command(
+                sudo_addr,
+                key_path,
+                SudoReq {
+                    role: "root",
+                    cwd: "",
+                    timeout_ms: 5000,
+                    dry_run: true,
+                    argv: ["/bin/sh", "-c", "id"],
+                    stdin_secret: Vec.new(),
+                },
+            )?
+            if r_shell.allowed || r_shell.ok {
+                fail BsshError.Auth { msg: "shell wrapper in sudo was not rejected" }
+            }
+
+            // 4. Command chaining / meta-injection MUST be rejected
+            let r_chain = run_sudo_command(
+                sudo_addr,
+                key_path,
+                SudoReq {
+                    role: "root",
+                    cwd: "",
+                    timeout_ms: 5000,
+                    dry_run: true,
+                    argv: ["/bin/echo", "ok && uname -a"],
+                    stdin_secret: std.bytes.of_str(sentinel_secret),
+                },
+            )?
+            if r_chain.allowed || r_chain.ok || r_chain.err_msg.contains(sentinel_secret) {
+                fail BsshError.Auth { msg: "command chaining in sudo was not rejected" }
+            }
+
+            // 5. Valid root single direct command dry-run MUST pass with 0 secret echo
+            let r_ok = run_sudo_command(
+                sudo_addr,
+                key_path,
+                SudoReq {
+                    role: "root",
+                    cwd: "",
+                    timeout_ms: 5000,
+                    dry_run: true,
+                    argv: ["/usr/bin/id"],
+                    stdin_secret: std.bytes.of_str(sentinel_secret),
+                },
+            )?
+            if !r_ok.allowed || !r_ok.ok {
+                fail BsshError.Auth { msg: "valid root sudo dry-run unexpectedly rejected: ${r_ok.err_msg}" }
+            }
+            if r_ok.stdout.contains(sentinel_secret) || r_ok.stderr.contains(sentinel_secret) || r_ok.err_msg.contains(sentinel_secret) {
+                fail BsshError.Auth { msg: "sudo secret leaked in allowed response!" }
+            }
+
+            "default-deny OK, role=worker hard-blocked OK, shell/chaining meta-injection rejected OK, root 1-cmd allowed OK, 0 secret echo"
+        }
+
+        stop.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move dtask)
+    }
+
+    std.sync.Channel.close_drain(move lch) { move fd => std.sys.Net.close_quiet(move fd) }
+    match detail_res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+// === Check #21: Federated Web Hub WS Switch (node-a -> node-b -> node-c), /api/fleet, /api/clip & Mobile UI ===
+
+pub fn check_21_federated_hub_ws_switch_and_clipboard(
+    work_root: str,
+    key_path: str,
+    auth_keys: Vec<AuthorizedKey>,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let hub_cfg_dir = std.path.join(work_root, "s4_check21_hub")
+    try { std.sys.Fs.make_dir_all(hub_cfg_dir)? } catch { e => fail io_err(e) }
+    let hub_web_token = generate_web_token()?
+
+    let ch_a = std.sync.Channel.new<std.os.Fd>(1)
+    defer std.sync.Channel.close_drain(move ch_a) { move fd => std.sys.Net.close_quiet(move fd) }
+    let ch_wa = std.sync.Channel.new<std.os.Fd>(1)
+    defer std.sync.Channel.close_drain(move ch_wa) { move fd => std.sys.Net.close_quiet(move fd) }
+    let ch_b = std.sync.Channel.new<std.os.Fd>(1)
+    defer std.sync.Channel.close_drain(move ch_b) { move fd => std.sys.Net.close_quiet(move fd) }
+    let ch_c = std.sync.Channel.new<std.os.Fd>(1)
+    defer std.sync.Channel.close_drain(move ch_c) { move fd => std.sys.Net.close_quiet(move fd) }
+
+    let (lfd_a, port_a) = bind_loopback_ephemeral()?
+    push_fd_ch(ch_a, move lfd_a)
+    let (wfd_a, wport_a) = bind_loopback_ephemeral()?
+    push_fd_ch(ch_wa, move wfd_a)
+    let (lfd_b, port_b) = bind_loopback_ephemeral()?
+    push_fd_ch(ch_b, move lfd_b)
+    let (lfd_c, port_c) = bind_loopback_ephemeral()?
+    push_fd_ch(ch_c, move lfd_c)
+    let addr_a = "127.0.0.1:$port_a"
+    let hub_web_addr = "127.0.0.1:$wport_a"
+    let addr_b = "127.0.0.1:$port_b"
+    let addr_c = "127.0.0.1:$port_c"
+
+    let fleet_toml = "[[hosts]]\nname = \"node-a\"\naddr = \"$addr_a\"\nkey = \"$key_path\"\ntags = [\"hub\"]\n\n[[hosts]]\nname = \"node-b\"\naddr = \"$addr_b\"\nkey = \"$key_path\"\ntags = [\"linux\"]\n\n[[hosts]]\nname = \"node-c\"\naddr = \"$addr_c\"\nkey = \"$key_path\"\ntags = [\"linux\"]\n\n[groups]\nall = [\"node-a\", \"node-b\", \"node-c\"]\n"
+    write_file_atomic_mode(std.path.join(hub_cfg_dir, "fleet.toml"), fleet_toml, 0o600u32)?
+
+    let stop = Atomic.new(false)
+    let cnt_a = Atomic.new(0u64)
+    let cnt_b = Atomic.new(0u64)
+    let cnt_c = Atomic.new(0u64)
+
+    let ak_a = auth_keys.clone()
+    let ak_b = auth_keys.clone()
+    let ak_c = auth_keys.clone()
+    let detail_res: Result<str, BsshError> = .Err(BsshError.Proto { msg: "uninit" })
+
+    scope {
+        let ta = fork {
+            if (try { ch_a.recv()? }) is .Ok(fd) {
+                let wopt: Option<std.os.Fd> = match (try { ch_wa.recv()? }) {
+                    .Ok(wfd) => .Some(move wfd),
+                    .Err(_) => .None,
+                }
+                s4_run_daemon_quiet(
+                    move fd,
+                    move wopt,
+                    hub_web_token,
+                    ak_a,
+                    DaemonPolicy { host_name: "node-a", max_jobs: 4u32, config_dir: hub_cfg_dir.clone(), started_ns: std.perf.now_ns() },
+                    stop,
+                    cnt_a,
+                )
+            }
+        }
+        let tb = fork {
+            if (try { ch_b.recv()? }) is .Ok(fd) {
+                s4_run_daemon_quiet(move fd, .None, "", ak_b, DaemonPolicy { host_name: "node-b", max_jobs: 4u32, started_ns: std.perf.now_ns() }, stop, cnt_b)
+            }
+        }
+        let tc = fork {
+            if (try { ch_c.recv()? }) is .Ok(fd) {
+                s4_run_daemon_quiet(move fd, .None, "", ak_c, DaemonPolicy { host_name: "node-c", max_jobs: 4u32, started_ns: std.perf.now_ns() }, stop, cnt_c)
+            }
+        }
+
+        detail_res = try {
+            let auth_hdr = "Authorization: Bearer ${hub_web_token}\r\nOrigin: http://${hub_web_addr}\r\n"
+
+            // 1. Verify GET /api/fleet aggregates live telemetry for local + node-b + node-c
+            let fl_resp = http_client_request(hub_web_addr, HttpClientReq { method: "GET", path: "/api/fleet", extra_headers: auth_hdr.clone() }, "")?
+            if fl_resp.status != 200u16 {
+                fail BsshError.Proto { msg: "GET /api/fleet returned HTTP ${fl_resp.status}" }
+            }
+            let fl_body = std.text.from_utf8_lossy(fl_resp.body)
+            if !fl_body.contains("\"local\"") || !fl_body.contains("\"node-b\"") || !fl_body.contains("\"node-c\"") {
+                fail BsshError.Proto { msg: "/api/fleet missing expected nodes: $fl_body" }
+            }
+
+            // 2. Create PTY sessions on remote node-b and node-c THROUGH the Hub REST API!
+            let cr_b = http_client_request(
+                hub_web_addr,
+                HttpClientReq { method: "POST", path: "/api/hosts/node-b/sessions", extra_headers: auth_hdr.clone() },
+                "{\"name\":\"work-b\",\"rows\":24,\"cols\":80}",
+            )?
+            if cr_b.status != 201u16 {
+                fail BsshError.Proto { msg: "POST /api/hosts/node-b/sessions failed: HTTP ${cr_b.status}" }
+            }
+            let cr_c = http_client_request(
+                hub_web_addr,
+                HttpClientReq { method: "POST", path: "/api/hosts/node-c/sessions", extra_headers: auth_hdr.clone() },
+                "{\"name\":\"work-c\",\"rows\":24,\"cols\":80}",
+            )?
+            if cr_c.status != 201u16 {
+                fail BsshError.Proto { msg: "POST /api/hosts/node-c/sessions failed: HTTP ${cr_c.status}" }
+            }
+
+            // 3. Connect WS through Hub (node-a) straight into live PTY on node-b & run command!
+            let ws_hdrs = "Authorization: Bearer ${hub_web_token}\r\nOrigin: http://${hub_web_addr}\r\nSec-WebSocket-Protocol: bssh.v1\r\n"
+            let ws_b = WsClientConn.connect(hub_web_addr, "/ws/pty/node-b/work-b?rows=24&cols=80", ws_hdrs)?
+            let b_res: Result<(bool, str), BsshError> = try {
+                ws_b.send_binary("echo HUB_FED_NODE_B_OK\r")?
+                wait_ws_contains(mut ws_b, "HUB_FED_NODE_B_OK", 3000)
+            }
+            WsClientConn.close(move ws_b)
+            let (ok_b, out_b) = match b_res { .Ok(p) => p, .Err(e) => fail e }
+            if !ok_b {
+                fail BsshError.Proto { msg: "WS hub->node-b PTY output missing marker (got: $out_b)" }
+            }
+
+            // 4. Switch to node-c through Hub & measure exact switch latency!
+            let sw_t0 = std.perf.now_ns()
+            let ws_c = WsClientConn.connect(hub_web_addr, "/ws/pty/node-c/work-c?rows=24&cols=80", ws_hdrs)?
+            let switch_us = (std.perf.now_ns() - sw_t0) / 1000u64
+            let c_res: Result<(bool, str), BsshError> = try {
+                ws_c.send_binary("echo HUB_FED_NODE_C_OK\r")?
+                wait_ws_contains(mut ws_c, "HUB_FED_NODE_C_OK", 3000)
+            }
+            WsClientConn.close(move ws_c)
+            let (ok_c, out_c) = match c_res { .Ok(p) => p, .Err(e) => fail e }
+            if !ok_c {
+                fail BsshError.Proto { msg: "WS hub->node-c PTY output missing marker (got: $out_c)" }
+            }
+
+            // 5. Verify POST /api/hosts/node-b/exec via pooled encrypted hub tunnel
+            let ex_b = http_client_request(
+                hub_web_addr,
+                HttpClientReq { method: "POST", path: "/api/hosts/node-b/exec", extra_headers: auth_hdr.clone() },
+                "{\"cmd\":\"printf 'POOLED_EXEC_B'\"}",
+            )?
+            if ex_b.status != 200u16 || !std.text.from_utf8_lossy(ex_b.body).contains("POOLED_EXEC_B") {
+                fail BsshError.Proto { msg: "POST /api/hosts/node-b/exec failed" }
+            }
+
+            // 6. Cross-machine clipboard sync + private-key hygiene block
+            let cl_set = http_client_request(
+                hub_web_addr,
+                HttpClientReq { method: "POST", path: "/api/clip", extra_headers: auth_hdr.clone() },
+                "{\"text\":\"fleet-clip-hello-42\",\"host\":\"node-b\"}",
+            )?
+            if cl_set.status != 200u16 {
+                fail BsshError.Proto { msg: "POST /api/clip failed: HTTP ${cl_set.status}" }
+            }
+            let cl_get = http_client_request(hub_web_addr, HttpClientReq { method: "GET", path: "/api/clip?host=node-b", extra_headers: auth_hdr.clone() }, "")?
+            if cl_get.status != 200u16 || !std.text.from_utf8_lossy(cl_get.body).contains("fleet-clip-hello-42") {
+                fail BsshError.Proto { msg: "GET /api/clip?host=node-b mismatch" }
+            }
+            let cl_bad = http_client_request(
+                hub_web_addr,
+                HttpClientReq { method: "POST", path: "/api/clip", extra_headers: auth_hdr.clone() },
+                "{\"text\":\"-----BEGIN OPENSSH PRIVATE KEY-----\\nSECRET\\n-----END OPENSSH PRIVATE KEY-----\"}",
+            )?
+            if cl_bad.status != 400u16 {
+                fail BsshError.Auth { msg: "clipboard failed to reject raw private key (HTTP ${cl_bad.status})" }
+            }
+
+            // 7. Verify Mobile PWA HTML has 1-tap switcher pills + auto-reconnect + 0 external CDN URLs!
+            let idx_resp = http_client_request(hub_web_addr, HttpClientReq { method: "GET", path: "/" }, "")?
+            let html = std.text.from_utf8_lossy(idx_resp.body)
+            if idx_resp.status != 200u16
+                || !html.contains("fleet-strip")
+                || !html.contains("host-pill")
+                || !html.contains("/api/fleet")
+                || !html.contains("bssh_last_host")
+                || !html.contains("bssh_last_session")
+                || !html.contains("/api/clip")
+                || html.contains("http://")
+                || html.contains("https://")
+            {
+                fail BsshError.Proto { msg: "PWA HTML failed Slice 4 switcher/auto-reconnect/zero-CDN verification" }
+            }
+
+            // 8. Clean up remote PTY sessions (0 zombies!)
+            let _ = http_client_request(hub_web_addr, HttpClientReq { method: "DELETE", path: "/api/hosts/node-b/sessions/work-b", extra_headers: auth_hdr.clone() }, "")?
+            let _ = http_client_request(hub_web_addr, HttpClientReq { method: "DELETE", path: "/api/hosts/node-c/sessions/work-c", extra_headers: auth_hdr }, "")?
+
+            "hub(node-a)->WS(node-b)->switch(${switch_us}us)->WS(node-c) OK, /api/fleet 3 nodes, /api/hosts exec + /api/clip sync + private-key block + 0 CDN URLs"
+        }
+
+        stop.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move ta)
+        std.tasks.Task.join_ok(move tb)
+        std.tasks.Task.join_ok(move tc)
+    }
+
+    match detail_res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+// === Check #22: Multiplexed Encrypted TCP Port Tunnel Round-Trip ===
+
+priv fn run_local_echo_server(
+    move listener: std.os.Fd,
+    stop_flag: Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try { std.sys.Poll.open()? }
+    let .Ok(poller) = poller_res else { return }
+    defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+    let _ = try {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(0)
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(4)
+        for _ in 0..4u64 {
+            let t = fork {
+                while true {
+                    let got: Result<std.os.Fd, std.sync.ChannelClosed> = try { conn_ch.recv()? }
+                    let .Ok(cfd) = got else { break }
+                    let _ = try { std.sys.Net.set_nonblocking(cfd, false)?; true } catch { std.sys.IoError { .. } => false }
+                    let buf = std.bytes.Bytes.with_capacity(16_384)
+                    while true {
+                        buf.clear()
+                        let rd: Result<u64, std.sys.IoError> = try { std.sys.Net.recv(cfd, mut buf)? }
+                        match rd {
+                            .Ok(n) => {
+                                if n == 0 { break }
+                                if (try { std.sys.Net.send(cfd, buf)?; true } catch { std.sys.IoError { .. } => false }) == false {
+                                    break
+                                }
+                            }
+                            .Err(_) => break,
+                        }
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+            }
+            workers.push(move t)
+        }
+
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        while !stop_flag.load(std.sync.Ordering.Acquire) {
+            if (try { std.sys.Poll.wait(mut poller, mut events, .Some(30_000_000u64))? }) is .Ok(n) && n > 0 {
+                while true {
+                    match (try { std.sys.Net.accept(listener)? }) {
+                        .Ok(cfd) => {
+                            match conn_ch.try_send(move cfd) {
+                                .Ok(_) => (),
+                                .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                                .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                            }
+                        }
+                        .Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        std.sync.Channel.close(conn_ch)
+        for w in move workers {
+            std.tasks.Task.join_ok(move w)
+        }
+    }
+    std.sync.Channel.close_drain(move conn_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+pub fn check_22_encrypted_port_tunnel_roundtrip(
+    daemon_addr: str,
+    key_path: str,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    let (echo_fd, echo_port) = bind_loopback_ephemeral()?
+    let remote_target = "127.0.0.1:$echo_port"
+
+    let echo_ch = std.sync.Channel.new<std.os.Fd>(1)
+    push_fd_ch(echo_ch, move echo_fd)
+    let echo_stop = Atomic.new(false)
+    let tun_stop = Atomic.new(false)
+    let ready = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move ready)
+    let bound_port = Atomic.new(0u64)
+
+    let detail_res: Result<str, BsshError> = .Err(BsshError.Proto { msg: "uninit" })
+
+    scope {
+        let echo_task = fork {
+            if (try { echo_ch.recv()? }) is .Ok(efd) {
+                run_local_echo_server(move efd, echo_stop)
+            }
+        }
+        let tun_task = fork {
+            let _ = try {
+                run_port_tunnel_core(
+                    PortTunnelConfig {
+                        daemon_addr: daemon_addr.clone(),
+                        key_path: key_path.clone(),
+                        local_addr: "127.0.0.1:0",
+                        remote_addr: remote_target.clone(),
+                        allow_public: false,
+                    },
+                    tun_stop,
+                    ready,
+                    bound_port,
+                )?
+                true
+            } catch {
+                BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+            }
+        }
+
+        detail_res = try {
+            if !ready.wait_timeout(5_000_000_000u64) {
+                fail BsshError.Io { msg: "port tunnel failed to bind within 5s" }
+            }
+            let lport = bound_port.load(std.sync.Ordering.Acquire).to_u16()
+            if lport == 0u16 {
+                fail BsshError.Io { msg: "invalid local tunnel port 0" }
+            }
+
+            // Build deterministic 65536-byte payload + run 2 concurrent streams through the SAME encrypted tunnel!
+            let big = std.bytes.Bytes.with_capacity(65_536)
+            for i in 0..65_536u64 {
+                big.push_byte(((i * 31u64 + 7u64) & 0xFFu64).to_u8())
+            }
+            let big_vec = big.into_vec()
+            let expected_hash = std.crypto.sha256(big_vec)
+
+            let ok1 = false
+            let ok2 = false
+            let t0 = std.perf.now_ns()
+            scope {
+                let c1 = fork {
+                    let res: Result<bool, BsshError> = try {
+                        let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(lport), .None)? } catch { e => fail io_err(e) }
+                        defer std.sys.Net.close_quiet(move fd)
+                        try { std.sys.Net.send(fd, big_vec)? } catch { e => fail io_err(e) }
+                        let _ = try_shutdown_write(fd)
+                        let rbuf = std.bytes.Bytes.with_capacity(65_536)
+                        recv_exact_into(fd, mut rbuf, big_vec.len())?
+                        let got_hash = std.crypto.sha256(rbuf.view_range(0, big_vec.len()))
+                        std.crypto.ct_eq_fixed(expected_hash, got_hash)
+                    }
+                    match res { .Ok(v) => v, .Err(_) => false }
+                }
+                let c2 = fork {
+                    let res: Result<bool, BsshError> = try {
+                        let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(lport), .None)? } catch { e => fail io_err(e) }
+                        defer std.sys.Net.close_quiet(move fd)
+                        let msg = "bssh-encrypted-port-tunnel-roundtrip-v4!"
+                        try { std.sys.Net.send(fd, msg)? } catch { e => fail io_err(e) }
+                        let _ = try_shutdown_write(fd)
+                        let rbuf = std.bytes.Bytes.with_capacity(64)
+                        recv_exact_into(fd, mut rbuf, msg.len())?
+                        std.bytes.eq(rbuf.view_range(0, msg.len()), msg)
+                    }
+                    match res { .Ok(v) => v, .Err(_) => false }
+                }
+                ok1 = std.tasks.Task.join_ok(move c1)
+                ok2 = std.tasks.Task.join_ok(move c2)
+            }
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            if !ok1 || !ok2 {
+                fail BsshError.Proto { msg: "encrypted port tunnel roundtrip mismatch (stream1=$ok1, stream2=$ok2)" }
+            }
+            "2 concurrent streams (65,536B SHA-256 verified + greeting) over 1 ChaCha20-Poly1305 tunnel in ${elapsed_ms}ms + clean teardown"
+        }
+
+        tun_stop.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move tun_task)
+        echo_stop.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move echo_task)
+    }
+
+    std.sync.Channel.close_drain(move echo_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+    match detail_res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
