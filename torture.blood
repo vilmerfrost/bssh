@@ -850,7 +850,7 @@ priv fn check_9_mcp_roundtrip_and_fail_open(
     key_path: str,
     work_root: str,
     conn_count: Atomic<u64>,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let cfg_path = std.path.join(work_root, "mcp_ssh_config")
     write_file_atomic_mode(
         cfg_path,
@@ -1352,6 +1352,631 @@ priv fn check_12_pwa_offline_zero_cdn_and_rss(
     "GET /, /manifest.webmanifest, /icon.svg all 200 OK with 0 external CDN URLs (html=${html.len()}B, manifest=${man.len()}B, svg=${svg.len()}B, idle_daemon_rss=${measured_rss_kb}KB < 8192KB)"
 }
 
+priv fn run_env_bssh(
+    iso_dir: str,
+    bssh_args: [str],
+) -> (u8, str, str) needs { std.sys.Process } fails { BsshError } {
+    let args: Vec<str> = Vec.with_capacity(bssh_args.len() + 2)
+    args.push("BSSH_CONFIG_DIR=$iso_dir")
+    args.push("./bssh")
+    for a in bssh_args {
+        args.push(a.clone())
+    }
+    let cmd = std.sys.Command {
+        program: "/usr/bin/env",
+        args: move args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 10_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_err(e) }
+    let code: u8 = match out.status {
+        .Code { code: c } => c,
+        .Signal { number } => std.num.min(128u64 + number.to_u64(), 255u64).to_u8(),
+        .Unknown => 1u8,
+    }
+    (code, std.text.from_utf8_lossy(out.stdout), std.text.from_utf8_lossy(out.stderr))
+}
+
+priv fn check_13_zero_flag_defaults_and_did_you_mean(
+    work_root: str,
+) -> str needs { std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } fails { BsshError } {
+    let iso_dir = std.path.join(work_root, "iso_cfg_13")
+    try { std.sys.Fs.make_dir_all(iso_dir)? } catch { e => fail io_err(e) }
+
+    // 1. Levenshtein "Did you mean?" across subcommands, host aliases, and live PTY session names
+    if suggest_subcommand("shlel") != .Some("shell") {
+        fail BsshError.Config { msg: "expected suggest_subcommand('shlel') == Some('shell')" }
+    }
+    if suggest_subcommand("atatch") != .Some("attach") {
+        fail BsshError.Config { msg: "expected suggest_subcommand('atatch') == Some('attach')" }
+    }
+    let host_aliases: Vec<str> = ["local", "prod-api", "staging-gpu"]
+    if suggest_host_alias("prod-aip", host_aliases) != .Some("prod-api") {
+        fail BsshError.Config { msg: "expected suggest_host_alias('prod-aip') == Some('prod-api')" }
+    }
+    let sample_sessions: Vec<PtySessionInfo> = [
+        PtySessionInfo {
+            name: "main",
+            pid: 100,
+            rows: 24u16,
+            cols: 80u16,
+            alive: true,
+            exit_code: 0u8,
+            attached_clients: 1,
+            scrollback_bytes: 0,
+            age_s: 1,
+        },
+        PtySessionInfo {
+            name: "deploy",
+            pid: 101,
+            rows: 24u16,
+            cols: 80u16,
+            alive: true,
+            exit_code: 0u8,
+            attached_clients: 0,
+            scrollback_bytes: 0,
+            age_s: 1,
+        },
+    ]
+    if suggest_session_name("mian", sample_sessions) != .Some("main") {
+        fail BsshError.Config { msg: "expected suggest_session_name('mian') == Some('main')" }
+    }
+
+    // 2. Shell completions for zsh, bash, fish
+    let zsh_c = generate_completion_script("zsh")?
+    let bash_c = generate_completion_script("bash")?
+    let fish_c = generate_completion_script("fish")?
+    if !zsh_c.contains("#compdef bssh") || !zsh_c.contains("_bssh_sessions") {
+        fail BsshError.Config { msg: "zsh completion script missing expected directives" }
+    }
+    if !bash_c.contains("complete -F _bssh_completions bssh") || !bash_c.contains("bssh ls") {
+        fail BsshError.Config { msg: "bash completion script missing expected directives" }
+    }
+    if !fish_c.contains("complete -c bssh") || !fish_c.contains("bssh ls") {
+        fail BsshError.Config { msg: "fish completion script missing expected directives" }
+    }
+
+    // 3. Full isolated $BSSH_CONFIG_DIR CLI lifecycle: `bssh up` -> zero-flag status/ls/exec -> typo -> `bssh down`
+    let has_bin = try { std.sys.Fs.exists("./bssh")? } catch { std.sys.IoError { .. } => false }
+    let cli_verified = false
+    let up_pid: i32 = 0
+    if has_bin {
+        let (up_code, up_out, up_err) = run_env_bssh(
+            iso_dir,
+            ["up", "--port", "0", "--web-host", "127.0.0.1", "--web-port", "0", "--json"],
+        )?
+        if up_code != 0u8 {
+            fail BsshError.Io { msg: "isolated bssh up failed (code=$up_code): $up_err $up_out" }
+        }
+        let up_parsed = try {
+            std.json.decode<UpResult>(up_out.trim())?
+        } catch {
+            e => fail BsshError.Proto { msg: "invalid bssh up json: ${e.format()}" }
+        }
+        up_pid = up_parsed.pid
+        if !up_parsed.ok || up_pid <= 0 || up_parsed.addr.is_empty() || up_parsed.web_url.is_empty() {
+            let _ = PtyShim.stop_pid(up_pid)
+            fail BsshError.Io { msg: "bssh up returned incomplete state: $up_out" }
+        }
+
+        let lifecycle_res: Result<(), BsshError> = try {
+            // Verify auto-generated 0600 key & web.token inside isolated $BSSH_CONFIG_DIR
+            let kst = try { std.sys.Fs.lstat(std.path.join(iso_dir, "id_ed25519"))? } catch { e => fail io_err(e) }
+            let tst = try { std.sys.Fs.lstat(std.path.join(iso_dir, "web.token"))? } catch { e => fail io_err(e) }
+            if (kst.mode & 0o777u16) != 0o600u16 || (tst.mode & 0o777u16) != 0o600u16 {
+                fail BsshError.Auth { msg: "auto-generated key/token modes must be 0600" }
+            }
+
+            // Zero-flag status
+            let (st_code, st_out, _) = run_env_bssh(iso_dir, ["status", "--json"])?
+            if st_code != 0u8 || !st_out.contains("\"running\":true") {
+                fail BsshError.Io { msg: "zero-flag bssh status failed: $st_out" }
+            }
+
+            // Zero-flag ls
+            let (ls_code, ls_out, _) = run_env_bssh(iso_dir, ["ls", "--json"])?
+            if ls_code != 0u8 || !ls_out.contains("\"ok\":true") {
+                fail BsshError.Io { msg: "zero-flag bssh ls failed: $ls_out" }
+            }
+
+            // Zero-flag exec
+            let (ex_code, ex_out, ex_err) = run_env_bssh(iso_dir, ["exec", "--", "/bin/echo", "ZERO_FLAG_OK_13"])?
+            if ex_code != 0u8 || !ex_out.contains("ZERO_FLAG_OK_13") {
+                fail BsshError.Io { msg: "zero-flag bssh exec failed (code=$ex_code): $ex_out $ex_err" }
+            }
+
+            // Typo "Did you mean?" via CLI
+            let (ty_code, _, ty_err) = run_env_bssh(iso_dir, ["shlel"])?
+            if ty_code != 2u8 || !ty_err.contains("Did you mean: bssh shell?") {
+                fail BsshError.Config { msg: "expected Did you mean: bssh shell?, got code=$ty_code err=$ty_err" }
+            }
+
+            // Zero-flag down
+            let (dn_code, dn_out, _) = run_env_bssh(iso_dir, ["down", "--json"])?
+            if dn_code != 0u8 || !dn_out.contains("\"was_running\":true") {
+                fail BsshError.Io { msg: "zero-flag bssh down failed: $dn_out" }
+            }
+            if PtyShim.pid_alive(up_pid) != 0 {
+                fail BsshError.Io { msg: "daemon pid=$up_pid still alive after bssh down" }
+            }
+        }
+        if lifecycle_res is .Err(e) {
+            let _ = PtyShim.stop_pid(up_pid)
+            fail e
+        }
+        cli_verified = true
+    } else {
+        // Fallback if binary not built yet: verify bootstrap in isolated dir
+        let iso_paths = resolve_bssh_paths_for(iso_dir)
+        let _ = bootstrap_config_dir(iso_paths, true)?
+    }
+
+    let mode_tag = if cli_verified { "live CLI up->status/ls/exec->down (pid=$up_pid)" } else { "in-process bootstrap" }
+    "isolated $$BSSH_CONFIG_DIR $mode_tag + zsh/bash/fish completions + Levenshtein Did-You-Mean (shlel->shell, mian->main) verified"
+}
+
+@derive(std.Json)
+priv struct TorturePairResp {
+    pub ok: bool = false,
+    pub pair_token: str = "",
+}
+
+priv fn check_14_qr_pairing_and_url_scrub(
+    web_addr: str,
+    web_token: str,
+) -> str needs { std.sys.Net } fails { BsshError } {
+    // 1. Request one-time pairing token from live daemon POST /api/pair
+    let pair_resp = http_client_request(
+        web_addr,
+        HttpClientReq {
+            method: "POST",
+            path: "/api/pair",
+            extra_headers: "Authorization: Bearer ${web_token}\r\n",
+        },
+        "",
+    )?
+    if pair_resp.status != 200u16 {
+        fail BsshError.Auth { msg: "POST /api/pair returned ${pair_resp.status}" }
+    }
+    let pair_json = std.text.from_utf8_lossy(pair_resp.body)
+    let pr = try {
+        std.json.decode<TorturePairResp>(pair_json)?
+    } catch {
+        e => fail BsshError.Proto { msg: "invalid /api/pair json: ${e.format()}" }
+    }
+    if !pr.ok || pr.pair_token.is_empty() {
+        fail BsshError.Auth { msg: "empty pair_token from /api/pair" }
+    }
+
+    // 2. Generate real scannable Version 2-6 QR matrix + UTF-8 half-block render
+    let pair_url = "http://${web_addr}/?pair=${pr.pair_token}"
+    let qr = generate_qr_code(pair_url)?
+    if qr.version < 2 || qr.version > 6 || qr.size != 17 + 4 * qr.version {
+        fail BsshError.Config { msg: "unexpected QR version=${qr.version} size=${qr.size}" }
+    }
+    // Verify finder pattern corners (top-left, top-right, bottom-left 7x7 outer dark + inner 3x3 dark)
+    if !qr.get(0, 0) || !qr.get(3, 3) || qr.get(1, 1) || !qr.get(0, qr.size - 1) || !qr.get(qr.size - 1, 0) {
+        fail BsshError.Config { msg: "QR finder pattern invariant failed" }
+    }
+    let art = render_qr_utf8(qr)
+    if !art.contains("▀") || !art.contains("▄") || !art.contains("█") {
+        fail BsshError.Config { msg: "QR UTF-8 render missing half-block glyphs" }
+    }
+
+    // 3. Bad pair token -> 401
+    let bad_resp = http_client_request(
+        web_addr,
+        HttpClientReq {
+            method: "POST",
+            path: "/api/auth",
+            extra_headers: "Content-Type: application/json\r\nOrigin: http://${web_addr}\r\n",
+        },
+        "{\"pair\":\"bad-pair-token-0000\"}",
+    )?
+    if bad_resp.status != 401u16 {
+        fail BsshError.Auth { msg: "expected 401 for bad pair token, got ${bad_resp.status}" }
+    }
+
+    // 4. Cross-site Origin on valid pair token -> 403 (and MUST NOT consume token!)
+    let evil_resp = http_client_request(
+        web_addr,
+        HttpClientReq {
+            method: "POST",
+            path: "/api/auth",
+            extra_headers: "Content-Type: application/json\r\nOrigin: https://evil.example\r\n",
+        },
+        "{\"pair\":\"${pr.pair_token}\"}",
+    )?
+    if evil_resp.status != 403u16 {
+        fail BsshError.Auth { msg: "expected 403 for cross-site Origin /api/auth, got ${evil_resp.status}" }
+    }
+
+    // 5. Same-origin valid pair token -> 200 OK + HttpOnly; SameSite=Strict cookie
+    let ok_resp = http_client_request(
+        web_addr,
+        HttpClientReq {
+            method: "POST",
+            path: "/api/auth",
+            extra_headers: "Content-Type: application/json\r\nOrigin: http://${web_addr}\r\n",
+        },
+        "{\"pair\":\"${pr.pair_token}\"}",
+    )?
+    if ok_resp.status != 200u16 {
+        fail BsshError.Auth { msg: "expected 200 for valid pair token, got ${ok_resp.status}" }
+    }
+    let set_cookie = ok_resp.header("set-cookie") ?? ""
+    if !set_cookie.contains("${WEB_COOKIE_NAME}=") || !set_cookie.contains("HttpOnly") || !set_cookie.contains("SameSite=Strict") {
+        fail BsshError.Auth { msg: "invalid Set-Cookie on pair auth: $set_cookie" }
+    }
+    let cval = parse_cookie_value(set_cookie, WEB_COOKIE_NAME) ?? ""
+    let api_resp = http_client_request(
+        web_addr,
+        HttpClientReq {
+            method: "GET",
+            path: "/api/sessions",
+            extra_headers: "Cookie: ${WEB_COOKIE_NAME}=${cval}\r\n",
+        },
+        "",
+    )?
+    if api_resp.status != 200u16 {
+        fail BsshError.Auth { msg: "paired HttpOnly cookie failed /api/sessions (${api_resp.status})" }
+    }
+
+    // 6. Replay of consumed one-time pair token -> 401!
+    let replay_resp = http_client_request(
+        web_addr,
+        HttpClientReq {
+            method: "POST",
+            path: "/api/auth",
+            extra_headers: "Content-Type: application/json\r\nOrigin: http://${web_addr}\r\n",
+        },
+        "{\"pair\":\"${pr.pair_token}\"}",
+    )?
+    if replay_resp.status != 401u16 {
+        fail BsshError.Auth { msg: "SECURITY FAILURE: replayed one-time pair token returned ${replay_resp.status} instead of 401!" }
+    }
+
+    // 7. Embedded JS scrubs ?pair=... immediately via history.replaceState
+    let html = web_ui_index_html()
+    if !html.contains("history.replaceState") || !html.contains("params.get('pair')") {
+        fail BsshError.Config { msg: "embedded PWA JS missing history.replaceState URL scrubbing for ?pair=" }
+    }
+
+    "QR v${qr.version} (${qr.size}x${qr.size} UTF-8 half-blocks) + one-time ?pair= -> 200 HttpOnly cookie, replay -> 401, bad token -> 401, evil Origin -> 403, history.replaceState verified"
+}
+
+priv fn check_15_live_dual_subscriber_streaming_and_mobile_qol(
+    addr_str: str,
+    key_path: str,
+    kp: Ed25519Keypair,
+    web_addr: str,
+    web_token: str,
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let sess_name = "dual-live-15"
+
+    // 1. Connect Subscriber #1 (desktop CLI `bssh shell`/`attach`)
+    let cli_sess = PtyClientSession.open(
+        addr_str,
+        kp,
+        PtyOpenReq {
+            name: sess_name.clone(),
+            shell: "/bin/sh",
+            cwd: "",
+            rows: 24u16,
+            cols: 80u16,
+            attach_if_exists: false,
+        },
+    )?
+    let remote_pid = cli_sess.pid
+
+    // 2. Simultaneously connect Subscriber #2 (iPhone 15 mobile WebSocket) to the EXACT SAME live PTY!
+    let ws_res: Result<WsClientConn, BsshError> = try {
+        WsClientConn.connect(
+            web_addr,
+            "/ws/pty/$sess_name",
+            "Sec-WebSocket-Protocol: bssh.v1, bssh-token.${web_token}\r\nOrigin: http://${web_addr}\r\n",
+        )?
+    }
+    let ws = match move ws_res {
+        .Ok(w) => move w,
+        .Err(e) => {
+            PtyClientSession.detach_and_close(move cli_sess)
+            let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+            fail e
+        }
+    }
+
+    // Verify both subscribers are attached simultaneously (`attached_clients == 2`)
+    let list_res: Result<HttpClientResp, BsshError> = try {
+        http_client_request(
+            web_addr,
+            HttpClientReq { method: "GET", path: "/api/sessions", extra_headers: "Authorization: Bearer ${web_token}\r\n" },
+            "",
+        )?
+    }
+    let list_ok = match list_res {
+        .Ok(lr) => {
+            let lb = std.text.from_utf8_lossy(lr.body)
+            lr.status == 200u16 && lb.contains("\"attached_clients\":2")
+        }
+        .Err(_) => false,
+    }
+    if !list_ok {
+        WsClientConn.close(move ws)
+        PtyClientSession.detach_and_close(move cli_sess)
+        let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+        fail BsshError.Proto { msg: "expected attached_clients:2 for dual subscribers" }
+    }
+
+    // Warm up shell so first-command shell init does not skew live fan-out latency
+    let warm_res: Result<(), BsshError> = try {
+        ws.send_binary("echo WARM_DUAL_15\n")?
+        let w_warm = ws.read_until("WARM_DUAL_15", 3000)?
+        let c_warm = cli_sess.read_until("WARM_DUAL_15", 3000)?
+        if !w_warm.contains("WARM_DUAL_15") || !c_warm.contains("WARM_DUAL_15") {
+            fail BsshError.Proto { msg: "dual subscriber warmup failed" }
+        }
+    }
+    if warm_res is .Err(e) {
+        WsClientConn.close(move ws)
+        PtyClientSession.detach_and_close(move cli_sess)
+        let _ = try_kill_pty_cleanup(addr_str, key_path, sess_name)
+        fail e
+    }
+
+    // 3. Measure simultaneous live dual-subscriber fan-out latency + Tab + paste burst!
+    let cch = std.sync.Channel.new<PtyClientSession>(1)
+    match cch.try_send(move cli_sess) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => PtyClientSession.detach_and_close(move item),
+        .Err(.Closed { item }) => PtyClientSession.detach_and_close(move item),
+    }
+
+    let cli_ready = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move cli_ready)
+    let cli_seen_ns = Atomic.new(0u64)
+    let ws_seen_ns: u64 = 0
+    let t_send_ns: u64 = 0
+    let cli_ok = false
+    let ws_ok = false
+
+    scope {
+        let cli_task = fork {
+            let ok = false
+            if (try { cch.recv()? }) is .Ok(cs) {
+                cli_ready.notify_all()
+                let r: Result<bool, BsshError> = try {
+                    let s1 = cs.read_until("DUAL_LIVE_OK_15", 3000)?
+                    cli_seen_ns.store(std.perf.now_ns(), std.sync.Ordering.Release)
+                    let s2 = cs.read_until("PASTE_BURST_END_15", 3000)?
+                    s1.contains("DUAL_LIVE_OK_15") && s2.contains("TAB_15") && s2.contains("PASTE_BURST_END_15")
+                }
+                PtyClientSession.detach_and_close(move cs)
+                if r is .Ok(v) {
+                    ok = v
+                }
+            }
+            ok
+        }
+
+        let _ = cli_ready.wait_timeout(2_000_000_000u64)
+        let ws_run: Result<bool, BsshError> = try {
+            // Measure live keystroke -> simultaneous CLI + WS delivery latency
+            t_send_ns = std.perf.now_ns()
+            ws.send_binary("echo DUAL_LIVE_OK_15\n")?
+            let w1 = ws.read_until("DUAL_LIVE_OK_15", 3000)?
+            ws_seen_ns = std.perf.now_ns()
+
+            // Send Tab (\t) + multi-line paste burst from mobile WebSocket
+            ws.send_binary("echo TAB_15\tOK\necho PASTE_BURST_END_15\n")?
+            let w2 = ws.read_until("PASTE_BURST_END_15", 3000)?
+            w1.contains("DUAL_LIVE_OK_15") && w2.contains("TAB_15") && w2.contains("PASTE_BURST_END_15")
+        }
+        WsClientConn.close(move ws)
+        if ws_run is .Ok(v) {
+            ws_ok = v
+        }
+        cli_ok = std.tasks.Task.join_ok(move cli_task)
+    }
+    std.sync.Channel.close_drain(move cch) { move cs => PtyClientSession.detach_and_close(move cs) }
+
+    // Clean up session & assert 0 zombies
+    let del_resp = http_client_request(
+        web_addr,
+        HttpClientReq {
+            method: "DELETE",
+            path: "/api/sessions/$sess_name",
+            extra_headers: "Authorization: Bearer ${web_token}\r\n",
+        },
+        "",
+    )?
+    if del_resp.status != 200u16 || PtyShim.pid_alive(remote_pid) != 0 {
+        fail BsshError.Proto { msg: "failed to cleanly reap dual-live-15" }
+    }
+
+    if !ws_ok || !cli_ok {
+        fail BsshError.Proto { msg: "dual subscriber streaming failed (ws_ok=$ws_ok cli_ok=$cli_ok)" }
+    }
+    let c_ns = cli_seen_ns.load(std.sync.Ordering.Acquire)
+    let finish_ns = std.num.max(ws_seen_ns, c_ns)
+    let dual_us = if finish_ns >= t_send_ns { (finish_ns - t_send_ns) / 1000u64 } else { 0 }
+    if dual_us >= 5_000 {
+        fail BsshError.Proto { msg: "dual-subscriber live fan-out latency exceeded 5ms: ${dual_us}us" }
+    }
+
+    // 4. Verify all flagship iPhone 15 mobile QOL controls exist with ZERO external CDN URLs
+    let r_html = http_client_request(web_addr, HttpClientReq { method: "GET", path: "/" }, "")?
+    let html = std.text.from_utf8_lossy(r_html.body)
+    if html.contains("http://") || html.contains("https://") {
+        fail BsshError.Proto { msg: "PWA HTML contains external CDN URL!" }
+    }
+    let must_qol: Vec<str> = [
+        "Tab",
+        "Ctrl",
+        "Esc",
+        "Copy",
+        "Paste",
+        "^R",
+        "^L",
+        "Snippets",
+        "A-",
+        "A+",
+        "Live",
+        "localStorage",
+        "history.replaceState",
+    ]
+    for needle in must_qol {
+        if !html.contains(needle) {
+            fail BsshError.Proto { msg: "mobile QOL UI missing control: $needle" }
+        }
+    }
+
+    "dual CLI+WS live fan-out verified simultaneously (attached_clients=2, latency=${dual_us}us < 5000us, Tab+paste ok, all mobile QOL controls present, 0 CDN URLs, 0 zombies)"
+}
+
+priv struct TortureCheck16Ctx {
+    addr_str: str,
+    key_path: str,
+    work_root: str,
+    web_addr: str,
+    web_token: str,
+}
+
+priv fn check_16_service_manifests_doctor_and_zero_arg_mcp(
+    ctx: TortureCheck16Ctx,
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let iso_dir = std.path.join(ctx.work_root, "iso_mcp_16")
+    let iso_mux = std.path.join(iso_dir, "mux")
+    try { std.sys.Fs.make_dir_all(iso_mux)? } catch { e => fail io_err(e) }
+
+    // Copy fixture key (0600), web.token (0600), and daemon.json pointing at live torture daemon
+    let key_bytes = try { std.sys.Fs.read(ctx.key_path)? } catch { e => fail io_err(e) }
+    write_file_atomic_mode(std.path.join(iso_dir, "id_ed25519"), key_bytes, 0o600u32)?
+    write_file_atomic_mode(std.path.join(iso_dir, "web.token"), "${ctx.web_token}\n", 0o600u32)?
+    let my_pid = std.sys.Process.pid().to_i32()
+    write_file_atomic_mode(std.path.join(iso_dir, "daemon.pid"), "$my_pid\n", 0o644u32)?
+    let st_json = std.json.encode(DaemonStateJson {
+        pid: my_pid,
+        addr: ctx.addr_str.clone(),
+        web_addr: ctx.web_addr.clone(),
+        web_url: "http://${ctx.web_addr}/",
+        port: 0u16,
+        web_port: 0u16,
+    })
+    write_file_atomic_mode(std.path.join(iso_dir, "daemon.json"), "$st_json\n", 0o600u32)?
+
+    // 1. Service installer --dry-run manifests (macOS launchd plist + Linux systemd unit, zero system writes!)
+    let mac_svc = run_service_command(ServiceOptions {
+        action: "install",
+        os_override: "macos",
+        dry_run: true,
+        out_path: "",
+        port: 7722u16,
+        web_port: 7780u16,
+        web_host: "127.0.0.1",
+        no_web: false,
+    })?
+    if !mac_svc.manifest.contains("com.bssh.daemon") || !mac_svc.manifest.contains("RunAtLoad") || !mac_svc.manifest.contains("ProgramArguments") {
+        fail BsshError.Config { msg: "invalid launchd plist manifest" }
+    }
+    let lin_svc = run_service_command(ServiceOptions {
+        action: "install",
+        os_override: "linux",
+        dry_run: true,
+        out_path: "",
+        port: 7722u16,
+        web_port: 7780u16,
+        web_host: "127.0.0.1",
+        no_web: false,
+    })?
+    if !lin_svc.manifest.contains("[Unit]") || !lin_svc.manifest.contains("[Service]") || !lin_svc.manifest.contains("ExecStart=") || !lin_svc.manifest.contains("[Install]") {
+        fail BsshError.Config { msg: "invalid systemd unit manifest" }
+    }
+    // Verify custom --out install -> status -> uninstall inside temp dir
+    let custom_out = std.path.join(iso_dir, "bssh.service")
+    let _ = run_service_command(ServiceOptions {
+        action: "install",
+        os_override: "linux",
+        dry_run: false,
+        out_path: custom_out.clone(),
+        port: 7722u16,
+        web_port: 7780u16,
+        web_host: "127.0.0.1",
+        no_web: false,
+    })?
+    let st_svc = run_service_command(ServiceOptions {
+        action: "status",
+        os_override: "linux",
+        dry_run: false,
+        out_path: custom_out.clone(),
+        port: 7722u16,
+        web_port: 7780u16,
+        web_host: "127.0.0.1",
+        no_web: false,
+    })?
+    if !st_svc.installed {
+        fail BsshError.Config { msg: "service status did not detect installed temp manifest" }
+    }
+    let _ = run_service_command(ServiceOptions {
+        action: "uninstall",
+        os_override: "linux",
+        dry_run: false,
+        out_path: custom_out,
+        port: 7722u16,
+        web_port: 7780u16,
+        web_host: "127.0.0.1",
+        no_web: false,
+    })?
+
+    // 2. Fast `<50ms` `bssh doctor` on isolated config dir
+    let doc = run_doctor_for_config(iso_dir)
+    if !doc.ok || doc.elapsed_ms >= 50 {
+        fail BsshError.Config { msg: "doctor failed or too slow (ok=${doc.ok}, elapsed=${doc.elapsed_ms}ms)" }
+    }
+
+    // 3. Zero-key-arg MCP tool calls (`bssh_doctor`, `bssh_sessions`, `bssh_run`, `bssh_fleet`)!
+    let mcfg = McpConfig { ssh_config: "", mux_dir: iso_mux, config_dir: iso_dir }
+    let r_doc = mcp_handle_message(
+        "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/call\",\"params\":{\"name\":\"bssh_doctor\",\"arguments\":{}}}",
+        mcfg,
+    ) ?? ""
+    if !r_doc.contains("\"isError\":false") || !r_doc.contains("\\\"ok\\\":true") || !r_doc.contains("ed25519_key") {
+        fail BsshError.Proto { msg: "MCP bssh_doctor failed: $r_doc" }
+    }
+
+    let r_sess = mcp_handle_message(
+        "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\",\"params\":{\"name\":\"bssh_sessions\",\"arguments\":{\"action\":\"list\"}}}",
+        mcfg,
+    ) ?? ""
+    if !r_sess.contains("\"isError\":false") || !r_sess.contains("\\\"ok\\\":true") || !r_sess.contains("\\\"action\\\":\\\"list\\\"") {
+        fail BsshError.Proto { msg: "MCP zero-arg bssh_sessions failed: $r_sess" }
+    }
+
+    let r_run = mcp_handle_message(
+        "{\"jsonrpc\":\"2.0\",\"id\":103,\"method\":\"tools/call\",\"params\":{\"name\":\"bssh_run\",\"arguments\":{\"host\":\"local\",\"cmd\":\"echo MCP_ZERO_ARG_OK_16\",\"filter\":true}}}",
+        mcfg,
+    ) ?? ""
+    if !r_run.contains("\"isError\":false") || !r_run.contains("\\\"ok\\\":true") || !r_run.contains("MCP_ZERO_ARG_OK_16") {
+        fail BsshError.Proto { msg: "MCP zero-arg bssh_run failed: $r_run" }
+    }
+
+    let r_fleet = mcp_handle_message(
+        "{\"jsonrpc\":\"2.0\",\"id\":104,\"method\":\"tools/call\",\"params\":{\"name\":\"bssh_fleet\",\"arguments\":{}}}",
+        mcfg,
+    ) ?? ""
+    if !r_fleet.contains("\"isError\":false") || !r_fleet.contains("\\\"ok\\\":true") || !r_fleet.contains("\\\"alias\\\":\\\"local\\\"") {
+        fail BsshError.Proto { msg: "MCP zero-arg bssh_fleet failed: $r_fleet" }
+    }
+
+    if r_doc.contains("BEGIN OPENSSH PRIVATE KEY") || r_run.contains("BEGIN OPENSSH PRIVATE KEY") || r_fleet.contains("BEGIN OPENSSH PRIVATE KEY") {
+        fail BsshError.Auth { msg: "SECURITY FAILURE: private key leaked in MCP response" }
+    }
+
+    "launchd+systemd dry-run manifests verified, doctor ok in ${doc.elapsed_ms}ms (<50ms), zero-key-arg MCP (bssh_doctor, bssh_sessions, bssh_run, bssh_fleet) passed with 0 key leaks"
+}
+
 /// Runs the complete isolated loopback adversarial security & stress torture suite (12/12).
 pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let tmp = try {
@@ -1404,7 +2029,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
 
     let stop_flag = Atomic.new(false)
     let conn_count = Atomic.new(0u64)
-    let checks: Vec<TortureCheckItem> = Vec.with_capacity(12)
+    let checks: Vec<TortureCheckItem> = Vec.with_capacity(16)
     let passed: u64 = 0
 
     // Transfer linear listeners cleanly into the daemon fork via one-shot channels
@@ -1584,6 +2209,62 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
                 checks.push(TortureCheckItem { name: "pwa_offline_zero_cdn_and_rss", passed: true, detail, elapsed_ms: d12 })
             }
             .Err(e) => checks.push(TortureCheckItem { name: "pwa_offline_zero_cdn_and_rss", passed: false, detail: "$e", elapsed_ms: d12 }),
+        }
+
+        // Check 13 (Slice 3)
+        let t13 = std.perf.now_ns()
+        let r13: Result<str, BsshError> = try { check_13_zero_flag_defaults_and_did_you_mean(root)? }
+        let d13 = (std.perf.now_ns() - t13) / 1_000_000u64
+        match r13 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "zero_flag_defaults_and_did_you_mean", passed: true, detail, elapsed_ms: d13 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "zero_flag_defaults_and_did_you_mean", passed: false, detail: "$e", elapsed_ms: d13 }),
+        }
+
+        // Check 14 (Slice 3)
+        let t14 = std.perf.now_ns()
+        let r14: Result<str, BsshError> = try { check_14_qr_pairing_and_url_scrub(web_addr, web_token)? }
+        let d14 = (std.perf.now_ns() - t14) / 1_000_000u64
+        match r14 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "qr_pairing_and_url_scrub", passed: true, detail, elapsed_ms: d14 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "qr_pairing_and_url_scrub", passed: false, detail: "$e", elapsed_ms: d14 }),
+        }
+
+        // Check 15 (Slice 3)
+        let t15 = std.perf.now_ns()
+        let r15: Result<str, BsshError> = try { check_15_live_dual_subscriber_streaming_and_mobile_qol(addr_str, key_path, kp, web_addr, web_token)? }
+        let d15 = (std.perf.now_ns() - t15) / 1_000_000u64
+        match r15 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "live_dual_subscriber_streaming_and_mobile_qol", passed: true, detail, elapsed_ms: d15 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "live_dual_subscriber_streaming_and_mobile_qol", passed: false, detail: "$e", elapsed_ms: d15 }),
+        }
+
+        // Check 16 (Slice 3)
+        let t16 = std.perf.now_ns()
+        let r16: Result<str, BsshError> = try {
+            check_16_service_manifests_doctor_and_zero_arg_mcp(TortureCheck16Ctx {
+                addr_str: addr_str.clone(),
+                key_path: key_path.clone(),
+                work_root: root.clone(),
+                web_addr: web_addr.clone(),
+                web_token: web_token.clone(),
+            })?
+        }
+        let d16 = (std.perf.now_ns() - t16) / 1_000_000u64
+        match r16 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "service_manifests_doctor_and_zero_arg_mcp", passed: true, detail, elapsed_ms: d16 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "service_manifests_doctor_and_zero_arg_mcp", passed: false, detail: "$e", elapsed_ms: d16 }),
         }
 
         stop_flag.store(true, std.sync.Ordering.Release)

@@ -500,7 +500,7 @@ test "ssh_config_parser_and_controlmaster_args" {
 }
 
 test "mcp_dual_framing_and_error_recovery" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
         let cfg = McpConfig { ssh_config: "", mux_dir: "" }
         let p = "{\"jsonrpc\":\"2.0\",\"id\":\"req-1\",\"method\":\"ping\"}"
         let cl = "Content-Length: ${p.len()}\r\n\r\n$p"
@@ -652,11 +652,78 @@ test "web_auth_modes_and_pwa_assets_zero_cdn" {
     assert !svg.contains("http://") && !svg.contains("https://")
 }
 
+test "levenshtein_did_you_mean_suggestions" {
+    assert damerau_levenshtein("shell", "shell") == 0
+    assert damerau_levenshtein("shlel", "shell") == 1
+    assert damerau_levenshtein("mian", "main") == 1
+    assert suggest_subcommand("shlel") == .Some("shell")
+    assert suggest_subcommand("stauts") == .Some("status")
+    assert suggest_subcommand("doctro") == .Some("doctor")
+    assert suggest_subcommand("completely-unrelated-xyz") == .None
+
+    let aliases: Vec<str> = ["local", "gpu-box", "prod-web"]
+    assert suggest_host_alias("gpu-bxo", aliases) == .Some("gpu-box")
+    assert suggest_host_alias("prod-wbe", aliases) == .Some("prod-web")
+}
+
+test "qr_code_iso_format_bits_versions_and_utf8_render" {
+    // ISO/IEC 18004 EC-Level L format bit exact reference vectors for masks 0..7
+    assert qr_format_bits_l(0u8) == 0x77C4u16
+    assert qr_format_bits_l(1u8) == 0x72F3u16
+    assert qr_format_bits_l(2u8) == 0x7DAAu16
+    assert qr_format_bits_l(3u8) == 0x789Du16
+    assert qr_format_bits_l(4u8) == 0x662Fu16
+    assert qr_format_bits_l(5u8) == 0x6318u16
+    assert qr_format_bits_l(6u8) == 0x6C41u16
+    assert qr_format_bits_l(7u8) == 0x6976u16
+
+    // Version 2 (short URL) & Version 5 (long pairing URL)
+    let q2 = generate_qr_code("http://127.0.0.1:7780/")?
+    assert q2.version == 2
+    assert q2.size == 25
+    assert q2.get(0, 0) && q2.get(3, 3) && !q2.get(1, 1)
+    assert q2.get(4 * 2 + 9, 8) // dark module invariant
+
+    let long_url = "http://100.64.0.10:7780/?pair=ot_0123456789abcdef0123456789abcdef0123456789abcdef"
+    let q5 = generate_qr_code(long_url)?
+    assert q5.version >= 4 && q5.version <= 6
+    let art = render_qr_utf8(q5)
+    assert art.contains("▀") && art.contains("▄") && art.contains("█")
+}
+
+test "hosts_toml_parser_completions_and_signed_pair_tokens" {
+    let toml = "# fleet config\n[hosts.dev]\naddr = \"100.64.0.10:7722\"\nkey = \"~/keys/dev_ed25519\"\n\n[legacy]\nhostname = \"192.0.2.50\"\nuser = \"ops\"\nport = 2200\nfallback_ssh = true\n"
+    let parsed = parse_hosts_toml(toml, "/home/demo")
+    assert parsed.len() == 2
+    assert parsed[0].alias == "dev"
+    assert parsed[0].addr == "100.64.0.10:7722"
+    assert parsed[0].key == "/home/demo/keys/dev_ed25519"
+    assert !parsed[0].fallback_ssh
+    assert parsed[1].alias == "legacy"
+    assert parsed[1].hostname == "192.0.2.50"
+    assert parsed[1].ssh_port == 2200u16
+    assert parsed[1].fallback_ssh
+
+    let z = generate_completion_script("zsh")?
+    let b = generate_completion_script("bash")?
+    let f = generate_completion_script("fish")?
+    assert z.contains("#compdef bssh")
+    assert b.contains("complete -F _bssh_completions bssh")
+    assert f.contains("complete -c bssh")
+    assert (try { generate_completion_script("powershell")? }) is .Err(_)
+
+    let wtok = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    let ptok = derive_signed_pair_token(wtok, "0123456789abcdef")
+    assert verify_signed_pair_token(wtok, ptok)
+    assert !verify_signed_pair_token(wtok, "${ptok}x")
+    assert !verify_signed_pair_token("wrong-secret", ptok)
+}
+
 test "full_torture_suite_passes_100_percent" {
     provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
         let rep = run_torture_suite()?
         assert rep.ok
-        assert rep.passed == 12
-        assert rep.total == 12
+        assert rep.passed == 16
+        assert rep.total == 16
     }
 }

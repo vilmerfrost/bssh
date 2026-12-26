@@ -28,6 +28,7 @@ pub shareable extern service PtyShim {
     fn kill_reap(child_pid: i32, master_fd: i32) -> i32 = "bssh_pty_kill";
     fn close_fd(fd: i32) -> i32 = "bssh_pty_close_fd";
     fn pid_alive(pid: i32) -> i32 = "bssh_pty_pid_alive";
+    fn stop_pid(pid: i32) -> i32 = "bssh_pty_stop_pid";
     fn poll_many(
         @ptr fds: [i32],
         count: u32,
@@ -866,7 +867,8 @@ pub fn run_pty_pump(mgr: view Mutex<PtyManager>, stop_flag: Atomic<bool>) needs 
             }
         }
 
-        let prc = PtyShim.poll_many(fds, count.to_u32(), 15, mut ready)
+        let wait_ms: i32 = if count == 0 { 5i32 } else { 15i32 }
+        let prc = PtyShim.poll_many(fds, count.to_u32(), wait_ms, mut ready)
         if count == 0 {
             continue
         }

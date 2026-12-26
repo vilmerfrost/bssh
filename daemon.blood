@@ -8,6 +8,7 @@ pub struct DaemonConfig {
     pub listen: str,
     pub authorized_keys_path: str,
     pub pid_file: str,
+    pub state_file: str = "",
     pub idle_timeout_s: u64,
     pub allow_public: bool,
     pub web_listen: str = "",
@@ -690,6 +691,8 @@ pub fn serve_daemon_with_web(
 
     let replay = Mutex.new(ReplayCache.new(8192))
     defer { let _ = Mutex.into_inner(move replay) }
+    let pair_store = Mutex.new(PairTokenStore.new())
+    defer { let _ = Mutex.into_inner(move pair_store) }
     let pty_mgr = Mutex.new(PtyManager.new())
     defer {
         PtyManager.destroy(Mutex.into_inner(move pty_mgr))
@@ -717,7 +720,7 @@ pub fn serve_daemon_with_web(
                             handle_daemon_connection(move fd, auth_keys, replay, pty_mgr, last_activity_ns, conn_count)
                         }
                         .Web { fd } => {
-                            handle_web_connection(move fd, web_token, pty_mgr, last_activity_ns)
+                            handle_web_connection(move fd, web_token, pair_store, pty_mgr, last_activity_ns)
                         }
                     }
                     let _ = active_conns.fetch_sub(1, std.sync.Ordering.Relaxed)
@@ -835,6 +838,8 @@ pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Env, std.sys.Net, std.sys.P
         fail io_err(e)
     } }
 
+    let bound_web_addr = ""
+    let bound_web_port: u16 = 0u16
     let web_listener: Option<std.os.Fd> = match web_addr_opt {
         .Some(waddr) => {
             let wfd_res: Result<std.os.Fd, std.sys.IoError> = try {
@@ -845,7 +850,9 @@ pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Env, std.sys.Net, std.sys.P
                     let wport_res: Result<u16, std.sys.IoError> = try { std.sys.Net.local_port(wfd)? }
                     match wport_res {
                         .Ok(wport) => {
-                            std.sys.Stdio.eprintln("bssh web bridge listening on http://${waddr.ip().text()}:$wport (token=$web_tok_src)")
+                            bound_web_port = wport
+                            bound_web_addr = "${waddr.ip().text()}:$wport"
+                            std.sys.Stdio.eprintln("bssh web bridge listening on http://$bound_web_addr (token=$web_tok_src)")
                             if web_tok_generated && web_tok_src == "ephemeral" {
                                 std.sys.Stdio.eprintln("bssh web token (printed once): $web_token")
                             }
@@ -867,12 +874,33 @@ pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Env, std.sys.Net, std.sys.P
         .None => .None,
     }
 
+    let pid = std.sys.Process.pid()
     if !cfg.pid_file.is_empty() {
-        let pid = std.sys.Process.pid()
         let pid_res: Result<(), BsshError> = try {
             write_file_atomic_mode(cfg.pid_file, "$pid\n", 0o644u32)?
         }
         if pid_res is .Err(e) {
+            close_opt_fd(move web_listener)
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+
+    if !cfg.state_file.is_empty() {
+        let bound_addr = "${addr.ip().text()}:$bound_port"
+        let wurl = if !bound_web_addr.is_empty() { "http://$bound_web_addr/" } else { "" }
+        let st_json = std.json.encode(DaemonStateJson {
+            pid: pid.to_i32(),
+            addr: bound_addr,
+            web_addr: bound_web_addr.clone(),
+            web_url: wurl,
+            port: bound_port,
+            web_port: bound_web_port,
+        })
+        let st_res: Result<(), BsshError> = try {
+            write_file_atomic_mode(cfg.state_file, "$st_json\n", 0o600u32)?
+        }
+        if st_res is .Err(e) {
             close_opt_fd(move web_listener)
             std.sys.Net.close_quiet(move listener)
             fail e

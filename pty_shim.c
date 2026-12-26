@@ -334,6 +334,30 @@ int32_t bssh_pty_pid_alive(int32_t pid) {
     return errno == EPERM ? 1 : 0;
 }
 
+int32_t bssh_pty_stop_pid(int32_t pid) {
+    if (pid <= 0) {
+        return 0;
+    }
+    if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
+        return 0;
+    }
+    (void)kill((pid_t)pid, SIGTERM);
+    for (int i = 0; i < 150; i++) {
+        bssh_sleep_ms(10);
+        if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
+            return 0;
+        }
+    }
+    (void)kill((pid_t)pid, SIGKILL);
+    for (int i = 0; i < 50; i++) {
+        bssh_sleep_ms(10);
+        if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
+            return 0;
+        }
+    }
+    return bssh_pty_pid_alive(pid) ? -1 : 0;
+}
+
 int32_t bssh_pty_poll_many(
     const int32_t *fds,
     uint32_t count,

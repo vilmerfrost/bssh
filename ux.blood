@@ -1,0 +1,1670 @@
+namespace bssh
+
+pub const DEFAULT_DAEMON_PORT: u16 = 7722u16
+pub const DEFAULT_WEB_PORT: u16 = 7780u16
+
+pub struct BsshPaths {
+    pub config_dir: str,
+    pub key_path: str,
+    pub authorized_keys_path: str,
+    pub web_token_path: str,
+    pub pid_file: str,
+    pub state_file: str,
+    pub mux_dir: str,
+    pub hosts_toml_path: str,
+    pub isolated_env: bool,
+}
+
+@derive(std.Json)
+pub struct DaemonStateJson {
+    pub pid: i32 = 0,
+    pub addr: str = "",
+    pub web_addr: str = "",
+    pub web_url: str = "",
+    pub port: u16 = 0u16,
+    pub web_port: u16 = 0u16,
+}
+
+@derive(std.Json)
+pub struct BsshHostConfig {
+    pub alias: str,
+    pub addr: str,
+    pub key: str,
+    pub user: str,
+    pub hostname: str,
+    pub ssh_port: u16,
+    pub fallback_ssh: bool,
+    pub source: str,
+}
+
+pub struct ResolvedTarget {
+    pub input: str,
+    pub alias: str,
+    pub addr: str,
+    pub key_path: str,
+    pub mux_sock: str,
+    pub fallback_ssh: bool,
+    pub matched: bool,
+    pub suggestion: str,
+}
+
+pub struct UpOptions {
+    pub port: u16 = DEFAULT_DAEMON_PORT,
+    pub web_port: u16 = DEFAULT_WEB_PORT,
+    pub web_host: str = "AUTO",
+    pub no_web: bool = false,
+    pub bin_override: str = "",
+}
+
+@derive(std.Json)
+pub struct UpResult {
+    pub ok: bool,
+    pub already_running: bool,
+    pub pid: i32,
+    pub addr: str,
+    pub web_addr: str,
+    pub web_url: str,
+    pub key_path: str,
+    pub config_dir: str,
+    pub rtt_us: u64,
+}
+
+@derive(std.Json)
+pub struct DownResult {
+    pub ok: bool,
+    pub was_running: bool,
+    pub stopped_pid: i32,
+    pub detail: str,
+}
+
+@derive(std.Json)
+pub struct StatusResult {
+    pub ok: bool,
+    pub running: bool,
+    pub pid: i32,
+    pub rss_kb: u64,
+    pub rtt_us: u64,
+    pub addr: str,
+    pub web_addr: str,
+    pub web_url: str,
+    pub active_sessions: u64,
+    pub config_dir: str,
+}
+
+@derive(std.Json)
+pub struct QrResult {
+    pub ok: bool,
+    pub url: str,
+    pub version: u64,
+    pub size: u64,
+    pub one_time: bool,
+    pub qr: str,
+}
+
+@derive(std.Json)
+pub struct ServiceResult {
+    pub ok: bool,
+    pub action: str,
+    pub os: str,
+    pub path: str,
+    pub dry_run: bool,
+    pub installed: bool,
+    pub running: bool,
+    pub pid: i32,
+    pub manifest: str,
+}
+
+@derive(std.Json)
+pub struct DoctorCheck {
+    pub name: str,
+    pub ok: bool,
+    pub detail: str,
+}
+
+@derive(std.Json)
+pub struct DoctorReport {
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    pub config_dir: str,
+    pub checks: Vec<DoctorCheck>,
+}
+
+@derive(std.Json)
+pub struct FleetHostStatus {
+    pub alias: str,
+    pub target: str,
+    pub mode: str,
+    pub reachable: bool,
+    pub rtt_us: u64,
+    pub detail: str,
+}
+
+@derive(std.Json)
+pub struct FleetReport {
+    pub ok: bool,
+    pub total: u64,
+    pub up: u64,
+    pub elapsed_ms: u64,
+    pub hosts: Vec<FleetHostStatus>,
+}
+
+// --- Config Directory & Smart Defaults ---
+
+priv fn fs_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn fs_remove_quiet(path: str) needs { std.sys.Fs } {
+    if path.is_empty() {
+        return
+    }
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Resolves `<config_dir>` using `override_dir` if non-empty, else `$BSSH_CONFIG_DIR`, else `~/.config/bssh`.
+pub fn resolve_bssh_paths_for(override_dir: str) -> BsshPaths needs { std.sys.Env, std.sys.Fs } {
+    let isolated_env = false
+    let config_dir = ""
+    if !override_dir.trim().is_empty() {
+        config_dir = override_dir.trim()
+        isolated_env = true
+    } else if std.sys.Env.var("BSSH_CONFIG_DIR") is .Some(v) && !v.trim().is_empty() {
+        config_dir = v.trim()
+        isolated_env = true
+    } else if std.sys.Env.var("HOME") is .Some(h) && !h.is_empty() {
+        config_dir = std.path.join(h, ".config/bssh")
+    } else {
+        config_dir = "/tmp/bssh-config"
+    }
+
+    let cfg_key = std.path.join(config_dir, "id_ed25519")
+    let key_path = if fs_exists_quiet(cfg_key) {
+        cfg_key.clone()
+    } else if !isolated_env {
+        if std.sys.Env.var("HOME") is .Some(h) && !h.is_empty() {
+            let ssh_key = std.path.join(h, ".ssh/id_ed25519")
+            if fs_exists_quiet(ssh_key) { ssh_key } else { cfg_key.clone() }
+        } else {
+            cfg_key.clone()
+        }
+    } else {
+        cfg_key.clone()
+    }
+
+    BsshPaths {
+        config_dir: config_dir.clone(),
+        key_path,
+        authorized_keys_path: std.path.join(config_dir, "authorized_keys"),
+        web_token_path: std.path.join(config_dir, "web.token"),
+        pid_file: std.path.join(config_dir, "daemon.pid"),
+        state_file: std.path.join(config_dir, "daemon.json"),
+        mux_dir: std.path.join(config_dir, "mux"),
+        hosts_toml_path: std.path.join(config_dir, "hosts.toml"),
+        isolated_env,
+    }
+}
+
+/// Resolves `<config_dir>` honoring `$BSSH_CONFIG_DIR` (defaulting to `~/.config/bssh`).
+pub fn resolve_bssh_paths() -> BsshPaths needs { std.sys.Env, std.sys.Fs } {
+    resolve_bssh_paths_for("")
+}
+
+pub fn read_daemon_state(paths: BsshPaths) -> Option<DaemonStateJson> needs { std.sys.Fs } {
+    if !fs_exists_quiet(paths.state_file) {
+        return .None
+    }
+    let txt_res: Result<str, BsshError> = try {
+        try {
+            std.sys.Fs.read_text(paths.state_file)?
+        } catch {
+            std.sys.IoError { .. } => fail BsshError.Io { msg: "read state failed" },
+            std.Malformed { .. } => fail BsshError.Config { msg: "bad utf8 in daemon.json" },
+        }
+    }
+    let .Ok(txt) = txt_res else { return .None }
+    match (try { std.json.decode<DaemonStateJson>(txt)? }) {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+}
+
+pub fn read_daemon_pid(paths: BsshPaths) -> Option<i32> needs { std.sys.Fs } {
+    if !fs_exists_quiet(paths.pid_file) {
+        return .None
+    }
+    let txt_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(paths.pid_file)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = txt_opt else { return .None }
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    if parsed is .Some(v) && v > 0 {
+        .Some(v.to_i32())
+    } else {
+        .None
+    }
+}
+
+pub fn default_daemon_addr(paths: BsshPaths) -> str needs { std.sys.Fs } {
+    if read_daemon_state(paths) is .Some(st) && !st.addr.is_empty() {
+        return st.addr
+    }
+    "127.0.0.1:${DEFAULT_DAEMON_PORT}"
+}
+
+pub fn default_web_addr(paths: BsshPaths) -> str needs { std.sys.Fs } {
+    if read_daemon_state(paths) is .Some(st) && !st.web_addr.is_empty() {
+        return st.web_addr
+    }
+    "127.0.0.1:${DEFAULT_WEB_PORT}"
+}
+
+pub fn safe_mux_sock_for(mux_dir: str, alias: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(alias.len() + 8)
+    b.push_str("m_")
+    for i in 0..alias.len() {
+        let ch = alias.byte(i)
+        let ok = (ch >= 48u8 && ch <= 57u8)
+            || (ch >= 65u8 && ch <= 90u8)
+            || (ch >= 97u8 && ch <= 122u8)
+            || ch == 45u8
+            || ch == 95u8
+        if ok {
+            b.push_byte(ch)
+        } else {
+            b.push_byte(95u8)
+        }
+    }
+    b.push_str(".sock")
+    let fname = std.text.from_utf8_lossy(b.into_vec())
+    let candidate = std.path.join(mux_dir, fname)
+    // macOS Unix socket sun_path limit is 104 bytes; fall back to /tmp short hash if path is too long
+    if candidate.len() >= 96 {
+        let dig = std.crypto.sha256(candidate)
+        let h = std.enc.hex_32(dig)
+        return "/tmp/bssh_${h[0..16]}.sock"
+    }
+    candidate
+}
+
+// --- Pure-Blood `hosts.toml` Parser & Unified Host Resolution ---
+
+priv fn unquote_toml_str(v: str) -> str {
+    let t = v.trim()
+    if t.len() >= 2 {
+        let f = t.byte(0)
+        let l = t.byte(t.len() - 1)
+        if (f == 34u8 && l == 34u8) || (f == 39u8 && l == 39u8) {
+            return t[1..(t.len() - 1)].clone()
+        }
+    }
+    t
+}
+
+priv fn strip_toml_comment(line: str) -> str {
+    let in_dq = false
+    let in_sq = false
+    for i in 0..line.len() {
+        let ch = line.byte(i)
+        if ch == 34u8 && !in_sq {
+            in_dq = !in_dq
+        } else if ch == 39u8 && !in_dq {
+            in_sq = !in_sq
+        } else if ch == 35u8 && !in_dq && !in_sq {
+            return line[0..i].trim()
+        }
+    }
+    line.trim()
+}
+
+/// Parses `<config_dir>/hosts.toml` supporting `[hosts.<alias>]` or `[<alias>]` tables.
+pub fn parse_hosts_toml(text: str, home_dir: str) -> Vec<BsshHostConfig> {
+    let out: Vec<BsshHostConfig> = Vec.new()
+    let has_cur = false
+    let cur = BsshHostConfig {
+        alias: "",
+        addr: "",
+        key: "",
+        user: "",
+        hostname: "",
+        ssh_port: 22u16,
+        fallback_ssh: false,
+        source: "hosts.toml",
+    }
+
+    let lines = text.lines()
+    for raw_line in lines {
+        let line = strip_toml_comment(raw_line)
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") && line.len() > 2 {
+            if has_cur && !cur.alias.is_empty() {
+                out.push(move cur)
+            }
+            let sec = line[1..(line.len() - 1)].trim()
+            let alias = if sec.starts_with("hosts.") && sec.len() > 6 {
+                unquote_toml_str(sec[6..sec.len()].trim())
+            } else {
+                unquote_toml_str(sec)
+            }
+            cur = BsshHostConfig {
+                alias,
+                addr: "",
+                key: "",
+                user: "",
+                hostname: "",
+                ssh_port: 22u16,
+                fallback_ssh: false,
+                source: "hosts.toml",
+            }
+            has_cur = true
+            continue
+        }
+        if !has_cur {
+            continue
+        }
+        let eq_res: Result<u64, std.NotFound> = try { line.find("=")? }
+        if eq_res is .Ok(pos) {
+            let k = ascii_lower(line[0..pos].trim())
+            let v = unquote_toml_str(line[(pos + 1)..line.len()].trim())
+            if k == "addr" {
+                cur.addr = v
+            } else if k == "key" || k == "identity_file" {
+                cur.key = expand_tilde_with_home(v, home_dir)
+            } else if k == "user" {
+                cur.user = v
+            } else if k == "hostname" || k == "host" {
+                cur.hostname = v
+            } else if k == "port" || k == "ssh_port" {
+                let p_opt: Option<u64> = try {
+                    .Some(std.num.parse_u64(v)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                if p_opt is .Some(p) && p > 0 && p <= 65535 {
+                    cur.ssh_port = p.to_u16()
+                }
+            } else if k == "fallback_ssh" {
+                cur.fallback_ssh = v == "true" || v == "1"
+            }
+        }
+    }
+    if has_cur && !cur.alias.is_empty() {
+        out.push(move cur)
+    }
+    out
+}
+
+/// Loads all configured hosts from `hosts.toml` + read-only SSH config (isolated tests stay isolated!).
+pub fn load_all_hosts(
+    paths: BsshPaths,
+    ssh_config_override: str,
+) -> Vec<BsshHostConfig> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let out: Vec<BsshHostConfig> = Vec.new()
+    let seen: Set<str> = Set.new()
+
+    if fs_exists_quiet(paths.hosts_toml_path) {
+        let txt_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(paths.hosts_toml_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if txt_opt is .Some(txt) {
+            let toml_hosts = parse_hosts_toml(txt, home)
+            for h in move toml_hosts {
+                if !seen.contains(h.alias) {
+                    seen.insert(h.alias.clone())
+                    out.push(move h)
+                }
+            }
+        }
+    }
+
+    // Only read ~/.ssh/config when explicitly provided OR not running in an isolated $BSSH_CONFIG_DIR
+    if !ssh_config_override.is_empty() || !paths.isolated_env {
+        let ssh_res: Result<SshConfig, BsshError> = try {
+            load_ssh_config_readonly(ssh_config_override)?
+        }
+        if ssh_res is .Ok(cfg) {
+            let ssh_hosts = list_ssh_hosts(cfg)
+            for sh in ssh_hosts {
+                if !seen.contains(sh.alias) {
+                    seen.insert(sh.alias.clone())
+                    out.push(BsshHostConfig {
+                        alias: sh.alias,
+                        addr: "",
+                        key: sh.identity_file,
+                        user: sh.user,
+                        hostname: sh.hostname,
+                        ssh_port: sh.port,
+                        fallback_ssh: true,
+                        source: "ssh_config",
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn list_all_host_aliases(
+    paths: BsshPaths,
+    ssh_config_override: str,
+) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let hosts = load_all_hosts(paths, ssh_config_override)
+    let out: Vec<str> = Vec.with_capacity(hosts.len() + 1)
+    out.push("local")
+    for h in hosts {
+        if h.alias != "local" {
+            out.push(h.alias.clone())
+        }
+    }
+    out
+}
+
+/// Resolves a CLI/MCP target (`""`, `"local"`, `ip:port`, `hosts.toml` alias, or `~/.ssh/config` alias).
+pub fn resolve_target_host(
+    paths: BsshPaths,
+    target: str,
+    key_override: str,
+    ssh_config_override: str,
+) -> ResolvedTarget needs { std.sys.Env, std.sys.Fs } {
+    let def_addr = default_daemon_addr(paths)
+    let def_key = if !key_override.is_empty() { key_override.clone() } else { paths.key_path.clone() }
+    let t = target.trim()
+
+    if t.is_empty() || t == "local" || t == "localhost" {
+        return ResolvedTarget {
+            input: t,
+            alias: "local",
+            addr: def_addr,
+            key_path: def_key,
+            mux_sock: safe_mux_sock_for(paths.mux_dir, "local"),
+            fallback_ssh: false,
+            matched: true,
+            suggestion: "",
+        }
+    }
+
+    // Raw socket address (ip:port)
+    let parsed_addr: Result<std.sys.SocketAddr, std.Malformed> = try { std.sys.SocketAddr.parse(t)? }
+    if parsed_addr is .Ok(_) {
+        return ResolvedTarget {
+            input: t.clone(),
+            alias: t.clone(),
+            addr: t.clone(),
+            key_path: def_key,
+            mux_sock: safe_mux_sock_for(paths.mux_dir, t),
+            fallback_ssh: false,
+            matched: true,
+            suggestion: "",
+        }
+    }
+
+    // Search configured hosts (hosts.toml + ~/.ssh/config)
+    let hosts = load_all_hosts(paths, ssh_config_override)
+    let aliases: Vec<str> = Vec.with_capacity(hosts.len() + 1)
+    aliases.push("local")
+    for h in hosts {
+        aliases.push(h.alias.clone())
+        if h.alias == t {
+            let eff_key = if !key_override.is_empty() {
+                key_override.clone()
+            } else if !h.key.is_empty() {
+                h.key.clone()
+            } else {
+                paths.key_path.clone()
+            }
+            let use_fb = h.fallback_ssh || h.addr.is_empty()
+            let eff_addr = if !h.addr.is_empty() { h.addr.clone() } else { h.alias.clone() }
+            return ResolvedTarget {
+                input: t,
+                alias: h.alias.clone(),
+                addr: eff_addr,
+                key_path: eff_key,
+                mux_sock: safe_mux_sock_for(paths.mux_dir, h.alias),
+                fallback_ssh: use_fb,
+                matched: true,
+                suggestion: "",
+            }
+        }
+    }
+
+    let sug = suggest_host_alias(t, aliases) ?? ""
+    ResolvedTarget {
+        input: t.clone(),
+        alias: t.clone(),
+        addr: t,
+        key_path: def_key,
+        mux_sock: "",
+        fallback_ssh: false,
+        matched: false,
+        suggestion: sug,
+    }
+}
+
+// --- Tailscale IPv4 Auto-Detection & RSS Helper ---
+
+priv fn find_tailscale_bin() -> Option<str> needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/usr/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ]
+    for p in candidates {
+        if fs_exists_quiet(p) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// Detects local Tailscale IPv4 address (`tailscale ip -4`), returning `.None` cleanly if absent/offline.
+pub fn detect_tailscale_ipv4(timeout_ms: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(ts_bin) = find_tailscale_bin() else {
+        return .None
+    }
+    let tmo = if timeout_ms == 0 { 1000u64 } else { timeout_ms }
+    let cmd = std.sys.Command {
+        program: ts_bin,
+        args: ["ip", "-4"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: tmo * 1_000_000u64,
+    }
+    let out_res: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
+    let .Ok(out) = out_res else { return .None }
+    if !(out.status == (std.sys.Exit.Code { code: 0u8 })) {
+        return .None
+    }
+    let text = std.text.from_utf8_lossy(out.stdout)
+    let lines = text.lines()
+    for line in lines {
+        let cand = line.trim()
+        if cand.is_empty() {
+            continue
+        }
+        if (try { std.sys.SocketAddr.parse("${cand}:7780")? }) is .Ok(_) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+pub fn ux_read_rss_kb(pid: i32) -> u64 needs { std.sys.Process } {
+    if pid <= 0 {
+        return 0
+    }
+    let cmd = std.sys.Command {
+        program: "ps",
+        args: ["-o", "rss=", "-p", "$pid"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 1_500_000_000u64,
+    }
+    let out_res: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
+    let .Ok(out) = out_res else { return 0 }
+    let txt = std.text.from_utf8_lossy(out.stdout).trim()
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(txt)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    parsed ?? 0u64
+}
+
+/// Fast direct single encrypted ping (no mux/process spawn overhead) for health checks & fleet probes.
+pub fn ping_direct_once(
+    addr_str: str,
+    key_path: str,
+) -> u64 needs { std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    let kp = load_ed25519_keypair(key_path)?
+    let conn = ClientConn.connect(addr_str, kp)?
+    let res: Result<u64, BsshError> = try { conn.ping_once()? }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(us) => us,
+        .Err(e) => fail e,
+    }
+}
+
+// --- Zero-Flag `up`, `down`, `status` ---
+
+/// Bootstraps `<config_dir>`, `mux/`, `id_ed25519` (`0600`), `authorized_keys`, and `web.token` (`0600`).
+pub fn bootstrap_config_dir(
+    paths: BsshPaths,
+    ensure_web_token: bool,
+) -> (bool, bool) needs { std.sys.Fs, std.sys.Random } fails { BsshError } {
+    try { std.sys.Fs.make_dir_all(paths.config_dir)? } catch { e => fail io_err(e) }
+    try { std.sys.Fs.make_dir_all(paths.mux_dir)? } catch { e => fail io_err(e) }
+
+    let key_created = false
+    if !fs_exists_quiet(paths.key_path) {
+        let kp = write_keypair_files(paths.key_path, "bssh-local")?
+        key_created = true
+        if !fs_exists_quiet(paths.authorized_keys_path) {
+            write_file_atomic_mode(paths.authorized_keys_path, encode_openssh_pubkey_line(kp.pubkey, "bssh-local"), 0o600u32)?
+        }
+    } else if !fs_exists_quiet(paths.authorized_keys_path) {
+        let kp = load_ed25519_keypair(paths.key_path)?
+        write_file_atomic_mode(paths.authorized_keys_path, encode_openssh_pubkey_line(kp.pubkey, "bssh-local"), 0o600u32)?
+    }
+
+    let tok_created = false
+    if ensure_web_token && !fs_exists_quiet(paths.web_token_path) {
+        let tok = generate_web_token()?
+        write_file_atomic_mode(paths.web_token_path, "$tok\n", 0o600u32)?
+        tok_created = true
+    }
+    (key_created, tok_created)
+}
+
+/// Starts local `bssh daemon` cleanly in background, verifies health via encrypted `bssh ping`,
+/// and returns local + mobile URL details.
+pub fn run_up_command(
+    opts: UpOptions,
+) -> UpResult needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } fails { BsshError } {
+    check_killswitch()?
+    let paths = resolve_bssh_paths()
+    let _ = bootstrap_config_dir(paths, !opts.no_web)?
+
+    // Check if an existing daemon in this config_dir is already alive & healthy
+    if read_daemon_pid(paths) is .Some(existing_pid) && PtyShim.pid_alive(existing_pid) != 0 {
+        let existing_addr = default_daemon_addr(paths)
+        let ping_res: Result<u64, BsshError> = try {
+            ping_direct_once(existing_addr, paths.key_path)?
+        }
+        if ping_res is .Ok(rtt_us) {
+            let st_opt = read_daemon_state(paths)
+            let waddr = match st_opt {
+                .Some(st) => st.web_addr,
+                .None => "",
+            }
+            let wurl = if !waddr.is_empty() { "http://$waddr/" } else { "" }
+            return UpResult {
+                ok: true,
+                already_running: true,
+                pid: existing_pid,
+                addr: existing_addr,
+                web_addr: waddr,
+                web_url: wurl,
+                key_path: paths.key_path,
+                config_dir: paths.config_dir,
+                rtt_us,
+            }
+        }
+    }
+
+    // Clear stale pid/state files before spawning
+    fs_remove_quiet(paths.pid_file)
+    fs_remove_quiet(paths.state_file)
+
+    let bin = if !opts.bin_override.is_empty() {
+        opts.bin_override.clone()
+    } else {
+        try { std.sys.Process.self_path()? } catch { e => fail io_err(e) }
+    }
+
+    let eff_web_host = if opts.no_web {
+        ""
+    } else if opts.web_host.is_empty() || ascii_eq_ci(opts.web_host, "AUTO") {
+        detect_tailscale_ipv4(1200) ?? "127.0.0.1"
+    } else {
+        opts.web_host.clone()
+    }
+
+    let listen_spec = "127.0.0.1:${opts.port}"
+    let dargs: Vec<str> = [
+        "daemon",
+        "--listen", listen_spec,
+        "--authorized-keys", paths.authorized_keys_path.clone(),
+        "--pid-file", paths.pid_file.clone(),
+        "--state-file", paths.state_file.clone(),
+    ]
+    if !opts.no_web {
+        dargs.push("--web-listen")
+        dargs.push("${eff_web_host}:${opts.web_port}")
+        dargs.push("--web-token")
+        dargs.push(paths.web_token_path.clone())
+    }
+
+    let cmd = std.sys.Command {
+        program: bin,
+        args: move dargs,
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, sopts)? } catch { e => fail io_err(e) }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(std.sys.IoDetachError { child: ch, error: ioe }) => {
+            std.sys.IoChild.abort(move ch)
+            fail io_err(ioe)
+        }
+    }
+
+    // Wait for daemon.json (written immediately upon bind) and verify via encrypted bssh ping
+    let dummy_fds: [i32; 1] = [-1i32]
+    let dummy_ready: [u8; 1] = [0u8]
+    let bound_state: Option<DaemonStateJson> = .None
+    for _ in 0..150 {
+        if read_daemon_state(paths) is .Some(st) && st.pid > 0 && !st.addr.is_empty() {
+            bound_state = .Some(st)
+            break
+        }
+        let _ = PtyShim.poll_many(dummy_fds, 0u32, 20, mut dummy_ready)
+    }
+    let .Some(st) = bound_state else {
+        fail BsshError.Io { msg: "bssh daemon failed to start within 3s (check port availability)" }
+    }
+
+    let rtt_us: u64 = 0
+    let ping_ok = for _ in 0..25 {
+        let pr: Result<u64, BsshError> = try {
+            ping_direct_once(st.addr, paths.key_path)?
+        }
+        if pr is .Ok(us) {
+            rtt_us = us
+            break true
+        }
+        let _ = PtyShim.poll_many(dummy_fds, 0u32, 20, mut dummy_ready)
+    } else {
+        false
+    }
+    if !ping_ok {
+        fail BsshError.Io { msg: "daemon spawned (pid=${st.pid}) but failed encrypted ping health check on ${st.addr}" }
+    }
+
+    UpResult {
+        ok: true,
+        already_running: false,
+        pid: st.pid,
+        addr: st.addr,
+        web_addr: st.web_addr,
+        web_url: st.web_url,
+        key_path: paths.key_path,
+        config_dir: paths.config_dir,
+        rtt_us,
+    }
+}
+
+/// Stops the local background daemon cleanly via `<config_dir>/daemon.pid`.
+pub fn run_down_command() -> DownResult needs { std.sys.Env, std.sys.Fs, PtyShim } {
+    let paths = resolve_bssh_paths()
+    let pid_opt = read_daemon_pid(paths)
+    let pid = match pid_opt {
+        .Some(p) => p,
+        .None => match read_daemon_state(paths) {
+            .Some(st) => st.pid,
+            .None => 0i32,
+        },
+    }
+    if pid <= 0 {
+        fs_remove_quiet(paths.pid_file)
+        fs_remove_quiet(paths.state_file)
+        return DownResult {
+            ok: true,
+            was_running: false,
+            stopped_pid: 0i32,
+            detail: "no local daemon running",
+        }
+    }
+    let was_alive = PtyShim.pid_alive(pid) != 0
+    let stop_rc = if was_alive { PtyShim.stop_pid(pid) } else { 0i32 }
+    fs_remove_quiet(paths.pid_file)
+    fs_remove_quiet(paths.state_file)
+    DownResult {
+        ok: stop_rc == 0,
+        was_running: was_alive,
+        stopped_pid: pid,
+        detail: if !was_alive {
+            "cleaned stale pid file (pid=$pid was not running)"
+        } else if stop_rc == 0 {
+            "stopped local bssh daemon (pid=$pid)"
+        } else {
+            "failed to stop pid=$pid"
+        },
+    }
+}
+
+/// Checks live local daemon health, PID, RSS, ping RTT, active PTY session count, and web URL.
+pub fn run_status_command() -> StatusResult needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } {
+    let paths = resolve_bssh_paths()
+    let st_opt = read_daemon_state(paths)
+    let pid = match read_daemon_pid(paths) {
+        .Some(p) => p,
+        .None => match st_opt {
+            .Some(st) => st.pid,
+            .None => 0i32,
+        },
+    }
+    let addr = default_daemon_addr(paths)
+    let web_addr = match st_opt {
+        .Some(st) => st.web_addr.clone(),
+        .None => "",
+    }
+    let web_url = match st_opt {
+        .Some(st) => st.web_url.clone(),
+        .None => if !web_addr.is_empty() { "http://$web_addr/" } else { "" },
+    }
+
+    let alive = pid > 0 && PtyShim.pid_alive(pid) != 0
+    let rss_kb: u64 = if alive { ux_read_rss_kb(pid) } else { 0 }
+    let rtt_us: u64 = 0
+    let active_sessions: u64 = 0
+    let healthy = false
+
+    if fs_exists_quiet(paths.key_path) {
+        let pr: Result<u64, BsshError> = try {
+            ping_direct_once(addr, paths.key_path)?
+        }
+        if pr is .Ok(us) {
+            healthy = true
+            rtt_us = us
+            let ls_res: Result<Vec<PtySessionInfo>, BsshError> = try {
+                run_pty_list_command(addr, paths.key_path)?
+            }
+            if ls_res is .Ok(sessions) {
+                active_sessions = sessions.len()
+            }
+        }
+    }
+
+    StatusResult {
+        ok: alive || healthy,
+        running: alive || healthy,
+        pid,
+        rss_kb,
+        rtt_us,
+        addr,
+        web_addr,
+        web_url,
+        active_sessions,
+        config_dir: paths.config_dir,
+    }
+}
+
+// --- One-Tap QR Pairing (`bssh qr`) ---
+
+/// Derives a signed pairing token (`p1.<16-hex-nonce>.<24-hex-mac>`) verifiable in constant time by the daemon.
+pub fn derive_signed_pair_token(web_token: str, nonce_hex: str) -> str {
+    let mac = std.crypto.hmac_sha256(web_token, "bssh-pair-v1:$nonce_hex")
+    let mac_hex = std.enc.hex_32(mac)
+    "p1.${nonce_hex}.${mac_hex[0..24]}"
+}
+
+/// Verifies a signed `p1.<nonce>.<mac24>` pairing token in constant time.
+pub fn verify_signed_pair_token(web_token: str, candidate: str) -> bool {
+    if !candidate.starts_with("p1.") {
+        return false
+    }
+    let rest = candidate[3..candidate.len()]
+    let dot_res: Result<u64, std.NotFound> = try { rest.find(".")? }
+    let .Ok(dpos) = dot_res else { return false }
+    let nonce_hex = rest[0..dpos]
+    let mac_part = rest[(dpos + 1)..rest.len()]
+    if nonce_hex.len() < 8 || nonce_hex.len() > 32 || mac_part.len() != 24 {
+        return false
+    }
+    let expected = derive_signed_pair_token(web_token, nonce_hex)
+    ct_token_eq(expected, candidate)
+}
+
+@derive(std.Json)
+priv struct PairIssueRespJson {
+    pub ok: bool = false,
+    pub pair_token: str = "",
+}
+
+/// Requests a true one-time random pairing token from a running daemon via `POST /api/pair`,
+/// falling back to a fresh signed one-time pairing token when called offline.
+pub fn issue_or_derive_pair_token(
+    web_addr: str,
+    web_token: str,
+) -> (str, bool) needs { std.sys.Net, std.sys.Random } fails { BsshError } {
+    if !web_addr.is_empty() && !web_token.is_empty() {
+        let resp_res: Result<HttpClientResp, BsshError> = try {
+            http_client_request(
+                web_addr,
+                HttpClientReq {
+                    method: "POST",
+                    path: "/api/pair",
+                    extra_headers: "Authorization: Bearer ${web_token}\r\n",
+                },
+                "",
+            )?
+        }
+        if resp_res is .Ok(resp) && resp.status == 200u16 {
+            let body = std.text.from_utf8_lossy(resp.body)
+            if (try { std.json.decode<PairIssueRespJson>(body)? }) is .Ok(parsed) {
+                if parsed.ok && !parsed.pair_token.is_empty() {
+                    return (parsed.pair_token, true)
+                }
+            }
+        }
+    }
+    let raw = random_bytes_32()?
+    let hex = std.enc.hex_32(raw)
+    let nonce = hex[0..16].clone()
+    (derive_signed_pair_token(web_token, nonce), true)
+}
+
+pub fn run_qr_command(
+    url_override: str,
+    web_addr_override: str,
+    token_path_override: str,
+) -> QrResult needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    let paths = resolve_bssh_paths()
+    let final_url = url_override.trim()
+    let one_time = false
+
+    if final_url.is_empty() {
+        let waddr = if !web_addr_override.is_empty() {
+            web_addr_override.clone()
+        } else {
+            default_web_addr(paths)
+        }
+        let tok_path = if !token_path_override.is_empty() {
+            token_path_override.clone()
+        } else {
+            paths.web_token_path.clone()
+        }
+        let web_token = if fs_exists_quiet(tok_path) {
+            let txt = try {
+                std.sys.Fs.read_text(tok_path)?
+            } catch {
+                std.sys.IoError { path: p, .. } => fail BsshError.Io { msg: "cannot read web token: $p" },
+                std.Malformed { .. } => fail BsshError.Config { msg: "invalid utf8 in web token" },
+            }
+            txt.trim()
+        } else {
+            let tok = generate_web_token()?
+            try { std.sys.Fs.make_dir_all(paths.config_dir)? } catch { e => fail io_err(e) }
+            write_file_atomic_mode(tok_path, "$tok\n", 0o600u32)?
+            tok
+        }
+        let (pair_tok, is_ot) = issue_or_derive_pair_token(waddr, web_token)?
+        one_time = is_ot
+        final_url = "http://${waddr}/?pair=${pair_tok}"
+    }
+
+    let qr = generate_qr_code(final_url)?
+    let art = render_qr_utf8(qr)
+    QrResult {
+        ok: true,
+        url: final_url,
+        version: qr.version,
+        size: qr.size,
+        one_time,
+        qr: art,
+    }
+}
+
+// --- Shell Tab-Completions (`bssh completion zsh|bash|fish`) ---
+
+pub fn generate_completion_script(shell: str) -> str fails { BsshError } {
+    let sh = ascii_lower(shell.trim())
+    if sh == "zsh" {
+        return r##"#compdef bssh
+# bssh zsh completion — eval "$(bssh completion zsh)"
+_bssh_sessions() {
+  local -a sessions
+  sessions=(${(f)"$(bssh ls 2>/dev/null | awk '{print $1}')"})
+  _describe 'session' sessions
+}
+_bssh_hosts() {
+  local -a hosts
+  hosts=(local ${(f)"$(bssh hosts 2>/dev/null | awk '{print $1}')"})
+  _describe 'host' hosts
+}
+_bssh() {
+  local -a subcmds flags
+  subcmds=(
+    'up:Start local bssh daemon & mobile web bridge'
+    'down:Stop local bssh daemon'
+    'status:Show live daemon status, RSS & sessions'
+    'shell:Open or attach persistent PTY shell (default: main)'
+    'attach:Attach to an existing PTY session'
+    'ls:List live persistent PTY sessions'
+    'kill:Kill a persistent PTY session'
+    'exec:Execute a command over encrypted bssh'
+    'run:Single-flight sync + exec + remote log filter'
+    'ping:Measure encrypted RTT to daemon'
+    'sync:Content-addressed delta file sync'
+    'qr:Show scannable iPhone pairing QR code'
+    'hosts:List configured hosts from hosts.toml & ssh config'
+    'fleet:Ping all configured hosts in parallel'
+    'doctor:Run fast health diagnostics'
+    'completion:Emit zsh/bash/fish tab-completion script'
+    'service:Install/uninstall/inspect launchd or systemd service'
+    'daemon:Run bssh daemon in foreground'
+    'keygen:Generate OpenSSH Ed25519 keypair'
+    'mcp:Start stdio JSON-RPC 2.0 MCP server'
+    'torture-check:Run loopback security & stress torture suite'
+  )
+  flags=(--port --web-port --web-host --no-web --session --json --filter --sync --key --cwd --dry-run --out --fallback-ssh --all)
+  if (( CURRENT == 2 )); then
+    _describe 'subcommand' subcmds
+    _bssh_hosts
+    return
+  fi
+  case "$words[2]" in
+    attach|kill)
+      _bssh_sessions
+      _values 'flags' --session --json --key
+      ;;
+    completion)
+      _values 'shell' zsh bash fish
+      ;;
+    service)
+      _values 'action' install uninstall status --dry-run --out --os --json
+      ;;
+    *)
+      _bssh_hosts
+      _values 'flags' $flags
+      ;;
+  esac
+}
+compdef _bssh bssh
+"##
+    }
+    if sh == "bash" {
+        return r##"# bssh bash completion — eval "$(bssh completion bash)"
+_bssh_completions() {
+  local cur prev subcmds flags hosts sessions
+  COMPREPLY=()
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  subcmds="up down status shell attach ls kill exec run ping sync qr hosts fleet doctor completion service daemon keygen mcp torture-check version help"
+  flags="--port --web-port --web-host --no-web --session --json --filter --sync --key --cwd --dry-run --out --fallback-ssh --all"
+  if [[ ${COMP_CWORD} -eq 1 ]]; then
+    hosts="local $(bssh hosts 2>/dev/null | awk '{print $1}')"
+    COMPREPLY=( $(compgen -W "${subcmds} ${hosts}" -- "${cur}") )
+    return 0
+  fi
+  case "${COMP_WORDS[1]}" in
+    attach|kill)
+      sessions="$(bssh ls 2>/dev/null | awk '{print $1}')"
+      COMPREPLY=( $(compgen -W "${sessions} --session --json --key" -- "${cur}") )
+      return 0
+      ;;
+    completion)
+      COMPREPLY=( $(compgen -W "zsh bash fish" -- "${cur}") )
+      return 0
+      ;;
+    service)
+      COMPREPLY=( $(compgen -W "install uninstall status --dry-run --out --os --json" -- "${cur}") )
+      return 0
+      ;;
+  esac
+  if [[ "${prev}" == "--session" ]]; then
+    sessions="$(bssh ls 2>/dev/null | awk '{print $1}')"
+    COMPREPLY=( $(compgen -W "${sessions}" -- "${cur}") )
+    return 0
+  fi
+  if [[ "${cur}" == -* ]]; then
+    COMPREPLY=( $(compgen -W "${flags}" -- "${cur}") )
+  else
+    hosts="local $(bssh hosts 2>/dev/null | awk '{print $1}')"
+    COMPREPLY=( $(compgen -W "${hosts}" -- "${cur}") )
+  fi
+}
+complete -F _bssh_completions bssh
+"##
+    }
+    if sh == "fish" {
+        return r##"# bssh fish completion — bssh completion fish | source
+set -l bssh_subcmds up down status shell attach ls kill exec run ping sync qr hosts fleet doctor completion service daemon keygen mcp torture-check version help
+complete -c bssh -f
+complete -c bssh -n "not __fish_seen_subcommand_from $bssh_subcmds" -a "$bssh_subcmds" -d "bssh command"
+complete -c bssh -n "not __fish_seen_subcommand_from $bssh_subcmds" -a "(bssh hosts 2>/dev/null | awk '{print \$1}')" -d "configured host"
+complete -c bssh -n "__fish_seen_subcommand_from attach kill shell" -a "(bssh ls 2>/dev/null | awk '{print \$1}')" -d "live PTY session"
+complete -c bssh -n "__fish_seen_subcommand_from completion" -a "zsh bash fish" -d "shell"
+complete -c bssh -n "__fish_seen_subcommand_from service" -a "install uninstall status" -d "service action"
+complete -c bssh -l json -d "JSON output"
+complete -c bssh -l session -a "(bssh ls 2>/dev/null | awk '{print \$1}')" -d "PTY session name"
+complete -c bssh -l port -d "daemon TCP port"
+complete -c bssh -l web-port -d "mobile web bridge port"
+complete -c bssh -l web-host -d "mobile web bind host or AUTO"
+complete -c bssh -l no-web -d "disable mobile web bridge"
+complete -c bssh -l filter -d "remote lossless-error log filter"
+complete -c bssh -l dry-run -d "preview without writing"
+complete -c bssh -l out -d "custom output path"
+"##
+    }
+    fail BsshError.Config { msg: "unsupported completion shell: $shell (expected zsh, bash, or fish)" }
+}
+
+// --- Service Installer (`launchd` macOS & `systemd --user` Linux) ---
+
+pub fn detect_platform_os() -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "uname",
+        args: ["-s"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 1_000_000_000u64,
+    }
+    let res: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
+    if res is .Ok(out) {
+        let s = ascii_lower(std.text.from_utf8_lossy(out.stdout).trim())
+        if s.contains("darwin") {
+            return "macos"
+        }
+    }
+    "linux"
+}
+
+pub fn generate_launchd_plist(
+    bin_path: str,
+    paths: BsshPaths,
+    port: u16,
+    web_port: u16,
+    web_host: str,
+    no_web: bool,
+) -> str {
+    let log_dir = std.path.join(paths.config_dir, "logs")
+    let out_log = std.path.join(log_dir, "daemon.out.log")
+    let err_log = std.path.join(log_dir, "daemon.err.log")
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    b.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    b.push_str("<plist version=\"1.0\">\n<dict>\n")
+    b.push_str("  <key>Label</key>\n  <string>com.bssh.daemon</string>\n")
+    b.push_str("  <key>ProgramArguments</key>\n  <array>\n")
+    b.push_str("    <string>$bin_path</string>\n")
+    b.push_str("    <string>daemon</string>\n")
+    b.push_str("    <string>--listen</string>\n    <string>127.0.0.1:$port</string>\n")
+    b.push_str("    <string>--authorized-keys</string>\n    <string>${paths.authorized_keys_path}</string>\n")
+    b.push_str("    <string>--pid-file</string>\n    <string>${paths.pid_file}</string>\n")
+    b.push_str("    <string>--state-file</string>\n    <string>${paths.state_file}</string>\n")
+    if !no_web {
+        let wh = if web_host.is_empty() || ascii_eq_ci(web_host, "AUTO") { "127.0.0.1" } else { web_host }
+        b.push_str("    <string>--web-listen</string>\n    <string>${wh}:${web_port}</string>\n")
+        b.push_str("    <string>--web-token</string>\n    <string>${paths.web_token_path}</string>\n")
+    }
+    b.push_str("  </array>\n")
+    b.push_str("  <key>RunAtLoad</key>\n  <true/>\n")
+    b.push_str("  <key>KeepAlive</key>\n  <true/>\n")
+    b.push_str("  <key>StandardOutPath</key>\n  <string>$out_log</string>\n")
+    b.push_str("  <key>StandardErrorPath</key>\n  <string>$err_log</string>\n")
+    b.push_str("</dict>\n</plist>\n")
+    std.text.from_utf8_lossy(b.into_vec())
+}
+
+pub fn generate_systemd_unit(
+    bin_path: str,
+    paths: BsshPaths,
+    port: u16,
+    web_port: u16,
+    web_host: str,
+    no_web: bool,
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(768)
+    b.push_str("[Unit]\n")
+    b.push_str("Description=bssh speed-of-light remote exec & persistent PTY daemon\n")
+    b.push_str("After=network-online.target\n\n")
+    b.push_str("[Service]\n")
+    b.push_str("Type=simple\n")
+    b.push_str("ExecStart=$bin_path daemon --listen 127.0.0.1:$port --authorized-keys ${paths.authorized_keys_path} --pid-file ${paths.pid_file} --state-file ${paths.state_file}")
+    if !no_web {
+        let wh = if web_host.is_empty() || ascii_eq_ci(web_host, "AUTO") { "127.0.0.1" } else { web_host }
+        b.push_str(" --web-listen ${wh}:${web_port} --web-token ${paths.web_token_path}")
+    }
+    b.push_str("\nRestart=on-failure\n")
+    b.push_str("RestartSec=2\n\n")
+    b.push_str("[Install]\n")
+    b.push_str("WantedBy=default.target\n")
+    std.text.from_utf8_lossy(b.into_vec())
+}
+
+pub fn default_service_path(os_kind: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    if os_kind == "macos" {
+        std.path.join(home, "Library/LaunchAgents/com.bssh.daemon.plist")
+    } else {
+        std.path.join(home, ".config/systemd/user/bssh.service")
+    }
+}
+
+pub struct ServiceOptions {
+    pub action: str,
+    pub os_override: str = "",
+    pub dry_run: bool = false,
+    pub out_path: str = "",
+    pub port: u16 = DEFAULT_DAEMON_PORT,
+    pub web_port: u16 = DEFAULT_WEB_PORT,
+    pub web_host: str = "127.0.0.1",
+    pub no_web: bool = false,
+}
+
+pub fn run_service_command(
+    opts: ServiceOptions,
+) -> ServiceResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, PtyShim } fails { BsshError } {
+    let paths = resolve_bssh_paths()
+    let os_kind = if !opts.os_override.is_empty() {
+        let o = ascii_lower(opts.os_override)
+        if o == "macos" || o == "darwin" || o == "launchd" {
+            "macos"
+        } else if o == "linux" || o == "systemd" {
+            "linux"
+        } else {
+            fail BsshError.Config { msg: "unknown --os value: ${opts.os_override} (expected macos or linux)" }
+        }
+    } else {
+        detect_platform_os()
+    }
+
+    let target_path = if !opts.out_path.is_empty() {
+        opts.out_path.clone()
+    } else {
+        default_service_path(os_kind)
+    }
+
+    let bin_path = match (try { std.sys.Process.self_path()? }) {
+        .Ok(p) => p,
+        .Err(_) => "bssh",
+    }
+
+    let manifest = if os_kind == "macos" {
+        generate_launchd_plist(bin_path, paths, opts.port, opts.web_port, opts.web_host, opts.no_web)
+    } else {
+        generate_systemd_unit(bin_path, paths, opts.port, opts.web_port, opts.web_host, opts.no_web)
+    }
+
+    let pid = read_daemon_pid(paths) ?? 0i32
+    let running = pid > 0 && PtyShim.pid_alive(pid) != 0
+
+    if opts.action == "install" {
+        if !opts.dry_run {
+            let parent_opt: Option<str> = try { .Some(std.path.parent(target_path)?) } catch { std.NotFound { .. } => .None }
+            if parent_opt is .Some(parent) && !parent.is_empty() {
+                try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail io_err(e) }
+            }
+            if os_kind == "macos" {
+                let log_dir = std.path.join(paths.config_dir, "logs")
+                let _ = try {
+                    std.sys.Fs.make_dir_all(log_dir)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            write_file_atomic_mode(target_path, manifest, 0o644u32)?
+        }
+        return ServiceResult {
+            ok: true,
+            action: "install",
+            os: os_kind,
+            path: target_path,
+            dry_run: opts.dry_run,
+            installed: !opts.dry_run || fs_exists_quiet(target_path),
+            running,
+            pid,
+            manifest,
+        }
+    }
+
+    if opts.action == "uninstall" {
+        if !opts.dry_run {
+            fs_remove_quiet(target_path)
+        }
+        return ServiceResult {
+            ok: true,
+            action: "uninstall",
+            os: os_kind,
+            path: target_path,
+            dry_run: opts.dry_run,
+            installed: if opts.dry_run { fs_exists_quiet(target_path) } else { false },
+            running,
+            pid,
+            manifest: "",
+        }
+    }
+
+    if opts.action == "status" {
+        let installed = fs_exists_quiet(target_path)
+        return ServiceResult {
+            ok: true,
+            action: "status",
+            os: os_kind,
+            path: target_path,
+            dry_run: opts.dry_run,
+            installed,
+            running,
+            pid,
+            manifest: if opts.dry_run { manifest } else { "" },
+        }
+    }
+
+    fail BsshError.Config { msg: "unknown service action: ${opts.action} (expected install, uninstall, or status)" }
+}
+
+// --- Fast `<50ms` Diagnostics (`bssh doctor`) ---
+
+priv fn find_ssh_binary() -> Option<str> needs { std.sys.Fs } {
+    let cands: Vec<str> = ["/usr/bin/ssh", "/usr/local/bin/ssh", "/opt/homebrew/bin/ssh"]
+    for p in cands {
+        if fs_exists_quiet(p) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+/// Runs fast diagnostics (`<50 ms`) covering keys, `0600` permissions, local daemon, mux dir, Tailscale, and `ssh`.
+pub fn run_doctor_for_config(config_dir_override: str) -> DoctorReport needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } {
+    let t0 = std.perf.now_ns()
+    let paths = resolve_bssh_paths_for(config_dir_override)
+    let checks: Vec<DoctorCheck> = Vec.with_capacity(7)
+    let all_ok = true
+
+    // 1. Config dir
+    let cfg_exists = fs_exists_quiet(paths.config_dir)
+    checks.push(DoctorCheck {
+        name: "config_dir",
+        ok: cfg_exists,
+        detail: if cfg_exists { "${paths.config_dir} (present)" } else { "${paths.config_dir} (not created yet — run bssh up)" },
+    })
+
+    // 2. Ed25519 private key & 0600 permissions
+    let key_exists = fs_exists_quiet(paths.key_path)
+    if key_exists {
+        let st_res = try { std.sys.Fs.lstat(paths.key_path)? }
+        let mode_ok = match st_res {
+            .Ok(st) => (st.mode & 0o077u16) == 0u16,
+            .Err(_) => false,
+        }
+        let parse_ok = (try { load_ed25519_keypair(paths.key_path)? }) is .Ok(_)
+        let ok = mode_ok && parse_ok
+        if !ok {
+            all_ok = false
+        }
+        checks.push(DoctorCheck {
+            name: "ed25519_key",
+            ok,
+            detail: if ok {
+                "${paths.key_path} (valid Ed25519, mode 0600)"
+            } else if !mode_ok {
+                "${paths.key_path} (unsafe permissions — expected 0600)"
+            } else {
+                "${paths.key_path} (unreadable or encrypted Ed25519 key)"
+            },
+        })
+    } else {
+        all_ok = false
+        checks.push(DoctorCheck {
+            name: "ed25519_key",
+            ok: false,
+            detail: "${paths.key_path} missing (run bssh up or bssh keygen)",
+        })
+    }
+
+    // 3. Web token permissions (0600 if present)
+    if fs_exists_quiet(paths.web_token_path) {
+        let st_res = try { std.sys.Fs.lstat(paths.web_token_path)? }
+        let mode_ok = match st_res {
+            .Ok(st) => (st.mode & 0o077u16) == 0u16,
+            .Err(_) => false,
+        }
+        if !mode_ok {
+            all_ok = false
+        }
+        checks.push(DoctorCheck {
+            name: "web_token",
+            ok: mode_ok,
+            detail: if mode_ok { "${paths.web_token_path} (mode 0600)" } else { "${paths.web_token_path} (unsafe mode — expected 0600)" },
+        })
+    } else {
+        checks.push(DoctorCheck {
+            name: "web_token",
+            ok: true,
+            detail: "not created yet (auto-generated on bssh up)",
+        })
+    }
+
+    // 4. Mux directory
+    let mux_ok = fs_exists_quiet(paths.mux_dir)
+    checks.push(DoctorCheck {
+        name: "mux_dir",
+        ok: mux_ok,
+        detail: if mux_ok { "${paths.mux_dir} (ready)" } else { "${paths.mux_dir} (created automatically on first mux)" },
+    })
+
+    // 5. Local daemon health
+    let addr = default_daemon_addr(paths)
+    let daemon_ok = false
+    let daemon_detail = "not running on $addr (run bssh up)"
+    if key_exists {
+        let pr: Result<u64, BsshError> = try {
+            ping_direct_once(addr, paths.key_path)?
+        }
+        if pr is .Ok(us) {
+            daemon_ok = true
+            let pid = read_daemon_pid(paths) ?? 0i32
+            daemon_detail = "healthy on $addr (pid=$pid, rtt=${us}us)"
+        }
+    }
+    checks.push(DoctorCheck {
+        name: "local_daemon",
+        ok: daemon_ok,
+        detail: daemon_detail,
+    })
+
+    // 6. Tailscale IP (fast non-blocking check capped to 20ms so doctor stays <50ms!)
+    let ts_detail = if paths.isolated_env {
+        "skipped in isolated config dir (loopback 127.0.0.1)"
+    } else if detect_tailscale_ipv4(20) is .Some(ip) {
+        "detected $ip"
+    } else {
+        "not detected (using 127.0.0.1 loopback)"
+    }
+    checks.push(DoctorCheck {
+        name: "tailscale",
+        ok: true,
+        detail: ts_detail,
+    })
+
+    // 7. OpenSSH fallback binary
+    let ssh_opt = find_ssh_binary()
+    let ssh_ok = ssh_opt.is_some()
+    checks.push(DoctorCheck {
+        name: "ssh_fallback",
+        ok: ssh_ok,
+        detail: match ssh_opt {
+            .Some(p) => "$p (available)",
+            .None => "ssh binary not found in standard paths",
+        },
+    })
+
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    DoctorReport {
+        ok: all_ok && ssh_ok,
+        elapsed_ms,
+        config_dir: paths.config_dir,
+        checks,
+    }
+}
+
+pub fn run_doctor_command() -> DoctorReport needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } {
+    run_doctor_for_config("")
+}
+
+// --- Parallel Fleet Ping (`bssh fleet`) ---
+
+priv fn probe_single_host(
+    h: BsshHostConfig,
+    default_key: str,
+) -> FleetHostStatus needs { std.sys.Net, std.sys.Random, std.sys.Fs } {
+    if !h.addr.is_empty() && !h.fallback_ssh {
+        let key = if !h.key.is_empty() { h.key.clone() } else { default_key.clone() }
+        let pr: Result<u64, BsshError> = try {
+            ping_direct_once(h.addr, key)?
+        }
+        return match pr {
+            .Ok(us) => FleetHostStatus {
+                alias: h.alias.clone(),
+                target: h.addr.clone(),
+                mode: "bssh",
+                reachable: true,
+                rtt_us: us,
+                detail: "daemon ok (${us}us)",
+            },
+            .Err(e) => FleetHostStatus {
+                alias: h.alias.clone(),
+                target: h.addr.clone(),
+                mode: "bssh",
+                reachable: false,
+                rtt_us: 0,
+                detail: "$e",
+            },
+        }
+    }
+
+    // SSH-only host: fast TCP connect probe on hostname:port
+    let target = "${h.hostname}:${h.ssh_port}"
+    let t0 = std.perf.now_ns()
+    let addr_res: Result<std.sys.SocketAddr, std.Malformed> = try { std.sys.SocketAddr.parse(target)? }
+    match addr_res {
+        .Ok(sa) => {
+            let conn_res: Result<std.os.Fd, std.sys.IoError> = try {
+                std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 0, nsec: 500_000_000 }))?
+            }
+            match move conn_res {
+                .Ok(fd) => {
+                    let rtt_us = (std.perf.now_ns() - t0) / 1000u64
+                    std.sys.Net.close_quiet(move fd)
+                    FleetHostStatus {
+                        alias: h.alias.clone(),
+                        target,
+                        mode: "ssh",
+                        reachable: true,
+                        rtt_us,
+                        detail: "ssh tcp ok (${rtt_us}us)",
+                    }
+                }
+                .Err(_) => FleetHostStatus {
+                    alias: h.alias.clone(),
+                    target,
+                    mode: "ssh",
+                    reachable: false,
+                    rtt_us: 0,
+                    detail: "ssh tcp unreachable",
+                },
+            }
+        }
+        .Err(_) => FleetHostStatus {
+            alias: h.alias.clone(),
+            target,
+            mode: "ssh",
+            reachable: false,
+            rtt_us: 0,
+            detail: "ssh host (hostname lookup via ssh)",
+        },
+    }
+}
+
+/// Pings all configured fleet hosts (`local` + `hosts.toml` + `~/.ssh/config`) in parallel.
+pub fn run_fleet_for_config(
+    config_dir_override: str,
+    ssh_config_override: str,
+) -> FleetReport needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let paths = resolve_bssh_paths_for(config_dir_override)
+    let targets: Vec<BsshHostConfig> = Vec.new()
+
+    // Always include local daemon entry first
+    targets.push(BsshHostConfig {
+        alias: "local",
+        addr: default_daemon_addr(paths),
+        key: paths.key_path.clone(),
+        user: "",
+        hostname: "127.0.0.1",
+        ssh_port: 22u16,
+        fallback_ssh: false,
+        source: "local",
+    })
+
+    let loaded = load_all_hosts(paths, ssh_config_override)
+    for h in move loaded {
+        if h.alias != "local" {
+            targets.push(move h)
+        }
+    }
+
+    let results: Vec<FleetHostStatus> = Vec.with_capacity(targets.len())
+    let def_key = paths.key_path.clone()
+    let tcount = targets.len()
+    scope {
+        let tasks: Vec<std.tasks.Task<FleetHostStatus, std.tasks.NoError>> = Vec.with_capacity(tcount)
+        for idx in 0..tcount {
+            let t = fork {
+                probe_single_host(targets[idx], def_key)
+            }
+            tasks.push(move t)
+        }
+        for t in move tasks {
+            results.push(std.tasks.Task.join_ok(move t))
+        }
+    }
+
+    let up_cnt: u64 = 0
+    for r in results {
+        if r.reachable {
+            up_cnt = up_cnt + 1
+        }
+    }
+    let total = results.len()
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    FleetReport {
+        ok: true,
+        total,
+        up: up_cnt,
+        elapsed_ms,
+        hosts: move results,
+    }
+}
+
+pub fn run_fleet_command(
+    ssh_config_override: str,
+) -> FleetReport needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    run_fleet_for_config("", ssh_config_override)
+}

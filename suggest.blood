@@ -1,0 +1,126 @@
+namespace bssh
+
+/// Canonical list of primary bssh CLI subcommands for typo suggestions & completions.
+pub fn all_subcommands() -> Vec<str> {
+    [
+        "up",
+        "down",
+        "status",
+        "shell",
+        "attach",
+        "ls",
+        "kill",
+        "exec",
+        "run",
+        "ping",
+        "sync",
+        "qr",
+        "hosts",
+        "fleet",
+        "doctor",
+        "completion",
+        "service",
+        "daemon",
+        "keygen",
+        "mcp",
+        "mux",
+        "torture-check",
+        "version",
+        "help",
+    ]
+}
+
+/// Computes Damerau-Levenshtein (OSA) edit distance so adjacent transpositions like
+/// `shlel` -> `shell` or `mian` -> `main` count as distance 1.
+pub fn damerau_levenshtein(a: str, b: str) -> u64 {
+    let alen = a.len()
+    let blen = b.len()
+    if alen == 0 {
+        return blen
+    }
+    if blen == 0 {
+        return alen
+    }
+    let cols = blen + 1
+    let dp: Vec<u64> = Vec.filled((alen + 1) * cols, 0u64)
+    for i in 0..(alen + 1) {
+        dp[i * cols] = i
+    }
+    for j in 0..(blen + 1) {
+        dp[j] = j
+    }
+    for i in 1..(alen + 1) {
+        let ca_r = a.byte(i - 1)
+        let ca = if ca_r >= 65u8 && ca_r <= 90u8 { ca_r + 32u8 } else { ca_r }
+        for j in 1..(blen + 1) {
+            let cb_r = b.byte(j - 1)
+            let cb = if cb_r >= 65u8 && cb_r <= 90u8 { cb_r + 32u8 } else { cb_r }
+            let cost: u64 = if ca == cb { 0 } else { 1 }
+            let del = dp[(i - 1) * cols + j] + 1
+            let ins = dp[i * cols + (j - 1)] + 1
+            let sub = dp[(i - 1) * cols + (j - 1)] + cost
+            let best = std.num.min(del, std.num.min(ins, sub))
+            if i > 1 && j > 1 {
+                let pa_r = a.byte(i - 2)
+                let pa = if pa_r >= 65u8 && pa_r <= 90u8 { pa_r + 32u8 } else { pa_r }
+                let pb_r = b.byte(j - 2)
+                let pb = if pb_r >= 65u8 && pb_r <= 90u8 { pb_r + 32u8 } else { pb_r }
+                if ca == pb && pa == cb {
+                    let trans = dp[(i - 2) * cols + (j - 2)] + 1
+                    best = std.num.min(best, trans)
+                }
+            }
+            dp[i * cols + j] = best
+        }
+    }
+    dp[alen * cols + blen]
+}
+
+/// Suggests the single closest candidate within a sensible edit-distance threshold.
+pub fn suggest_closest(input: str, candidates: [str]) -> Option<str> {
+    let q = input.trim()
+    if q.is_empty() || candidates.is_empty() {
+        return .None
+    }
+    let max_dist: u64 = if q.len() <= 2 {
+        1
+    } else if q.len() <= 5 {
+        2
+    } else {
+        3
+    }
+    let best_dist: u64 = max_dist + 1
+    let best_idx: Option<u64> = .None
+    for i in 0..candidates.len() {
+        let cand = candidates[i]
+        if cand.is_empty() {
+            continue
+        }
+        let d = damerau_levenshtein(q, cand)
+        if d <= max_dist && d < best_dist {
+            best_dist = d
+            best_idx = .Some(i)
+        }
+    }
+    match best_idx {
+        .Some(idx) => .Some(candidates[idx].clone()),
+        .None => .None,
+    }
+}
+
+pub fn suggest_subcommand(input: str) -> Option<str> {
+    let subs = all_subcommands()
+    suggest_closest(input, subs)
+}
+
+pub fn suggest_host_alias(input: str, aliases: [str]) -> Option<str> {
+    suggest_closest(input, aliases)
+}
+
+pub fn suggest_session_name(input: str, sessions: [PtySessionInfo]) -> Option<str> {
+    let names: Vec<str> = Vec.with_capacity(sessions.len())
+    for s in sessions {
+        names.push(s.name.clone())
+    }
+    suggest_closest(input, names)
+}

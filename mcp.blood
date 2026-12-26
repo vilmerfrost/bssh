@@ -5,6 +5,7 @@ pub const MCP_MAX_MESSAGE_BYTES: u64 = 4 * 1024 * 1024
 pub struct McpConfig {
     pub ssh_config: str = "",
     pub mux_dir: str = "",
+    pub config_dir: str = "",
 }
 
 @derive(std.Json)
@@ -175,15 +176,36 @@ priv fn mcp_tool_result(id_raw: str, payload_json: str, is_error: bool) -> str {
 }
 
 priv fn mcp_tools_list_json() -> str {
-    let b = std.bytes.Bytes.with_capacity(2048)
+    let b = std.bytes.Bytes.with_capacity(3072)
     b.push_str("{\"tools\":[")
-    b.push_str("{\"name\":\"bssh_exec\",\"description\":\"Execute a command over an authenticated encrypted bssh session (supports mux reuse and optional SSH fallback).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cmd\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"mux_sock\":{\"type\":\"string\"},\"ssh_config\":{\"type\":\"string\"},\"fallback_ssh\":{\"type\":\"boolean\"}},\"required\":[\"addr\"]}},")
-    b.push_str("{\"name\":\"bssh_sync\",\"description\":\"Content-addressed zstd delta sync from local_dir to remote_dir over encrypted bssh with secret fencing.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"local_dir\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"remote_dir\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"delete\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"local_dir\",\"addr\",\"remote_dir\",\"key\"]}},")
-    b.push_str("{\"name\":\"bssh_run\",\"description\":\"Single-flight agent super-command: optional delta sync + remote exec + optional daemon-side lossless-error log filter in one session.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cmd\":{\"type\":\"string\"},\"sync_local\":{\"type\":\"string\"},\"sync_remote\":{\"type\":\"string\"},\"sync_delete\":{\"type\":\"boolean\"},\"filter\":{\"type\":\"boolean\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"mux_sock\":{\"type\":\"string\"},\"ssh_config\":{\"type\":\"string\"},\"fallback_ssh\":{\"type\":\"boolean\"}},\"required\":[\"addr\"]}},")
-    b.push_str("{\"name\":\"bssh_sessions\",\"description\":\"Manage persistent daemon-owned PTY sessions (list, open, kill).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"open\",\"kill\"]},\"session\":{\"type\":\"string\"},\"shell\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"rows\":{\"type\":\"integer\"},\"cols\":{\"type\":\"integer\"}},\"required\":[\"addr\",\"key\"]}},")
-    b.push_str("{\"name\":\"bssh_hosts\",\"description\":\"Read-only listing/resolution of host aliases from an OpenSSH config file (never reads private keys).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ssh_config\":{\"type\":\"string\"},\"alias\":{\"type\":\"string\"}}}}")
+    b.push_str("{\"name\":\"bssh_exec\",\"description\":\"Execute a command over an authenticated encrypted bssh session (addr/key optional; defaults to local daemon or host alias).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cmd\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"mux_sock\":{\"type\":\"string\"},\"ssh_config\":{\"type\":\"string\"},\"fallback_ssh\":{\"type\":\"boolean\"}}}},")
+    b.push_str("{\"name\":\"bssh_sync\",\"description\":\"Content-addressed zstd delta sync from local_dir to remote_dir over encrypted bssh with secret fencing (addr/key optional when host alias or local daemon configured).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"local_dir\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"remote_dir\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"delete\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"local_dir\",\"remote_dir\"]}},")
+    b.push_str("{\"name\":\"bssh_run\",\"description\":\"Single-flight agent super-command: optional delta sync + remote exec + optional daemon-side lossless-error log filter (addr/key optional; pass host='local' or omit).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cmd\":{\"type\":\"string\"},\"sync_local\":{\"type\":\"string\"},\"sync_remote\":{\"type\":\"string\"},\"sync_delete\":{\"type\":\"boolean\"},\"filter\":{\"type\":\"boolean\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"mux_sock\":{\"type\":\"string\"},\"ssh_config\":{\"type\":\"string\"},\"fallback_ssh\":{\"type\":\"boolean\"}}}},")
+    b.push_str("{\"name\":\"bssh_sessions\",\"description\":\"Manage persistent daemon-owned PTY sessions (list, open, kill; addr/key optional and default to local daemon).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"open\",\"kill\"]},\"session\":{\"type\":\"string\"},\"shell\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"rows\":{\"type\":\"integer\"},\"cols\":{\"type\":\"integer\"}}}},")
+    b.push_str("{\"name\":\"bssh_hosts\",\"description\":\"Read-only listing/resolution of host aliases from hosts.toml and OpenSSH config (never reads private keys).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ssh_config\":{\"type\":\"string\"},\"alias\":{\"type\":\"string\"}}}},")
+    b.push_str("{\"name\":\"bssh_doctor\",\"description\":\"Fast local health diagnostics checking keys, 0600 permissions, local daemon health, mux dir, Tailscale, and ssh fallback.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+    b.push_str("{\"name\":\"bssh_fleet\",\"description\":\"Ping all configured fleet hosts in parallel and report live RTT and daemon vs SSH status.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ssh_config\":{\"type\":\"string\"}}}}")
     b.push_str("]}")
     std.text.from_utf8_lossy(b.into_vec())
+}
+
+priv fn mcp_resolve_endpoint(
+    args: std.json.Cursor,
+    cfg: McpConfig,
+) -> (str, str, bool, str) needs { std.sys.Env, std.sys.Fs } fails { BsshError } {
+    let host_arg = get_opt_str_safe(args, "host")?
+    let addr_arg = get_opt_str_safe(args, "addr")?
+    let key_arg = get_opt_str_safe(args, "key")?
+    let ssh_cfg_arg = get_opt_str_safe(args, "ssh_config")?
+    let eff_cfg = if !ssh_cfg_arg.is_empty() { ssh_cfg_arg } else { cfg.ssh_config.clone() }
+    let target = if !addr_arg.is_empty() { addr_arg } else { host_arg }
+    let paths = resolve_bssh_paths_for(cfg.config_dir)
+    let resolved = resolve_target_host(paths, target, key_arg, eff_cfg)
+    if !resolved.matched && !target.is_empty() {
+        let hint = if !resolved.suggestion.is_empty() { " (Did you mean: ${resolved.suggestion}?)" } else { "" }
+        fail BsshError.Config { msg: "unknown host '$target'$hint" }
+    }
+    (resolved.addr, resolved.key_path, resolved.fallback_ssh, eff_cfg)
 }
 
 priv fn parse_argv_from_args(args: std.json.Cursor) -> Vec<str> fails { BsshError } {
@@ -228,12 +250,30 @@ priv fn handle_tool_call(
     tool_name: str,
     args: std.json.Cursor,
     cfg: McpConfig,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
     // Honor BSSH_OFF=1 cleanly across all MCP tool calls (0 daemon connections, 0 crashes!)
     let ks: Result<(), BsshError> = try { check_killswitch()? }
     if ks is .Err(BsshError.Bypassed { reason }) {
         let j = std.json.encode(McpBypassOut { ok: false, bypassed: true, reason })
         return mcp_tool_result(id_raw, j, false)
+    }
+
+    if tool_name == "bssh_doctor" {
+        let rep = run_doctor_for_config(cfg.config_dir)
+        return mcp_tool_result(id_raw, std.json.encode(rep), false)
+    }
+
+    if tool_name == "bssh_fleet" {
+        let res: Result<str, BsshError> = try {
+            let explicit_cfg = get_opt_str_safe(args, "ssh_config")?
+            let cfg_path = if !explicit_cfg.is_empty() { explicit_cfg } else { cfg.ssh_config.clone() }
+            let rep = run_fleet_for_config(cfg.config_dir, cfg_path)
+            std.json.encode(rep)
+        }
+        return match res {
+            .Ok(j) => mcp_tool_result(id_raw, j, false),
+            .Err(e) => mcp_tool_result(id_raw, std.json.encode(McpToolErrOut { ok: false, error: "$e" }), true),
+        }
     }
 
     if tool_name == "bssh_hosts" {
@@ -279,20 +319,14 @@ priv fn handle_tool_call(
 
     if tool_name == "bssh_exec" {
         let res: Result<str, BsshError> = try {
-            let addr = get_opt_str_safe(args, "addr")?
-            if addr.is_empty() {
-                fail BsshError.Config { msg: "bssh_exec requires 'addr'" }
-            }
-            let key = get_opt_str_safe(args, "key")?
+            let (addr, key, host_fb, eff_cfg) = mcp_resolve_endpoint(args, cfg)?
             let cwd = get_opt_str_safe(args, "cwd")?
             let timeout_ms = get_opt_u64_safe(args, "timeout_ms")?
             let mux_sock = get_opt_str_safe(args, "mux_sock")?
-            let ssh_cfg_arg = get_opt_str_safe(args, "ssh_config")?
-            let fallback_ssh = get_opt_bool_safe(args, "fallback_ssh")?
+            let fallback_ssh = get_opt_bool_safe(args, "fallback_ssh")? || host_fb
             let argv = parse_argv_from_args(args)?
 
             if fallback_ssh {
-                let eff_cfg = if !ssh_cfg_arg.is_empty() { ssh_cfg_arg } else { cfg.ssh_config.clone() }
                 let fb = run_ssh_fallback_exec(
                     SshFallbackRequest {
                         target: addr,
@@ -315,9 +349,6 @@ priv fn handle_tool_call(
                     err_msg: fb.err_msg,
                 })
             } else {
-                if key.is_empty() {
-                    fail BsshError.Config { msg: "bssh_exec requires 'key'" }
-                }
                 let er = run_exec_command(addr, key, mux_sock, ExecReq { cwd, timeout_ms, argv }, false)?
                 std.json.encode(McpExecOut {
                     ok: er.exit_code == 0u8 && !er.timed_out,
@@ -341,13 +372,12 @@ priv fn handle_tool_call(
     if tool_name == "bssh_sync" {
         let res: Result<str, BsshError> = try {
             let local_dir = get_opt_str_safe(args, "local_dir")?
-            let addr = get_opt_str_safe(args, "addr")?
             let remote_dir = get_opt_str_safe(args, "remote_dir")?
-            let key = get_opt_str_safe(args, "key")?
+            let (addr, key, _, _) = mcp_resolve_endpoint(args, cfg)?
             let delete_extra = get_opt_bool_safe(args, "delete")?
             let dry_run = get_opt_bool_safe(args, "dry_run")?
-            if local_dir.is_empty() || addr.is_empty() || remote_dir.is_empty() || key.is_empty() {
-                fail BsshError.Config { msg: "bssh_sync requires 'local_dir', 'addr', 'remote_dir', and 'key'" }
+            if local_dir.is_empty() || remote_dir.is_empty() {
+                fail BsshError.Config { msg: "bssh_sync requires 'local_dir' and 'remote_dir'" }
             }
             let target_spec = "${addr}:${remote_dir}"
             let sr = run_sync_command(local_dir, target_spec, key, SyncOptions { delete_extra, dry_run })?
@@ -373,8 +403,7 @@ priv fn handle_tool_call(
 
     if tool_name == "bssh_run" {
         let res: Result<str, BsshError> = try {
-            let addr = get_opt_str_safe(args, "addr")?
-            let key = get_opt_str_safe(args, "key")?
+            let (addr, key, host_fb, eff_cfg) = mcp_resolve_endpoint(args, cfg)?
             let sync_local = get_opt_str_safe(args, "sync_local")?
             let sync_remote = get_opt_str_safe(args, "sync_remote")?
             let sync_delete = get_opt_bool_safe(args, "sync_delete")?
@@ -382,16 +411,8 @@ priv fn handle_tool_call(
             let cwd = get_opt_str_safe(args, "cwd")?
             let timeout_ms = get_opt_u64_safe(args, "timeout_ms")?
             let mux_sock = get_opt_str_safe(args, "mux_sock")?
-            let ssh_cfg_arg = get_opt_str_safe(args, "ssh_config")?
-            let fallback_ssh = get_opt_bool_safe(args, "fallback_ssh")?
+            let fallback_ssh = get_opt_bool_safe(args, "fallback_ssh")? || host_fb
             let argv = parse_argv_from_args(args)?
-            if addr.is_empty() {
-                fail BsshError.Config { msg: "bssh_run requires 'addr'" }
-            }
-            if !fallback_ssh && key.is_empty() {
-                fail BsshError.Config { msg: "bssh_run requires 'key'" }
-            }
-            let eff_cfg = if !ssh_cfg_arg.is_empty() { ssh_cfg_arg } else { cfg.ssh_config.clone() }
             let r = run_single_flight(
                 addr,
                 key,
@@ -442,13 +463,9 @@ priv fn handle_tool_call(
 
     if tool_name == "bssh_sessions" {
         let res: Result<str, BsshError> = try {
-            let addr = get_opt_str_safe(args, "addr")?
-            let key = get_opt_str_safe(args, "key")?
+            let (addr, key, _, _) = mcp_resolve_endpoint(args, cfg)?
             let action_raw = get_opt_str_safe(args, "action")?
             let action = if action_raw.is_empty() { "list" } else { action_raw }
-            if addr.is_empty() || key.is_empty() {
-                fail BsshError.Config { msg: "bssh_sessions requires 'addr' and 'key'" }
-            }
             if action == "list" {
                 let sessions = run_pty_list_command(addr, key)?
                 let cnt = sessions.len()
@@ -519,7 +536,7 @@ priv fn handle_tool_call(
 pub fn mcp_handle_message(
     raw_json: str,
     cfg: McpConfig,
-) -> Option<str> needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+) -> Option<str> needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
     let trimmed = raw_json.trim()
     if trimmed.is_empty() {
         return .None
@@ -727,7 +744,7 @@ pub fn format_mcp_response(resp_json: str, use_content_length: bool) -> str {
 pub fn mcp_process_stream_bytes(
     input: [u8],
     cfg: McpConfig,
-) -> Vec<u8> needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+) -> Vec<u8> needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
     let rbuf = std.bytes.Bytes.with_capacity(input.len())
     rbuf.push_bytes(input)
     let out = std.bytes.Bytes.with_capacity(1024)
@@ -743,7 +760,7 @@ pub fn mcp_process_stream_bytes(
 }
 
 /// Runs the live stdio JSON-RPC 2.0 MCP server (`bssh mcp`).
-pub fn run_mcp_stdio(cfg: McpConfig) needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+pub fn run_mcp_stdio(cfg: McpConfig) needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let rbuf = std.bytes.Bytes.with_capacity(8192)
     while true {
         // Process all complete buffered frames first

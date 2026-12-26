@@ -1,0 +1,505 @@
+namespace bssh
+
+// Pure-Blood ISO/IEC 18004 QR Code Generator (Byte Mode, Error Correction Level L, Versions 2-6).
+// Produces genuinely scannable QR matrices rendered with crisp UTF-8 half-block characters (`▀`, `▄`, `█`).
+
+pub struct QrCode {
+    pub version: u64,
+    pub size: u64,
+    pub mask: u8,
+    pub modules: Vec<bool>, // row-major size*size; true = dark module, false = light module
+}
+
+pub fn QrCode.get(q: QrCode, r: u64, c: u64) -> bool {
+    q.modules[r * q.size + c]
+}
+
+// --- GF(256) Reed-Solomon Math (primitive poly 0x11D) ---
+
+priv fn gf_mul(a_in: u8, b_in: u8) -> u8 {
+    let a = a_in
+    let b = b_in
+    let res: u8 = 0u8
+    for _ in 0..8 {
+        if (b & 1u8) != 0u8 {
+            res = res ^ a
+        }
+        let hi = (a & 0x80u8) != 0u8
+        a = a << 1u8
+        if hi {
+            a = a ^ 0x1Du8
+        }
+        b = b >> 1u8
+    }
+    res
+}
+
+priv fn rs_generator_poly(ec_len: u64) -> Vec<u8> {
+    // Represents polynomial coefficients from highest degree to lowest, dropping leading 1
+    let poly: Vec<u8> = [1u8]
+    let root: u8 = 1u8
+    for _ in 0..ec_len {
+        let next: Vec<u8> = Vec.filled(poly.len() + 1, 0u8)
+        for i in 0..poly.len() {
+            next[i] = next[i] ^ poly[i]
+            next[i + 1] = next[i + 1] ^ gf_mul(poly[i], root)
+        }
+        poly = move next
+        root = gf_mul(root, 2u8)
+    }
+    poly
+}
+
+priv fn rs_compute_ec(data: [u8], ec_len: u64) -> Vec<u8> {
+    let gen = rs_generator_poly(ec_len)
+    let rem: Vec<u8> = Vec.filled(ec_len, 0u8)
+    for i in 0..data.len() {
+        let factor = data[i] ^ rem[0]
+        for j in 0..(ec_len - 1) {
+            rem[j] = rem[j + 1]
+        }
+        rem[ec_len - 1] = 0u8
+        if factor != 0u8 {
+            for j in 0..ec_len {
+                rem[j] = rem[j] ^ gf_mul(gen[j + 1], factor)
+            }
+        }
+    }
+    rem
+}
+
+// --- Version 2–6 Spec Parameters (Error Correction Level L) ---
+// V2: 25x25, 34 data cw, 10 ec cw, 1 block  (max 32 byte-mode chars)
+// V3: 29x29, 55 data cw, 15 ec cw, 1 block  (max 53 byte-mode chars)
+// V4: 33x33, 80 data cw, 20 ec cw, 1 block  (max 78 byte-mode chars)
+// V5: 37x37, 108 data cw, 26 ec cw, 1 block (max 106 byte-mode chars)
+// V6: 41x41, 136 data cw, 36 ec cw, 2 blocks of (68 data + 18 ec) (max 134 byte-mode chars)
+
+priv fn qr_pick_version(data_len: u64) -> u64 fails { BsshError } {
+    if data_len <= 32 {
+        2
+    } else if data_len <= 53 {
+        3
+    } else if data_len <= 78 {
+        4
+    } else if data_len <= 106 {
+        5
+    } else if data_len <= 134 {
+        6
+    } else {
+        fail BsshError.Config { msg: "QR payload too long ($data_len bytes; max 134 bytes for Version 2-6)" }
+    }
+}
+
+priv fn qr_version_params(ver: u64) -> (u64, u64, u64) {
+    // Returns (total_data_cw, ec_per_block, num_blocks)
+    if ver == 2 {
+        (34, 10, 1)
+    } else if ver == 3 {
+        (55, 15, 1)
+    } else if ver == 4 {
+        (80, 20, 1)
+    } else if ver == 5 {
+        (108, 26, 1)
+    } else {
+        (136, 18, 2)
+    }
+}
+
+priv fn push_bits(mut bits: Vec<u8>, val: u64, count: u64) {
+    let i = count
+    while i > 0 {
+        i = i - 1
+        let bit = ((val >> i) & 1u64).to_u8()
+        bits.push(bit)
+    }
+}
+
+priv fn build_codewords(payload: [u8], ver: u64) -> Vec<u8> {
+    let (data_cw, ec_per_block, num_blocks) = qr_version_params(ver)
+    let total_data_bits = data_cw * 8
+    let bits: Vec<u8> = Vec.with_capacity(total_data_bits)
+
+    // Byte mode indicator: 0100 (4 bits)
+    push_bits(mut bits, 0b0100u64, 4)
+    // Character count indicator: 8 bits for Versions 1..9
+    push_bits(mut bits, payload.len(), 8)
+    for i in 0..payload.len() {
+        push_bits(mut bits, payload[i].to_u64(), 8)
+    }
+    // Terminator (up to 4 zero bits)
+    let rem_bits = total_data_bits - bits.len()
+    let term = std.num.min(4u64, rem_bits)
+    for _ in 0..term {
+        bits.push(0u8)
+    }
+    // Pad to byte boundary
+    while bits.len() % 8 != 0 {
+        bits.push(0u8)
+    }
+
+    let data_bytes: Vec<u8> = Vec.with_capacity(data_cw)
+    let bi: u64 = 0
+    while bi < bits.len() {
+        let byte_v: u8 = 0u8
+        for k in 0..8u64 {
+            byte_v = (byte_v << 1u8) | bits[bi + k]
+        }
+        data_bytes.push(byte_v)
+        bi = bi + 8
+    }
+
+    // Pad codewords alternating 0xEC, 0x11
+    let pad_toggle = false
+    while data_bytes.len() < data_cw {
+        data_bytes.push(if !pad_toggle { 0xECu8 } else { 0x11u8 })
+        pad_toggle = !pad_toggle
+    }
+
+    if num_blocks == 1 {
+        let ec = rs_compute_ec(data_bytes, ec_per_block)
+        let out: Vec<u8> = Vec.with_capacity(data_cw + ec_per_block)
+        for b in data_bytes {
+            out.push(b)
+        }
+        for b in ec {
+            out.push(b)
+        }
+        return out
+    }
+
+    // Version 6 EC-L: 2 equal blocks of 68 data + 18 EC, interleaved
+    let block_len = data_cw / num_blocks
+    let b0 = data_bytes.slice(0, block_len)
+    let b1 = data_bytes.slice(block_len, data_cw)
+    let ec0 = rs_compute_ec(b0, ec_per_block)
+    let ec1 = rs_compute_ec(b1, ec_per_block)
+
+    let out: Vec<u8> = Vec.with_capacity(data_cw + ec_per_block * 2)
+    for i in 0..block_len {
+        out.push(b0[i])
+        out.push(b1[i])
+    }
+    for i in 0..ec_per_block {
+        out.push(ec0[i])
+        out.push(ec1[i])
+    }
+    out
+}
+
+/// Computes the 15-bit BCH + XOR-masked QR format information for EC Level L (`01`) and `mask` (0..7).
+pub fn qr_format_bits_l(mask: u8) -> u16 {
+    let data: u16 = (0b01u16 << 3u16) | (mask.to_u16() & 7u16)
+    let rem: u16 = data << 10u16
+    let gen: u16 = 0x537u16 // x^10 + x^8 + x^5 + x^4 + x^2 + x + 1
+    let shift: u16 = 4u16
+    while true {
+        if (rem & (1u16 << (shift + 10u16))) != 0u16 {
+            rem = rem ^ (gen << shift)
+        }
+        if shift == 0u16 {
+            break
+        }
+        shift = shift - 1u16
+    }
+    ((data << 10u16) | rem) ^ 0x5412u16
+}
+
+priv fn set_func(
+    mut mods: Vec<bool>,
+    mut is_func: Vec<bool>,
+    size: u64,
+    r: u64,
+    c: u64,
+    dark: bool,
+) {
+    let idx = r * size + c
+    mods[idx] = dark
+    is_func[idx] = true
+}
+
+priv fn draw_finder(
+    mut mods: Vec<bool>,
+    mut is_func: Vec<bool>,
+    size: u64,
+    top: i64,
+    left: i64,
+) {
+    for dr in -1i64..8i64 {
+        for dc in -1i64..8i64 {
+            let rr = top + dr
+            let cc = left + dc
+            if rr < 0 || cc < 0 || rr.to_u64() >= size || cc.to_u64() >= size {
+                continue
+            }
+            let in_box = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6
+            let dark = in_box
+                && (dr == 0 || dr == 6 || dc == 0 || dc == 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4))
+            set_func(mut mods, mut is_func, size, rr.to_u64(), cc.to_u64(), dark)
+        }
+    }
+}
+
+priv fn draw_alignment(
+    mut mods: Vec<bool>,
+    mut is_func: Vec<bool>,
+    size: u64,
+    cr: u64,
+    cc: u64,
+) {
+    for dr in 0..5u64 {
+        for dc in 0..5u64 {
+            let r = cr + dr - 2
+            let c = cc + dc - 2
+            let dark = dr == 0 || dr == 4 || dc == 0 || dc == 4 || (dr == 2 && dc == 2)
+            set_func(mut mods, mut is_func, size, r, c, dark)
+        }
+    }
+}
+
+priv fn draw_format_bits(
+    mut mods: Vec<bool>,
+    mut is_func: Vec<bool>,
+    size: u64,
+    mask: u8,
+) {
+    let bits = qr_format_bits_l(mask)
+    // Helper: bit_at(k) extracts bit k (14 = MSB, 0 = LSB)
+    // Copy 1: top-left around finder
+    for i in 0..6u64 {
+        let dark = ((bits >> (14u16 - i.to_u16())) & 1u16) != 0u16
+        set_func(mut mods, mut is_func, size, 8, i, dark)
+    }
+    set_func(mut mods, mut is_func, size, 8, 7, ((bits >> 8u16) & 1u16) != 0u16)
+    set_func(mut mods, mut is_func, size, 8, 8, ((bits >> 7u16) & 1u16) != 0u16)
+    set_func(mut mods, mut is_func, size, 7, 8, ((bits >> 6u16) & 1u16) != 0u16)
+    for i in 0..6u64 {
+        let dark = ((bits >> (5u16 - i.to_u16())) & 1u16) != 0u16
+        set_func(mut mods, mut is_func, size, 5 - i, 8, dark)
+    }
+
+    // Copy 2: bottom-left (bits 14..8) & top-right (bits 7..0)
+    for i in 0..7u64 {
+        let dark = ((bits >> (14u16 - i.to_u16())) & 1u16) != 0u16
+        set_func(mut mods, mut is_func, size, size - 1 - i, 8, dark)
+    }
+    for i in 0..8u64 {
+        let dark = ((bits >> (7u16 - i.to_u16())) & 1u16) != 0u16
+        set_func(mut mods, mut is_func, size, 8, size - 8 + i, dark)
+    }
+}
+
+priv fn mask_predicate(mask: u8, r: u64, c: u64) -> bool {
+    if mask == 0u8 {
+        (r + c) % 2 == 0
+    } else if mask == 1u8 {
+        r % 2 == 0
+    } else if mask == 2u8 {
+        c % 3 == 0
+    } else if mask == 3u8 {
+        (r + c) % 3 == 0
+    } else if mask == 4u8 {
+        ((r / 2) + (c / 3)) % 2 == 0
+    } else if mask == 5u8 {
+        ((r * c) % 2) + ((r * c) % 3) == 0
+    } else if mask == 6u8 {
+        (((r * c) % 2) + ((r * c) % 3)) % 2 == 0
+    } else {
+        (((r + c) % 2) + ((r * c) % 3)) % 2 == 0
+    }
+}
+
+priv fn qr_penalty_score(mods: [bool], size: u64) -> u64 {
+    let score: u64 = 0
+    // Rule 1: adjacent runs >= 5 in rows and columns
+    for r in 0..size {
+        let run_len: u64 = 1
+        let prev = mods[r * size]
+        for c in 1..size {
+            let cur = mods[r * size + c]
+            if cur == prev {
+                run_len = run_len + 1
+            } else {
+                if run_len >= 5 {
+                    score = score + 3 + (run_len - 5)
+                }
+                prev = cur
+                run_len = 1
+            }
+        }
+        if run_len >= 5 {
+            score = score + 3 + (run_len - 5)
+        }
+    }
+    for c in 0..size {
+        let run_len: u64 = 1
+        let prev = mods[c]
+        for r in 1..size {
+            let cur = mods[r * size + c]
+            if cur == prev {
+                run_len = run_len + 1
+            } else {
+                if run_len >= 5 {
+                    score = score + 3 + (run_len - 5)
+                }
+                prev = cur
+                run_len = 1
+            }
+        }
+        if run_len >= 5 {
+            score = score + 3 + (run_len - 5)
+        }
+    }
+    // Rule 2: 2x2 same-color blocks
+    for r in 0..(size - 1) {
+        for c in 0..(size - 1) {
+            let v = mods[r * size + c]
+            if v == mods[r * size + c + 1] && v == mods[(r + 1) * size + c] && v == mods[(r + 1) * size + c + 1] {
+                score = score + 3
+            }
+        }
+    }
+    // Rule 4: dark/light balance
+    let dark_cnt: u64 = 0
+    for i in 0..(size * size) {
+        if mods[i] {
+            dark_cnt = dark_cnt + 1
+        }
+    }
+    let total = size * size
+    let pct = (dark_cnt * 100) / total
+    let diff = if pct >= 50 { pct - 50 } else { 50 - pct }
+    score = score + (diff / 5) * 10
+    score
+}
+
+/// Generates a real ISO/IEC 18004 QR Code (Byte mode, EC Level L, Version 2–6) for `text`.
+pub fn generate_qr_code(text: str) -> QrCode fails { BsshError } {
+    let payload = std.bytes.of_str(text)
+    let ver = qr_pick_version(payload.len())?
+    let size = 17 + 4 * ver
+    let codewords = build_codewords(payload, ver)
+
+    let base_mods: Vec<bool> = Vec.filled(size * size, false)
+    let is_func: Vec<bool> = Vec.filled(size * size, false)
+
+    // 1. Finder patterns + separators
+    draw_finder(mut base_mods, mut is_func, size, 0, 0)
+    draw_finder(mut base_mods, mut is_func, size, 0, (size - 7).to_i64())
+    draw_finder(mut base_mods, mut is_func, size, (size - 7).to_i64(), 0)
+
+    // 2. Timing patterns (row 6 and col 6)
+    for i in 8..(size - 8) {
+        let dark = (i % 2) == 0
+        set_func(mut base_mods, mut is_func, size, 6, i, dark)
+        set_func(mut base_mods, mut is_func, size, i, 6, dark)
+    }
+
+    // 3. Alignment pattern for Versions 2..6 at (size-7, size-7)
+    draw_alignment(mut base_mods, mut is_func, size, size - 7, size - 7)
+
+    // 4. Dark module at (4*version + 9, 8)
+    set_func(mut base_mods, mut is_func, size, 4 * ver + 9, 8, true)
+
+    // 5. Reserve format info areas (will be overwritten per mask)
+    draw_format_bits(mut base_mods, mut is_func, size, 0u8)
+
+    // 6. Place data + EC bits in standard upward/downward 2-column zig-zag
+    let bit_idx: u64 = 0
+    let total_bits = codewords.len() * 8
+    let right_col = size - 1
+    let upward = true
+    while true {
+        if right_col == 6 {
+            right_col = 5
+        }
+        for step in 0..size {
+            let r = if upward { size - 1 - step } else { step }
+            for dx in 0..2u64 {
+                let c = right_col - dx
+                let idx = r * size + c
+                if !is_func[idx] {
+                    let dark = if bit_idx < total_bits {
+                        let cw = codewords[bit_idx / 8]
+                        let sh = (7 - (bit_idx % 8)).to_u8()
+                        ((cw >> sh) & 1u8) != 0u8
+                    } else {
+                        false
+                    }
+                    base_mods[idx] = dark
+                    bit_idx = bit_idx + 1
+                }
+            }
+        }
+        upward = !upward
+        if right_col <= 1 {
+            break
+        }
+        right_col = right_col - 2
+    }
+
+    // 7. Evaluate all 8 standard masks and pick the lowest-penalty mask
+    let best_mask: u8 = 0u8
+    let best_score: u64 = std.u64.MAX
+    let best_mods: Vec<bool> = Vec.new()
+    for m in 0..8u8 {
+        let cand = base_mods.clone()
+        for r in 0..size {
+            for c in 0..size {
+                let idx = r * size + c
+                if !is_func[idx] && mask_predicate(m, r, c) {
+                    cand[idx] = !cand[idx]
+                }
+            }
+        }
+        let dummy_func = is_func.clone()
+        draw_format_bits(mut cand, mut dummy_func, size, m)
+        let sc = qr_penalty_score(cand, size)
+        if sc < best_score {
+            best_score = sc
+            best_mask = m
+            best_mods = move cand
+        }
+    }
+
+    QrCode {
+        version: ver,
+        size,
+        mask: best_mask,
+        modules: move best_mods,
+    }
+}
+
+/// Renders a `QrCode` using crisp UTF-8 half-block characters (`▀`, `▄`, `█`, ` `) with a 2-module quiet zone.
+/// Designed for dark-mode terminals: light modules render as bright foreground (`█`) so iPhone Camera scans cleanly!
+pub fn render_qr_utf8(qr: QrCode) -> str {
+    let qz: u64 = 2
+    let total = qr.size + qz * 2
+    let out = std.bytes.Bytes.with_capacity(total * total * 2)
+    let r: u64 = 0
+    while r < total {
+        for c in 0..total {
+            let top_dark = r >= qz && r < qz + qr.size && c >= qz && c < qz + qr.size && qr.get(r - qz, c - qz)
+            let bot_dark = if r + 1 < total {
+                (r + 1) >= qz && (r + 1) < qz + qr.size && c >= qz && c < qz + qr.size && qr.get(r + 1 - qz, c - qz)
+            } else {
+                false
+            }
+            // Light = foreground on dark terminal; dark = background
+            let top_light = !top_dark
+            let bot_light = !bot_dark
+            if top_light && bot_light {
+                out.push_str("█")
+            } else if top_light && !bot_light {
+                out.push_str("▀")
+            } else if !top_light && bot_light {
+                out.push_str("▄")
+            } else {
+                out.push_str(" ")
+            }
+        }
+        out.push_byte(10u8)
+        r = r + 2
+    }
+    std.text.from_utf8_lossy(out.into_vec())
+}

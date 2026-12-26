@@ -39,6 +39,121 @@ pub struct WsFrame {
 @derive(std.Json)
 priv struct WebAuthReq {
     pub token: str = "",
+    pub pair: str = "",
+}
+
+@derive(std.Json)
+priv struct WebPairIssuedJson {
+    pub ok: bool,
+    pub pair_token: str,
+    pub ttl_s: u64,
+}
+
+// --- One-Time Pairing Token Store (300s TTL, strictly single-use) ---
+
+pub const PAIR_TOKEN_TTL_NS: u64 = 300_000_000_000u64
+
+@derive(Copy)
+priv struct IssuedPairEntry {
+    pub hash: [u8; 32],
+    pub expires_ns: u64,
+}
+
+pub struct PairTokenStore {
+    issued: Vec<IssuedPairEntry>,
+    used_signed: Vec<[u8; 32]>,
+}
+
+pub fn PairTokenStore.new() -> PairTokenStore {
+    PairTokenStore {
+        issued: Vec.new(),
+        used_signed: Vec.new(),
+    }
+}
+
+pub fn pair_store_issue(
+    store: view Mutex<PairTokenStore>,
+) -> str needs { std.sys.Random } fails { BsshError } {
+    let raw = random_bytes_32()?
+    let hex = std.enc.hex_32(raw)
+    let tok = "ot_${hex[0..32]}"
+    let h = std.crypto.sha256(tok)
+    let exp = std.perf.now_ns() + PAIR_TOKEN_TTL_NS
+    store.with { mut s =>
+        if s.issued.len() >= 64 {
+            // Drop expired or oldest
+            let now = std.perf.now_ns()
+            let kept: Vec<IssuedPairEntry> = Vec.with_capacity(64)
+            for e in s.issued {
+                if e.expires_ns > now {
+                    kept.push(e)
+                }
+            }
+            s.issued = move kept
+            if s.issued.len() >= 64 {
+                let popped = try { s.issued.pop()? }
+                if popped is .Err(_) {
+                    s.issued.clear()
+                }
+            }
+        }
+        s.issued.push(IssuedPairEntry { hash: h, expires_ns: exp })
+    }
+    tok
+}
+
+/// Verifies and atomically consumes a one-time pairing token (either daemon-issued or HMAC-signed).
+pub fn pair_store_redeem(
+    store: view Mutex<PairTokenStore>,
+    web_token: str,
+    candidate: str,
+) -> bool {
+    let cand = candidate.trim()
+    if cand.is_empty() {
+        return false
+    }
+    let now = std.perf.now_ns()
+    let cand_hash = std.crypto.sha256(cand)
+
+    // 1. Check daemon-issued one-time random pairing tokens (constant-time hash match + immediate removal)
+    let matched_issued = store.with { mut s =>
+        let found: Option<u64> = .None
+        for i in 0..s.issued.len() {
+            if s.issued[i].expires_ns >= now && std.crypto.ct_eq_fixed(s.issued[i].hash, cand_hash) {
+                found = .Some(i)
+            }
+        }
+        if found is .Some(idx) {
+            if (try { s.issued.pop()? }) is .Ok(last) {
+                if idx < s.issued.len() {
+                    s.issued[idx] = last
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+    if matched_issued {
+        return true
+    }
+
+    // 2. Check offline-derived signed pairing tokens (p1.<nonce>.<mac24>) — also strictly one-time!
+    if verify_signed_pair_token(web_token, cand) {
+        return store.with { mut s =>
+            for h in s.used_signed {
+                if std.crypto.ct_eq_fixed(h, cand_hash) {
+                    return false
+                }
+            }
+            if s.used_signed.len() >= 512 {
+                s.used_signed.clear()
+            }
+            s.used_signed.push(cand_hash)
+            true
+        }
+    }
+    false
 }
 
 @derive(std.Json)
@@ -891,9 +1006,10 @@ priv fn handle_ws_pty(
 pub fn handle_web_connection(
     move fd: std.os.Fd,
     web_token: str,
+    pair_store: view Mutex<PairTokenStore>,
     pty_mgr: view Mutex<PtyManager>,
     last_activity_ns: Atomic<u64>,
-) needs { std.sys.Net, std.tasks.Tasks, PtyShim } {
+) needs { std.sys.Net, std.sys.Random, std.tasks.Tasks, PtyShim } {
     defer std.sys.Net.close_quiet(move fd)
     let nb_ok = try {
         std.sys.Net.set_nonblocking(fd, false)?
@@ -950,7 +1066,58 @@ pub fn handle_web_connection(
         return
     }
 
-    // 2. Authentication endpoint: POST /api/auth -> HttpOnly; SameSite=Strict cookie
+    // 2a. Issue one-time QR pairing token: POST /api/pair (requires Bearer/Cookie auth + same-origin)
+    if req.method == "POST" && req.path == "/api/pair" {
+        if req.header("origin") is .Some(origin_hdr) {
+            let host_hdr = req.header("host") ?? ""
+            if !is_same_origin(origin_hdr, host_hdr) {
+                let _ = write_json_resp(
+                    fd,
+                    403u16,
+                    "Forbidden",
+                    "",
+                    std.json.encode(WebErrJson { ok: false, error: "cross-site origin rejected" }),
+                )
+                return
+            }
+        }
+        let (authed, _) = authenticate_web_request(req, web_token, false)
+        if !authed {
+            let _ = write_json_resp(
+                fd,
+                401u16,
+                "Unauthorized",
+                "WWW-Authenticate: Bearer realm=\"bssh\"\r\n",
+                std.json.encode(WebErrJson { ok: false, error: "unauthorized" }),
+            )
+            return
+        }
+        let tok_res: Result<str, BsshError> = try { pair_store_issue(pair_store)? }
+        match tok_res {
+            .Ok(ptok) => {
+                let _ = write_json_resp(
+                    fd,
+                    200u16,
+                    "OK",
+                    "",
+                    std.json.encode(WebPairIssuedJson { ok: true, pair_token: ptok, ttl_s: 300 }),
+                )
+            }
+            .Err(e) => {
+                let _ = write_json_resp(
+                    fd,
+                    500u16,
+                    "Internal Server Error",
+                    "",
+                    std.json.encode(WebErrJson { ok: false, error: "$e" }),
+                )
+            }
+        }
+        return
+    }
+
+    // 2b. Authentication endpoint: POST /api/auth -> HttpOnly; SameSite=Strict cookie
+    // Supports regular web token (`{token}`) AND one-time QR pairing token (`{pair}`)
     if req.method == "POST" && req.path == "/api/auth" {
         if req.header("origin") is .Some(origin_hdr) {
             let host_hdr = req.header("host") ?? ""
@@ -965,28 +1132,37 @@ pub fn handle_web_connection(
                 return
             }
         }
-        let cand = ""
+        let cand_tok = ""
+        let cand_pair = ""
         if req.header("authorization") is .Some(ah) {
             if extract_bearer_token(ah) is .Some(bt) {
-                cand = bt
+                cand_tok = bt
             }
         }
-        if cand.is_empty() && !req.body.is_empty() {
+        if !req.body.is_empty() {
             let body_str = std.text.from_utf8_lossy(req.body)
             let dec_res: Result<WebAuthReq, std.json.Bad> = try {
                 std.json.decode<WebAuthReq>(body_str)?
             }
             if dec_res is .Ok(ar) {
-                cand = ar.token.trim()
+                if cand_tok.is_empty() {
+                    cand_tok = ar.token.trim()
+                }
+                cand_pair = ar.pair.trim()
             }
         }
-        if !ct_token_eq(web_token, cand) {
+        let valid = if !cand_pair.is_empty() {
+            pair_store_redeem(pair_store, web_token, cand_pair)
+        } else {
+            ct_token_eq(web_token, cand_tok) || pair_store_redeem(pair_store, web_token, cand_tok)
+        }
+        if !valid {
             let _ = write_json_resp(
                 fd,
                 401u16,
                 "Unauthorized",
                 "",
-                std.json.encode(WebErrJson { ok: false, error: "invalid token" }),
+                std.json.encode(WebErrJson { ok: false, error: "invalid or expired token" }),
             )
             return
         }
