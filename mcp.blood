@@ -305,12 +305,12 @@ priv fn handle_tool_call(
                 let all = list_ssh_hosts(ssh_cfg)
                 for h in all {
                     metas.push(McpHostMeta {
-                        alias: h.alias,
-                        hostname: h.hostname,
-                        user: h.user,
+                        alias: h.alias.clone(),
+                        hostname: h.hostname.clone(),
+                        user: h.user.clone(),
                         port: h.port,
                         has_identity_file: !h.identity_file.is_empty(),
-                        proxy_jump: h.proxy_jump,
+                        proxy_jump: h.proxy_jump.clone(),
                         matched: h.matched,
                     })
                 }

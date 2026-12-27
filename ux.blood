@@ -482,11 +482,11 @@ pub fn load_all_hosts(
                 if !seen.contains(sh.alias) {
                     seen.insert(sh.alias.clone())
                     out.push(BsshHostConfig {
-                        alias: sh.alias,
+                        alias: sh.alias.clone(),
                         addr: "",
-                        key: sh.identity_file,
-                        user: sh.user,
-                        hostname: sh.hostname,
+                        key: sh.identity_file.clone(),
+                        user: sh.user.clone(),
+                        hostname: sh.hostname.clone(),
                         ssh_port: sh.port,
                         fallback_ssh: true,
                         source: "ssh_config",

@@ -1216,7 +1216,7 @@ priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Un
                     stderr: std.text.from_utf8_lossy(r.stderr),
                     remote_elapsed_us: r.remote_elapsed_us,
                     total_elapsed_us: r.total_elapsed_us,
-                    err_msg: r.err_msg,
+                    err_msg: r.err_msg.clone(),
                 })
                 write_stdout("$j\n")?
             }
@@ -1935,7 +1935,7 @@ priv fn cmd_host_shorthand(
                     stderr: std.text.from_utf8_lossy(r.stderr),
                     remote_elapsed_us: r.remote_elapsed_us,
                     total_elapsed_us: r.total_elapsed_us,
-                    err_msg: r.err_msg,
+                    err_msg: r.err_msg.clone(),
                 })
                 write_stdout("$j\n")?
             }
