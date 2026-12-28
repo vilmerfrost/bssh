@@ -1,0 +1,424 @@
+namespace bssh
+
+// --- Host-Key Pinning (`known_hosts`, TOFU) & Trusted Dialing ---
+
+/// One pinned daemon identity: `<host> ssh-ed25519 <base64>`, where `<host>` is the dialed address.
+pub struct KnownHost {
+    pub host: str,
+    pub pubkey: [u8; 32],
+}
+
+/// How this process decides whether a daemon is who it claims to be, and how it reaches daemons
+/// that sit behind `tunnel_ssh`. Plain data, so parallel workers can carry it without `Env`.
+pub struct HostTrust {
+    pub known_hosts_path: str,
+    pub tunnel_dir: str,
+    pub ssh_bin: str = "ssh",
+    /// Refuse unknown hosts instead of pinning them on first use.
+    pub strict: bool = false,
+    /// Explicit key rotation: replace a pin that no longer matches.
+    pub accept_new: bool = false,
+}
+
+/// Default trust-on-first-use policy rooted at one config directory.
+pub fn HostTrust.in_dir(config_dir: str) -> HostTrust {
+    HostTrust {
+        known_hosts_path: std.path.join(config_dir, "known_hosts"),
+        tunnel_dir: std.path.join(config_dir, "tunnels"),
+    }
+}
+
+priv fn env_flag(name: str) -> bool needs { std.sys.Env } {
+    let v = ascii_lower((std.sys.Env.var(name) ?? "").trim())
+    v == "1" || v == "true" || v == "yes"
+}
+
+/// Applies `BSSH_STRICT_HOST_KEY`, `BSSH_ACCEPT_NEW_HOST_KEY` and `BSSH_SSH_BIN` over `config_dir`.
+pub fn HostTrust.from_env(config_dir_override: str) -> HostTrust needs { std.sys.Env, std.sys.Fs } {
+    let t = HostTrust.in_dir(resolve_bssh_paths_for(config_dir_override).config_dir)
+    t.strict = env_flag("BSSH_STRICT_HOST_KEY")
+    t.accept_new = env_flag("BSSH_ACCEPT_NEW_HOST_KEY")
+    let bin = (std.sys.Env.var("BSSH_SSH_BIN") ?? "").trim()
+    if !bin.is_empty() {
+        t.ssh_bin = bin
+    }
+    t
+}
+
+/// Parses `known_hosts`. A malformed line fails instead of being skipped: skipping it would
+/// silently turn a pinned host back into an unknown one.
+pub fn parse_known_hosts(text: str) -> Vec<KnownHost> fails { BsshError } {
+    let out: Vec<KnownHost> = Vec.new()
+    let line_no: u64 = 0
+    for line in text.lines() {
+        line_no = line_no + 1
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") {
+            continue
+        }
+        let sep_res: Result<u64, std.NotFound> = try { t.find(" ")? }
+        let .Ok(sep) = sep_res else {
+            fail BsshError.HostKey { msg: "malformed known_hosts line $line_no" }
+        }
+        let key_opt = try { parse_openssh_pubkey_line(t[sep..t.len()])? } catch {
+            _ => fail BsshError.HostKey { msg: "malformed known_hosts key on line $line_no" }
+        }
+        let .Some(key) = key_opt else {
+            fail BsshError.HostKey { msg: "unsupported known_hosts key on line $line_no (expected ssh-ed25519)" }
+        }
+        out.push(KnownHost { host: t[0..sep].clone(), pubkey: key.pubkey })
+    }
+    out
+}
+
+pub fn load_known_hosts(path: str) -> Vec<KnownHost> needs { std.sys.Fs } fails { BsshError } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { e => fail io_err(e) }
+    if !exists {
+        return Vec.new()
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path: p, .. } => fail BsshError.HostKey { msg: "cannot read known_hosts: $p" },
+        std.Malformed { .. } => fail BsshError.HostKey { msg: "known_hosts is not valid UTF-8: $path" },
+    }
+    parse_known_hosts(text)?
+}
+
+pub fn find_pinned_key(hosts: [KnownHost], host: str) -> Option<[u8; 32]> {
+    for h in hosts {
+        if h.host == host {
+            return .Some(h.pubkey)
+        }
+    }
+    .None
+}
+
+priv fn write_known_hosts(path: str, hosts: [KnownHost]) needs { std.sys.Fs } fails { BsshError } {
+    let b = std.bytes.Bytes.with_capacity(64 + hosts.len() * 112)
+    b.push_str("# bssh pinned daemon host keys (bssh known-hosts list|remove)\n")
+    for h in hosts {
+        b.push_str(h.host)
+        b.push_byte(32u8)
+        b.push_str(encode_openssh_pubkey_line(h.pubkey, ""))
+    }
+    write_file_atomic_mode(path, b, 0o600u32)?
+}
+
+/// Runs `edit` on the pinned list under an exclusive lock and atomically rewrites it when `edit`
+/// reports a change, so parallel first contacts never lose each other's pins.
+priv fn edit_known_hosts(
+    path: str,
+    edit: |mut Vec<KnownHost>| -> bool,
+) -> bool needs { std.sys.Fs } fails { BsshError } {
+    let dir_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+    if dir_opt is .Some(dir) && !dir.is_empty() {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_err(e) }
+    }
+    let lock_path = "${path}.lock"
+    let lock = try { std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)? } catch { e => fail io_err(e) }
+    defer std.sys.Fs.close_quiet(move lock)
+    try { std.sys.Fs.lock(lock, std.os.FlockMode.Exclusive)? } catch { e => fail io_err(e) }
+    let hosts = load_known_hosts(path)?
+    let changed = edit(mut hosts)
+    if changed {
+        write_known_hosts(path, hosts)?
+    }
+    changed
+}
+
+/// Pins `pubkey` for `host`. Without `replace`, a different existing pin is refused.
+pub fn pin_known_host(path: str, host: str, pubkey: [u8; 32], replace: bool) needs { std.sys.Fs } fails { BsshError } {
+    if host.is_empty() || host.contains(" ") || host.contains("\n") || host.contains("\t") || host.starts_with("#") {
+        fail BsshError.Config { msg: "host name cannot be pinned: '$host'" }
+    }
+    let conflict = false
+    let _ = edit_known_hosts(path) { mut hosts =>
+        for i in 0..hosts.len() {
+            if hosts[i].host == host {
+                if std.crypto.ed_key_equal(hosts[i].pubkey, pubkey) {
+                    return false
+                }
+                if !replace {
+                    conflict = true
+                    return false
+                }
+                hosts[i].pubkey = pubkey
+                return true
+            }
+        }
+        hosts.push(KnownHost { host: host.clone(), pubkey })
+        true
+    }?
+    if conflict {
+        fail BsshError.HostKey { msg: "another process pinned a DIFFERENT host key for $host during this connection" }
+    }
+}
+
+/// Removes every pin for any of `names`; returns whether something was removed.
+pub fn remove_known_host(path: str, names: [str]) -> bool needs { std.sys.Fs } fails { BsshError } {
+    edit_known_hosts(path) { mut hosts =>
+        let kept: Vec<KnownHost> = Vec.with_capacity(hosts.len())
+        for h in hosts {
+            let drop = for n in names { if n == h.host { break true } } else { false }
+            if !drop {
+                kept.push(KnownHost { host: h.host.clone(), pubkey: h.pubkey })
+            }
+        }
+        let changed = kept.len() != hosts.len()
+        hosts = move kept
+        changed
+    }?
+}
+
+/// Loads the daemon's long-lived host key, creating it (`0600`) on first start.
+pub fn load_or_create_host_key(config_dir: str) -> Ed25519Keypair needs { std.sys.Fs, std.sys.Random } fails { BsshError } {
+    try { std.sys.Fs.make_dir_all(config_dir)? } catch { e => fail io_err(e) }
+    let path = std.path.join(config_dir, "host_ed25519")
+    let lock_path = "${path}.lock"
+    let lock = try { std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)? } catch { e => fail io_err(e) }
+    defer std.sys.Fs.close_quiet(move lock)
+    try { std.sys.Fs.lock(lock, std.os.FlockMode.Exclusive)? } catch { e => fail io_err(e) }
+    let exists = try { std.sys.Fs.exists(path)? } catch { e => fail io_err(e) }
+    if exists {
+        load_ed25519_keypair(path)?
+    } else {
+        write_keypair_files(path, "bssh-host")?
+    }
+}
+
+/// Adds the one-line recovery hint a refused user needs, without hiding the original reason.
+priv fn explain_host_key_error(host: str, msg: str) -> str {
+    "$host: $msg. Refusing to connect. If you changed this host yourself, run `bssh known-hosts remove $host` or retry once with --accept-new-host-key"
+}
+
+priv fn expect_for_host(trust: HostTrust, host: str) -> HostExpect needs { std.sys.Fs } fails { BsshError } {
+    if trust.accept_new {
+        return HostExpect { pinned: .None, require_host_key: trust.strict }
+    }
+    let pinned = find_pinned_key(load_known_hosts(trust.known_hosts_path)?, host)
+    if trust.strict && pinned.is_none() {
+        fail BsshError.HostKey {
+            msg: "$host: no pinned host key and strict host key checking is on. Pin it once with --accept-new-host-key"
+        }
+    }
+    HostExpect { pinned, require_host_key: trust.strict }
+}
+
+/// Connects to `addr_str` and refuses it unless its host key satisfies `trust`; unknown keys are
+/// pinned after the daemon also accepted our own key. Every production connection goes through here.
+/// Returns `.None` when `deadline_ns` (`0` = none) expires first.
+pub fn dial_host_deadline(
+    addr_str: str,
+    kp: Ed25519Keypair,
+    trust: HostTrust,
+    deadline_ns: u64,
+) -> Option<ClientConn> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process } fails { BsshError } {
+    let expect = expect_for_host(trust, addr_str)?
+    let conn_res: Result<Option<ClientConn>, BsshError> = try {
+        match parse_tunnel_addr(addr_str)? {
+            .Some(via) => dial_through_tunnel(addr_str, via, kp, trust, expect, deadline_ns)?,
+            .None => ClientConn.connect_expecting(addr_str, kp, expect, deadline_ns)?,
+        }
+    }
+    let conn = match move conn_res {
+        .Ok(.Some(c)) => move c,
+        .Ok(.None) => return .None,
+        .Err(BsshError.HostKey { msg }) => fail BsshError.HostKey { msg: explain_host_key_error(addr_str, msg) },
+        .Err(e) => fail e,
+    }
+    if conn.host_key is .Some(offered) && expect.pinned.is_none() {
+        let pin_res: Result<(), BsshError> = try {
+            pin_known_host(trust.known_hosts_path, addr_str, offered, trust.accept_new)?
+        }
+        if pin_res is .Err(e) {
+            ClientConn.close(move conn)
+            fail e
+        }
+    }
+    .Some(move conn)
+}
+
+pub fn dial_host(
+    addr_str: str,
+    kp: Ed25519Keypair,
+    trust: HostTrust,
+) -> ClientConn needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process } fails { BsshError } {
+    match dial_host_deadline(addr_str, kp, trust, 0u64)? {
+        .Some(c) => move c,
+        .None => fail BsshError.Io { msg: "connection to $addr_str timed out" },
+    }
+}
+
+/// Dials with the caller's key file and the process-wide trust policy from the environment.
+pub fn dial_from_env(
+    addr_str: str,
+    key_path: str,
+) -> ClientConn needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process } fails { BsshError } {
+    let kp = load_ed25519_keypair(key_path)?
+    dial_host(addr_str, kp, HostTrust.from_env(""))?
+}
+
+// --- Built-in SSH Tunnel (`tunnel_ssh = "user@host"` / `--via-ssh user@host`) ---
+
+/// A daemon address reached through ssh: `ssh+<dest>[#port]/<ip:port as seen from dest>`.
+pub struct TunnelAddr {
+    pub dest: str,
+    pub ssh_port: u16,
+    pub remote: str,
+}
+
+/// Rewrites `addr` so that every dial of it goes through `spec` (`user@host` or `user@host:port`).
+/// The rewritten address is also the pinning identity, so `127.0.0.1:7722` behind two different
+/// ssh hosts keeps two separate pins.
+pub fn tunnel_addr_for(spec: str, addr: str) -> str {
+    let s = spec.trim()
+    if s.is_empty() || addr.starts_with("ssh+") {
+        return addr.clone()
+    }
+    let remote = if addr.is_empty() { "127.0.0.1:${DEFAULT_DAEMON_PORT}" } else { addr.clone() }
+    "ssh+${s.replace(":", "#")}/$remote"
+}
+
+/// Parses `ssh+user@host#port/ip:port`; `.None` for plain addresses. Destinations are limited to
+/// host-name characters and never start with `-`, so config text cannot become an ssh option.
+pub fn parse_tunnel_addr(addr: str) -> Option<TunnelAddr> fails { BsshError } {
+    if !addr.starts_with("ssh+") {
+        return .None
+    }
+    let slash_res: Result<u64, std.NotFound> = try { addr.find("/")? }
+    let .Ok(slash) = slash_res else {
+        fail BsshError.Config { msg: "invalid tunnel address: $addr" }
+    }
+    let dest = addr[4..slash].clone()
+    let remote = addr[(slash + 1)..addr.len()].clone()
+    let ssh_port: u16 = 0u16
+    let hash_res: Result<u64, std.NotFound> = try { dest.find("#")? }
+    if hash_res is .Ok(h) {
+        let port = try { std.num.parse_u64(dest[(h + 1)..dest.len()])? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0u64,
+        }
+        if port == 0 || port > 65535 {
+            fail BsshError.Config { msg: "invalid ssh port in tunnel_ssh: $dest" }
+        }
+        ssh_port = port.to_u16()
+        dest = dest[0..h].clone()
+    }
+    if dest.is_empty() || dest.starts_with("-") {
+        fail BsshError.Config { msg: "invalid tunnel_ssh destination: '$dest' (expected user@host)" }
+    }
+    for i in 0..dest.len() {
+        let b = dest.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 46u8 || b == 95u8 || b == 64u8
+        if !ok {
+            fail BsshError.Config { msg: "invalid character in tunnel_ssh destination: '$dest'" }
+        }
+    }
+    let _ = parse_remote_addr(remote)?
+    .Some(TunnelAddr { dest, ssh_port, remote })
+}
+
+/// `ssh` arguments for a self-expiring background tunnel: ssh keeps running while a forwarded
+/// connection is open and exits once `sleep` ends and none is left, so nothing needs a reaper.
+pub fn build_tunnel_ssh_args(via: TunnelAddr, local_port: u16, log_path: str) -> Vec<str> {
+    let args: Vec<str> = ["-f"]
+    let opts: Vec<str> = [
+        "BatchMode=yes",
+        "ExitOnForwardFailure=yes",
+        "ConnectTimeout=10",
+        "ServerAliveInterval=15",
+        "ServerAliveCountMax=3",
+        "ControlMaster=no",
+        "ControlPath=none",
+    ]
+    for o in move opts {
+        args.push("-o")
+        args.push(move o)
+    }
+    args.push("-E")
+    args.push(log_path.clone())
+    args.push("-L")
+    args.push("127.0.0.1:${local_port}:${via.remote}")
+    if via.ssh_port != 0u16 {
+        args.push("-p")
+        args.push("${via.ssh_port}")
+    }
+    args.push(via.dest.clone())
+    args.push("sleep 300")
+    args
+}
+
+priv fn free_loopback_port() -> u16 needs { std.sys.Net } fails { BsshError } {
+    let fd = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 1 })?
+    } catch {
+        e => fail io_err(e)
+    }
+    let port_res: Result<u16, std.sys.IoError> = try { std.sys.Net.local_port(fd)? }
+    std.sys.Net.close_quiet(move fd)
+    match port_res {
+        .Ok(p) => p,
+        .Err(e) => fail io_err(e),
+    }
+}
+
+priv fn start_ssh_tunnel(
+    via: TunnelAddr,
+    trust: HostTrust,
+    state_path: str,
+) -> u16 needs { std.sys.Net, std.sys.Fs, std.sys.Process } fails { BsshError } {
+    try { std.sys.Fs.make_dir_all(trust.tunnel_dir)? } catch { e => fail io_err(e) }
+    let port = free_loopback_port()?
+    let log_path = "${state_path}.log"
+    let _ = try_remove_file(log_path)
+    let cmd = std.sys.Command {
+        program: trust.ssh_bin.clone(),
+        args: build_tunnel_ssh_args(via, port, log_path),
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 20_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_err(e) }
+    if !(out.status == (std.sys.Exit.Code { code: 0u8 })) {
+        let why = try { std.sys.Fs.read_text(log_path)?.trim() } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => "no ssh output",
+        }
+        fail BsshError.Io { msg: "ssh tunnel to ${via.dest} failed: $why" }
+    }
+    write_file_atomic_mode(state_path, "$port\n", 0o600u32)?
+    port
+}
+
+priv fn read_tunnel_port(state_path: str) -> Option<u16> needs { std.sys.Fs } {
+    let port = try { std.num.parse_u64(std.sys.Fs.read_text(state_path)?.trim())? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.Overflow { .. } => 0u64,
+    }
+    if port == 0 || port > 65535 { .None } else { .Some(port.to_u16()) }
+}
+
+/// Reuses the live tunnel for `addr_str` or starts one. A remembered port that no longer leads to
+/// the right daemon (tunnel expired, port recycled) is retried once over a fresh tunnel.
+priv fn dial_through_tunnel(
+    addr_str: str,
+    via: TunnelAddr,
+    kp: Ed25519Keypair,
+    trust: HostTrust,
+    expect: HostExpect,
+    deadline_ns: u64,
+) -> Option<ClientConn> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process } fails { BsshError } {
+    let tag = std.enc.hex_32(std.crypto.sha256(addr_str))
+    let state_path = std.path.join(trust.tunnel_dir, "t_${tag[0..16]}")
+    if read_tunnel_port(state_path) is .Some(port) {
+        let warm: Result<Option<ClientConn>, BsshError> = try {
+            ClientConn.connect_expecting("127.0.0.1:$port", kp, expect, deadline_ns)?
+        }
+        match move warm {
+            .Ok(c) => return move c,
+            .Err(_) => (),
+        }
+    }
+    let port = start_ssh_tunnel(via, trust, state_path)?
+    ClientConn.connect_expecting("127.0.0.1:$port", kp, expect, deadline_ns)?
+}

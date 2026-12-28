@@ -27,7 +27,26 @@ pub struct DaemonPolicy {
     pub config_dir: str = "",
     pub home_dir: str = "",
     pub started_ns: u64 = 0u64,
+    /// Long-lived identity proved to clients; without one the daemon behaves like v1.
+    pub host_key: Option<Ed25519Keypair> = .None,
+    /// Hub connections to other machines refuse unpinned host keys.
+    pub strict_host_key: bool = false,
+    /// What `bssh upgrade` replaces and restarts; empty path = not reloadable (in-process daemons).
+    pub boot: DaemonBoot = DaemonBoot {},
 }
+
+/// How this daemon process was started, captured before anything can replace its binary on disk.
+pub struct DaemonBoot {
+    pub bin_path: str = "",
+    pub args: Vec<str> = Vec.new(),
+    pub inode: u64 = 0,
+    /// Random per process image, so clients can tell a reloaded daemon from the old one.
+    pub boot_id: str = "",
+}
+
+/// Drop a heartbeating shell client after this much silence, so dead half-open connections
+/// cannot use up the daemon's fixed connection workers while the client reconnects.
+pub const SHELL_CLIENT_SILENCE_MS: u64 = 15_000
 
 /// Validates and parses `--listen ADDR`, refusing `0.0.0.0` or `::` unless `allow_public` is explicitly true.
 pub fn parse_listen_addr(addr_str: str, allow_public: bool) -> std.sys.SocketAddr fails { BsshError } {
@@ -110,7 +129,7 @@ pub fn send_best_effort(
         send_encrypted_locked(fd, tx_lock, frame_type, flags, stream_id, payload)?
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
     }
 }
 
@@ -125,7 +144,7 @@ pub fn send_chunks_best_effort(
         send_chunks_locked(fd, tx_lock, frame_type, stream_id, data)?
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
     }
 }
 
@@ -512,6 +531,99 @@ priv fn detach_all_attached_ptys(
     }
 }
 
+/// Sends the replay and hands the live event stream to a worker.
+priv fn start_pty_stream(
+    fd: std.os.Fd,
+    tx_lock: view Mutex<CipherState>,
+    work_ch: std.sync.Channel<StreamWork>,
+    mut attached: Vec<AttachedPtyEntry>,
+    stream_id: u32,
+    move handle_opt: Option<PtyAttachHandle>,
+) needs { std.sys.Net } {
+    match move handle_opt {
+        .Some(h) => {
+            let PtyAttachHandle { session_name, sub_id, ch, replay } = move h
+            if !replay.is_empty() {
+                let _ = send_chunks_best_effort(fd, tx_lock, FT_PTY_DATA, stream_id, replay)
+            }
+            attached.push(AttachedPtyEntry { stream_id, session_name, sub_id })
+            send_stream_work(work_ch, StreamWork.PtyForward { stream_id, ch: move ch })
+        }
+        .None => (),
+    }
+}
+
+/// Opens (or re-attaches) a PTY for one stream. Returns whether the client promised heartbeats.
+priv fn handle_pty_open_frame(
+    fd: std.os.Fd,
+    tx_lock: view Mutex<CipherState>,
+    pty_mgr: view Mutex<PtyManager>,
+    work_ch: std.sync.Channel<StreamWork>,
+    mut attached: Vec<AttachedPtyEntry>,
+    stream_id: u32,
+    payload: [u8],
+) -> bool needs { std.sys.Net, PtyShim } {
+    let req_res: Result<PtyOpenReq, BsshError> = try { decode_pty_open_req(payload)? }
+    match req_res {
+        .Ok(req) => {
+            let (resp, handle_opt) = pty_mgr_open_or_attach(pty_mgr, req)
+            let _ = send_best_effort(fd, tx_lock, FT_PTY_OPEN_RESP, 0u16, stream_id, encode_pty_open_resp(resp))
+            start_pty_stream(fd, tx_lock, work_ch, mut attached, stream_id, move handle_opt)
+            req.heartbeat
+        }
+        .Err(e) => {
+            let err_resp = PtyOpenResp {
+                ok: false,
+                name: "",
+                pid: 0,
+                rows: 0u16,
+                cols: 0u16,
+                created: false,
+                replay_bytes: 0,
+                err_msg: "$e",
+            }
+            let _ = send_best_effort(fd, tx_lock, FT_PTY_OPEN_RESP, 0u16, stream_id, encode_pty_open_resp(err_resp))
+            false
+        }
+    }
+}
+
+/// Attaches a stream to an existing PTY, replaying only what the client has not seen yet.
+priv fn handle_pty_attach_frame(
+    fd: std.os.Fd,
+    tx_lock: view Mutex<CipherState>,
+    pty_mgr: view Mutex<PtyManager>,
+    work_ch: std.sync.Channel<StreamWork>,
+    mut attached: Vec<AttachedPtyEntry>,
+    stream_id: u32,
+    payload: [u8],
+) -> bool needs { std.sys.Net, PtyShim } {
+    let req_res: Result<PtyAttachReq, BsshError> = try { decode_pty_attach_req(payload)? }
+    match req_res {
+        .Ok(req) => {
+            let (resp, handle_opt) = pty_mgr_attach(pty_mgr, req)
+            let _ = send_best_effort(fd, tx_lock, FT_PTY_ATTACH_RESP, 0u16, stream_id, encode_pty_attach_resp(resp))
+            start_pty_stream(fd, tx_lock, work_ch, mut attached, stream_id, move handle_opt)
+            req.heartbeat
+        }
+        .Err(e) => {
+            let err_resp = PtyAttachResp {
+                ok: false,
+                name: "",
+                pid: 0,
+                rows: 0u16,
+                cols: 0u16,
+                alive: false,
+                exit_code: 0u8,
+                replay_bytes: 0,
+                err_msg: "$e",
+            }
+            let _ = send_best_effort(fd, tx_lock, FT_PTY_ATTACH_RESP, 0u16, stream_id, encode_pty_attach_resp(err_resp))
+            false
+        }
+    }
+}
+
 /// Handles one client TCP connection from initial Ed25519+X25519 handshake through multiplexed streams.
 pub fn handle_daemon_connection(
     move fd: std.os.Fd,
@@ -540,7 +652,7 @@ pub fn handle_daemon_connection(
 
     let rbuf = std.bytes.Bytes.with_capacity(4096)
     let hs_res: Result<(CipherState, CipherState), BsshError> = try {
-        server_handshake(fd, mut rbuf, auth_keys, replay)?
+        server_handshake(fd, mut rbuf, auth_keys, replay, policy.host_key)?
     }
     let .Ok(pair) = hs_res else {
         return
@@ -622,11 +734,22 @@ pub fn handle_daemon_connection(
         }
 
         // Connection reader loop
+        let heartbeat = false
+        let uploads: Vec<FilePut> = Vec.new()
         while true {
-            let fr_res: Result<Frame, BsshError> = try {
-                read_encrypted_frame(fd, mut rbuf, mut rx)?
+            let fr_res: Result<Option<Frame>, BsshError> = try {
+                if heartbeat {
+                    read_encrypted_frame_within(fd, mut rbuf, mut rx, SHELL_CLIENT_SILENCE_MS)?
+                } else {
+                    .Some(read_encrypted_frame(fd, mut rbuf, mut rx)?)
+                }
             }
-            let .Ok(frame) = fr_res else {
+            let .Ok(fr_opt) = fr_res else {
+                break
+            }
+            let .Some(frame) = fr_opt else {
+                // Dead peer: unblock any worker still stuck sending to it.
+                let _ = try_shutdown_write(fd)
                 break
             }
             last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
@@ -840,78 +963,11 @@ pub fn handle_daemon_connection(
                     payload: move frame.payload,
                 })
             } else if ftype == FT_PTY_OPEN_REQ {
-                let req_res: Result<PtyOpenReq, BsshError> = try { decode_pty_open_req(frame.payload)? }
-                match req_res {
-                    .Ok(req) => {
-                        let (resp, handle_opt) = pty_mgr_open_or_attach(pty_mgr, req)
-                        let _ = send_best_effort(fd, tx_lock, FT_PTY_OPEN_RESP, 0u16, sid, encode_pty_open_resp(resp))
-                        match move handle_opt {
-                            .Some(h) => {
-                                let PtyAttachHandle { session_name, sub_id, ch, replay: rep } = move h
-                                if !rep.is_empty() {
-                                    let _ = send_chunks_best_effort(fd, tx_lock, FT_PTY_DATA, sid, rep)
-                                }
-                                attached_ptys.push(AttachedPtyEntry { stream_id: sid, session_name, sub_id })
-                                match work_ch.try_send(StreamWork.PtyForward { stream_id: sid, ch: move ch }) {
-                                    .Ok(_) => (),
-                                    .Err(.Full { item }) => drop_stream_work(move item),
-                                    .Err(.Closed { item }) => drop_stream_work(move item),
-                                }
-                            }
-                            .None => (),
-                        }
-                    }
-                    .Err(e) => {
-                        let err_resp = PtyOpenResp {
-                            ok: false,
-                            name: "",
-                            pid: 0,
-                            rows: 0u16,
-                            cols: 0u16,
-                            created: false,
-                            replay_bytes: 0,
-                            err_msg: "$e",
-                        }
-                        let _ = send_best_effort(fd, tx_lock, FT_PTY_OPEN_RESP, 0u16, sid, encode_pty_open_resp(err_resp))
-                    }
-                }
+                let hb = handle_pty_open_frame(fd, tx_lock, pty_mgr, work_ch, mut attached_ptys, sid, frame.payload)
+                heartbeat = heartbeat || hb
             } else if ftype == FT_PTY_ATTACH_REQ {
-                let req_res: Result<PtyAttachReq, BsshError> = try { decode_pty_attach_req(frame.payload)? }
-                match req_res {
-                    .Ok(req) => {
-                        let (resp, handle_opt) = pty_mgr_attach(pty_mgr, req)
-                        let _ = send_best_effort(fd, tx_lock, FT_PTY_ATTACH_RESP, 0u16, sid, encode_pty_attach_resp(resp))
-                        match move handle_opt {
-                            .Some(h) => {
-                                let PtyAttachHandle { session_name, sub_id, ch, replay: rep } = move h
-                                if !rep.is_empty() {
-                                    let _ = send_chunks_best_effort(fd, tx_lock, FT_PTY_DATA, sid, rep)
-                                }
-                                attached_ptys.push(AttachedPtyEntry { stream_id: sid, session_name, sub_id })
-                                match work_ch.try_send(StreamWork.PtyForward { stream_id: sid, ch: move ch }) {
-                                    .Ok(_) => (),
-                                    .Err(.Full { item }) => drop_stream_work(move item),
-                                    .Err(.Closed { item }) => drop_stream_work(move item),
-                                }
-                            }
-                            .None => (),
-                        }
-                    }
-                    .Err(e) => {
-                        let err_resp = PtyAttachResp {
-                            ok: false,
-                            name: "",
-                            pid: 0,
-                            rows: 0u16,
-                            cols: 0u16,
-                            alive: false,
-                            exit_code: 0u8,
-                            replay_bytes: 0,
-                            err_msg: "$e",
-                        }
-                        let _ = send_best_effort(fd, tx_lock, FT_PTY_ATTACH_RESP, 0u16, sid, encode_pty_attach_resp(err_resp))
-                    }
-                }
+                let hb = handle_pty_attach_frame(fd, tx_lock, pty_mgr, work_ch, mut attached_ptys, sid, frame.payload)
+                heartbeat = heartbeat || hb
             } else if ftype == FT_PTY_DATA {
                 if find_attached_pty_name(attached_ptys, sid) is .Some(sname) {
                     let _ = pty_mgr_write_input(pty_mgr, sname, frame.payload)
@@ -924,6 +980,19 @@ pub fn handle_daemon_connection(
                 }
             } else if ftype == FT_PTY_DETACH {
                 detach_attached_pty_stream(pty_mgr, mut attached_ptys, sid)
+            } else if ftype >= FT_FILE_PUT_OPEN_REQ && ftype <= FT_FILE_GET_END {
+                daemon_handle_file_frame(fd, tx_lock, policy.home_dir, mut uploads, frame)
+            } else if ftype == FT_NODE_INFO_REQ {
+                let info = daemon_node_info(policy)
+                let _ = send_best_effort(fd, tx_lock, FT_NODE_INFO_RESP, 0u16, sid, std.json.encode(info))
+            } else if ftype == FT_NODE_RELOAD_REQ {
+                let ready = daemon_check_reload(policy.boot)
+                let _ = send_best_effort(fd, tx_lock, FT_NODE_RELOAD_RESP, 0u16, sid, std.json.encode(ready))
+                if ready.ok {
+                    pty_mgr_kill_all(pty_mgr)
+                    job_mgr_shutdown_all(job_mgr)
+                    daemon_reexec(policy.boot)
+                }
             } else if ftype == FT_PTY_LIST_REQ {
                 let sessions = pty_mgr_list(pty_mgr)
                 let _ = send_best_effort(fd, tx_lock, FT_PTY_LIST_RESP, 0u16, sid, encode_pty_list_resp(PtyListResp { sessions }))
@@ -939,6 +1008,7 @@ pub fn handle_daemon_connection(
             }
         }
 
+        abandon_file_put(mut uploads)
         // Detach all PTY subscribers & close any port bridges cleanly on disconnect
         detach_all_attached_ptys(pty_mgr, mut attached_ptys)
         daemon_port_close_all(port_slots)
@@ -1014,13 +1084,15 @@ pub fn serve_daemon_full(
         }
     }
 
-    let policy = DaemonPolicy {
-        host_name: if policy_in.host_name.is_empty() { "local" } else { policy_in.host_name.clone() },
-        max_jobs: if policy_in.max_jobs == 0u32 { 4u32 } else { policy_in.max_jobs },
-        allow_sudo: policy_in.allow_sudo,
-        config_dir: policy_in.config_dir.clone(),
-        home_dir: policy_in.home_dir.clone(),
-        started_ns: if policy_in.started_ns == 0 { std.perf.now_ns() } else { policy_in.started_ns },
+    let policy = policy_in.clone()
+    if policy.host_name.is_empty() {
+        policy.host_name = "local"
+    }
+    if policy.max_jobs == 0u32 {
+        policy.max_jobs = 4u32
+    }
+    if policy.started_ns == 0 {
+        policy.started_ns = std.perf.now_ns()
     }
 
     let replay = Mutex.new(ReplayCache.new(8192))
@@ -1077,14 +1149,7 @@ pub fn serve_daemon_full(
                     let _ = active_conns.fetch_add(1, std.sync.Ordering.Relaxed)
                     match move work {
                         .Bssh { fd } => {
-                            let cpol = DaemonPolicy {
-                                host_name: policy.host_name.clone(),
-                                max_jobs: policy.max_jobs,
-                                allow_sudo: policy.allow_sudo,
-                                config_dir: policy.config_dir.clone(),
-                                home_dir: policy.home_dir.clone(),
-                                started_ns: policy.started_ns,
-                            }
+                            let cpol = policy.clone()
                             handle_daemon_connection(
                                 move fd,
                                 auth_keys,
@@ -1099,14 +1164,7 @@ pub fn serve_daemon_full(
                             )
                         }
                         .Web { fd } => {
-                            let cpol = DaemonPolicy {
-                                host_name: policy.host_name.clone(),
-                                max_jobs: policy.max_jobs,
-                                allow_sudo: policy.allow_sudo,
-                                config_dir: policy.config_dir.clone(),
-                                home_dir: policy.home_dir.clone(),
-                                started_ns: policy.started_ns,
-                            }
+                            let cpol = policy.clone()
                             handle_web_connection(
                                 move fd,
                                 web_token,
@@ -1228,20 +1286,11 @@ pub fn serve_daemon_with_web(
     )?
 }
 
-/// Runs the daemon accept loop on an already-bound listener until `stop_flag` becomes true or `idle_timeout_s` elapses.
-pub fn serve_daemon_listener(
-    move listener: std.os.Fd,
-    auth_keys: Vec<AuthorizedKey>,
-    idle_timeout_s: u64,
-    stop_flag: Atomic<bool>,
-    conn_count: Atomic<u64>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
-    serve_daemon_with_web(move listener, .None, "", auth_keys, idle_timeout_s, stop_flag, conn_count)?
-}
-
 pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let addr = parse_listen_addr(cfg.listen, cfg.allow_public)?
     let auth_keys = load_authorized_keys(cfg.authorized_keys_path)?
+    let host_key = load_or_create_host_key(resolve_bssh_paths_for(cfg.config_dir).config_dir)?
+    let boot = capture_daemon_boot()?
 
     let web_addr_opt: Option<std.sys.SocketAddr> = if !cfg.web_listen.is_empty() {
         .Some(parse_listen_addr(cfg.web_listen, cfg.allow_public)?)
@@ -1341,27 +1390,16 @@ pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Env, std.sys.Net, std.sys.P
 
     let stop_flag = Atomic.new(false)
     let conn_count = Atomic.new(0u64)
-    let home_dir = std.sys.Env.var("HOME") ?? ""
-    let eff_cfg_dir = if !cfg.config_dir.is_empty() {
-        cfg.config_dir.clone()
-    } else {
-        std.sys.Env.var("BSSH_CONFIG_DIR") ?? ""
-    }
     let pol = DaemonPolicy {
         host_name: cfg.host_name.clone(),
         max_jobs: cfg.max_jobs,
         allow_sudo: cfg.allow_sudo,
-        config_dir: eff_cfg_dir.clone(),
-        home_dir,
+        config_dir: if !cfg.config_dir.is_empty() { cfg.config_dir.clone() } else { std.sys.Env.var("BSSH_CONFIG_DIR") ?? "" },
+        home_dir: std.sys.Env.var("HOME") ?? "",
         started_ns: std.perf.now_ns(),
+        host_key: .Some(host_key),
+        strict_host_key: HostTrust.from_env(cfg.config_dir).strict,
+        boot,
     }
-    let is_default_plain = cfg.host_name == "local" && cfg.max_jobs == 4u32 && !cfg.allow_sudo && eff_cfg_dir.is_empty()
-    match move web_listener {
-        .Some(wfd) => serve_daemon_full(move listener, .Some(move wfd), web_token, auth_keys, cfg.idle_timeout_s, pol, stop_flag, conn_count)?,
-        .None => if is_default_plain {
-            serve_daemon_listener(move listener, auth_keys, cfg.idle_timeout_s, stop_flag, conn_count)?
-        } else {
-            serve_daemon_full(move listener, .None, web_token, auth_keys, cfg.idle_timeout_s, pol, stop_flag, conn_count)?
-        },
-    }
+    serve_daemon_full(move listener, move web_listener, web_token, auth_keys, cfg.idle_timeout_s, pol, stop_flag, conn_count)?
 }

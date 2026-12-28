@@ -102,13 +102,40 @@ pub fn score_host_candidate(t: FleetNodeTelemetry, need_ram_mb: u64) -> HostCand
     }
 }
 
+/// An OS (`linux`, `macos`) and CPU (`x86_64`, `arm64`); empty fields mean "any" in a wish.
+pub struct Platform {
+    pub os: str = "",
+    pub arch: str = "",
+}
+
+/// Explains why a host's platform does not satisfy `--os` / `--arch`, if it does not.
+pub fn platform_mismatch(have: Platform, want: Platform) -> Option<str> {
+    if (want.os.is_empty() || want.os == have.os) && (want.arch.is_empty() || want.arch == have.arch) {
+        return .None
+    }
+    let w_os = if want.os.is_empty() { "any" } else { want.os.clone() }
+    let w_arch = if want.arch.is_empty() { "any" } else { want.arch.clone() }
+    .Some("host is ${have.os}/${have.arch}, need $w_os/$w_arch")
+}
+
 /// Queries live telemetry across `group` (or entire fleet if empty) in parallel and selects the best eligible host.
 pub fn pick_best_host(
     config_dir_override: str,
     group_spec: str,
     need_ram_mb: u64,
     key_override: str,
-) -> PickHostResult needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) -> PickHostResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    pick_best_host_on(config_dir_override, group_spec, need_ram_mb, key_override, Platform {})?
+}
+
+/// Like `pick_best_host`, limited to hosts that match `want`.
+pub fn pick_best_host_on(
+    config_dir_override: str,
+    group_spec: str,
+    need_ram_mb: u64,
+    key_override: str,
+    want: Platform,
+) -> PickHostResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
     check_killswitch()?
     let paths = resolve_bssh_paths_for(config_dir_override)
     let fleet = load_fleet_config(config_dir_override)
@@ -118,7 +145,7 @@ pub fn pick_best_host(
         fail BsshError.Config { msg: "no hosts found for group '$eff_group'" }
     }
     let def_key = if !key_override.is_empty() { key_override } else { paths.key_path }
-    let telems = probe_fleet_telemetry(members, def_key)
+    let telems = probe_fleet_telemetry(members, def_key, HostTrust.from_env(config_dir_override))
 
     let candidates: Vec<HostCandidateScore> = Vec.with_capacity(telems.len())
     let best_idx: Option<u64> = .None
@@ -127,6 +154,10 @@ pub fn pick_best_host(
 
     for i in 0..telems.len() {
         let sc = score_host_candidate(telems[i], need_ram_mb)
+        if telems[i].reachable && platform_mismatch(Platform { os: telems[i].os.clone(), arch: telems[i].arch.clone() }, want) is .Some(why) {
+            sc.eligible = false
+            sc.reject_reason = why
+        }
         if sc.eligible {
             let better = match best_idx {
                 .None => true,
@@ -166,7 +197,7 @@ pub fn pick_best_host(
             addr: "",
             key_path: "",
             score: 0,
-            reason: "no eligible hosts available (all unreachable, saturated, or below RAM threshold)",
+            reason: "no eligible hosts available (all unreachable, saturated, below RAM threshold, or on another platform)",
             candidates,
         },
     }
@@ -872,10 +903,9 @@ pub fn run_job_submit_command(
     addr_str: str,
     key_path: str,
     req: JobSubmitReq,
-) -> JobSubmitResp needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+) -> JobSubmitResp needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
     check_killswitch()?
-    let kp = load_ed25519_keypair(key_path)?
-    let conn = ClientConn.connect(addr_str, kp)?
+    let conn = dial_from_env(addr_str, key_path)?
     let res: Result<JobSubmitResp, BsshError> = try { conn.submit_job(req)? }
     ClientConn.close(move conn)
     match res {
@@ -887,10 +917,9 @@ pub fn run_job_submit_command(
 pub fn run_job_list_command(
     addr_str: str,
     key_path: str,
-) -> JobListResp needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+) -> JobListResp needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
     check_killswitch()?
-    let kp = load_ed25519_keypair(key_path)?
-    let conn = ClientConn.connect(addr_str, kp)?
+    let conn = dial_from_env(addr_str, key_path)?
     let res: Result<JobListResp, BsshError> = try { conn.list_jobs()? }
     ClientConn.close(move conn)
     match res {
@@ -903,10 +932,9 @@ pub fn run_job_logs_command(
     addr_str: str,
     key_path: str,
     job_id: str,
-) -> JobLogsResp needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+) -> JobLogsResp needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
     check_killswitch()?
-    let kp = load_ed25519_keypair(key_path)?
-    let conn = ClientConn.connect(addr_str, kp)?
+    let conn = dial_from_env(addr_str, key_path)?
     let res: Result<JobLogsResp, BsshError> = try { conn.job_logs(job_id)? }
     ClientConn.close(move conn)
     match res {
@@ -919,10 +947,9 @@ pub fn run_job_cancel_command(
     addr_str: str,
     key_path: str,
     job_id: str,
-) -> JobCancelResp needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+) -> JobCancelResp needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
     check_killswitch()?
-    let kp = load_ed25519_keypair(key_path)?
-    let conn = ClientConn.connect(addr_str, kp)?
+    let conn = dial_from_env(addr_str, key_path)?
     let res: Result<JobCancelResp, BsshError> = try { conn.cancel_job(job_id)? }
     ClientConn.close(move conn)
     match res {
@@ -1362,10 +1389,9 @@ pub fn run_sudo_command(
     addr_str: str,
     key_path: str,
     req: SudoReq,
-) -> SudoResp needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+) -> SudoResp needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
     check_killswitch()?
-    let kp = load_ed25519_keypair(key_path)?
-    let conn = ClientConn.connect(addr_str, kp)?
+    let conn = dial_from_env(addr_str, key_path)?
     let res: Result<SudoResp, BsshError> = try { conn.run_sudo(req)? }
     ClientConn.close(move conn)
     match res {

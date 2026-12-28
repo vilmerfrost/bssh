@@ -1,0 +1,312 @@
+namespace bssh
+
+// --- Interactive `bssh shell` / `bssh attach` with Heartbeats & Byte-Offset Resume ---
+
+/// Ping the daemon after this long without hearing from it.
+pub const SHELL_PING_IDLE_MS: u64 = 1_000
+/// Give up on a connection when a ping stays unanswered this long.
+pub const SHELL_DEAD_MS: u64 = 5_000
+pub const SHELL_BACKOFF_MIN_MS: u64 = 50
+pub const SHELL_BACKOFF_MAX_MS: u64 = 2_000
+/// Stay silent about short drops; mention an outage once after this long.
+priv const SHELL_QUIET_OUTAGE_MS: u64 = 3_000
+/// Keystrokes kept while offline.
+priv const SHELL_MAX_PENDING_INPUT: u64 = 65_536
+
+pub struct ShellOptions {
+    pub addr: str,
+    pub key_path: str,
+    pub session: str = "main",
+    /// Attach to an existing session instead of creating a missing one.
+    pub attach_only: bool = false,
+    pub shell: str = "",
+    pub cwd: str = "",
+    pub rows: u16 = 24u16,
+    pub cols: u16 = 80u16,
+    pub auto_reconnect: bool = true,
+}
+
+/// Where the output stream of one shell session stands, independent of any connection.
+pub struct PtyCursor {
+    pub session: str,
+    pub session_id: u64,
+    pub seq_next: u64,
+    pub rows: u16,
+    pub cols: u16,
+}
+
+priv enum StreamEnd {
+    Exited { code: u8 },
+    Detached,
+    Lost { why: str },
+}
+
+/// Reattaches at the exact byte after `cursor.seq_next`, in one round trip after the handshake.
+pub fn resume_pty_session(
+    addr: str,
+    kp: Ed25519Keypair,
+    trust: HostTrust,
+    cursor: PtyCursor,
+) -> PtyClientSession needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } fails { BsshError } {
+    let deadline_ns = std.perf.now_ns() + SHELL_DEAD_MS * 1_000_000u64
+    let conn = match dial_host_deadline(addr, kp, trust, deadline_ns)? {
+        .Some(c) => move c,
+        .None => fail BsshError.Io { msg: "connection to $addr timed out" },
+    }
+    PtyClientSession.attach_on(
+        move conn,
+        PtyAttachReq {
+            name: cursor.session.clone(),
+            rows: cursor.rows,
+            cols: cursor.cols,
+            session_id: cursor.session_id,
+            last_seen: cursor.seq_next,
+            heartbeat: true,
+        },
+    )?
+}
+
+priv fn write_shell_output(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Offset of Ctrl-] (`0x1D`), the local detach key, in typed input.
+priv fn find_detach_key(input: [u8]) -> Option<u64> {
+    for i in 0..input.len() {
+        if input[i] == 0x1Du8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Moves bytes both ways until the shell exits, the user detaches, or the connection dies.
+/// Input that could not be sent stays in `pending` for the next connection.
+priv fn pump_shell(
+    mut s: PtyClientSession,
+    mut pending: std.bytes.Bytes,
+    is_tty: bool,
+) -> StreamEnd needs { std.sys.Net, std.sys.Stdio, PtyShim } fails { BsshError } {
+    let fds: [i32; 2] = [s.conn.fd.borrow().raw_fd(), 0i32]
+    let ready: [u8; 2] = [0u8; 2]
+    let in_buf: [u8; 4096] = [0u8; 4096]
+    let last_rx = std.perf.now_ns()
+    let ping_sent: Option<u64> = .None
+    while true {
+        if !pending.is_empty() {
+            let sent: Result<(), BsshError> = try { s.send_input(pending)? }
+            if sent is .Err(e) {
+                return .Lost { why: "$e" }
+            }
+            pending.clear()
+        }
+        while buffered_frame_ready(s.conn.rbuf)? {
+            let frame = read_encrypted_frame(s.conn.fd, mut s.conn.rbuf, mut s.conn.rx)?
+            if frame.frame_type == FT_PTY_DATA {
+                if !write_shell_output(frame.payload) {
+                    return .Detached
+                }
+                s.seq_next = s.seq_next + frame.payload.len()
+            } else if frame.frame_type == FT_PTY_EXIT {
+                return .Exited { code: if frame.payload.is_empty() { 0u8 } else { frame.payload[0] } }
+            } else if frame.frame_type == FT_ERROR {
+                fail BsshError.Proto { msg: "remote error: ${std.text.from_utf8_lossy(frame.payload)}" }
+            }
+        }
+
+        let _ = PtyShim.poll_many(fds, 2u32, 200i32, mut ready)
+        let now = std.perf.now_ns()
+        if ready[0] != 0u8 {
+            let got = try { std.sys.Net.recv(s.conn.fd, mut s.conn.rbuf)? } catch { std.sys.IoError { .. } => 0u64 }
+            if got == 0 {
+                return .Lost { why: "connection closed" }
+            }
+            last_rx = now
+            ping_sent = .None
+        } else if ping_sent is .Some(at) {
+            if now - at > SHELL_DEAD_MS * 1_000_000u64 {
+                return .Lost { why: "no answer to heartbeat for ${SHELL_DEAD_MS}ms" }
+            }
+        } else if now - last_rx > SHELL_PING_IDLE_MS * 1_000_000u64 {
+            let sent: Result<(), BsshError> = try {
+                write_encrypted_frame(s.conn.fd, mut s.conn.tx, FT_PING, 0u16, 0u32, "")?
+            }
+            if sent is .Err(e) {
+                return .Lost { why: "$e" }
+            }
+            ping_sent = .Some(now)
+        }
+        if ready[1] != 0u8 {
+            let n = PtyShim.read_fd(0i32, mut in_buf, 4096u32, 0i32)
+            if n < 0 {
+                return .Detached
+            }
+            let nu = n.to_u64()
+            if is_tty && find_detach_key(in_buf[0..nu]) is .Some(_) {
+                return .Detached
+            }
+            pending.push_bytes(in_buf[0..nu])
+        }
+    }
+    .Detached
+}
+
+/// Waits `ms` between attempts while still listening to the keyboard.
+/// Returns `false` when the user detached (Ctrl-]) or stdin ended.
+priv fn wait_offline(ms: u64, mut pending: std.bytes.Bytes, is_tty: bool) -> bool needs { PtyShim } {
+    let in_buf: [u8; 4096] = [0u8; 4096]
+    let end_ns = std.perf.now_ns() + ms * 1_000_000u64
+    while true {
+        let now = std.perf.now_ns()
+        if now >= end_ns {
+            return true
+        }
+        let left_ms = (end_ns - now) / 1_000_000u64 + 1u64
+        if pending.len() >= SHELL_MAX_PENDING_INPUT {
+            let none: [i32; 1] = [-1i32]
+            let ready: [u8; 1] = [0u8]
+            let _ = PtyShim.poll_many(none, 0u32, left_ms.to_i32(), mut ready)
+            continue
+        }
+        let n = PtyShim.read_fd(0i32, mut in_buf, 4096u32, left_ms.to_i32())
+        if n < 0 {
+            return false
+        }
+        let nu = n.to_u64()
+        if is_tty && find_detach_key(in_buf[0..nu]) is .Some(_) {
+            return false
+        }
+        pending.push_bytes(in_buf[0..nu])
+    }
+    true
+}
+
+/// Retries with exponential backoff until the session is back. `.None` means the user gave up.
+/// Refused identities, revoked keys and vanished sessions are final, never retried.
+priv fn reconnect_shell(
+    opts: ShellOptions,
+    kp: Ed25519Keypair,
+    trust: HostTrust,
+    cursor: PtyCursor,
+    mut pending: std.bytes.Bytes,
+    is_tty: bool,
+) -> Option<PtyClientSession> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, PtyShim } fails { BsshError } {
+    let lost_ns = std.perf.now_ns()
+    let backoff_ms = SHELL_BACKOFF_MIN_MS
+    let told = false
+    while true {
+        let res: Result<PtyClientSession, BsshError> = try { resume_pty_session(opts.addr, kp, trust, cursor)? }
+        match move res {
+            .Ok(s) => return .Some(move s),
+            .Err(BsshError.HostKey { msg }) => fail BsshError.HostKey { msg },
+            .Err(BsshError.Auth { msg }) => fail BsshError.Auth { msg },
+            .Err(BsshError.Config { msg }) => fail BsshError.Config { msg },
+            .Err(BsshError.Proto { msg }) => {
+                if msg.contains("session not found") {
+                    fail BsshError.Proto { msg: "session '${cursor.session}' ended while disconnected (daemon restarted?)" }
+                }
+            }
+            .Err(_) => (),
+        }
+        if !told && (std.perf.now_ns() - lost_ns) / 1_000_000u64 >= SHELL_QUIET_OUTAGE_MS {
+            std.sys.Stdio.eprintln("\r\n[bssh: connection lost, reconnecting; Ctrl-] gives up]\r")
+            told = true
+        }
+        if !wait_offline(backoff_ms, mut pending, is_tty) {
+            return .None
+        }
+        backoff_ms = std.num.min(backoff_ms * 2u64, SHELL_BACKOFF_MAX_MS)
+    }
+    .None
+}
+
+/// Runs an interactive persistent shell. A dropped connection resumes at the exact next output
+/// byte: nothing is printed twice, and nothing is skipped unless more than the daemon's ring
+/// buffer went by.
+pub fn run_pty_interactive(
+    opts: ShellOptions,
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, PtyShim } fails { BsshError } {
+    check_killswitch()?
+    let kp = load_ed25519_keypair(opts.key_path)?
+    let trust = HostTrust.from_env("")
+    let is_tty = std.sys.Stdio.is_tty(0)
+    let rows = if opts.rows > 0u16 { opts.rows } else { 24u16 }
+    let cols = if opts.cols > 0u16 { opts.cols } else { 80u16 }
+
+    let conn = dial_host(opts.addr, kp, trust)?
+    let sess = if opts.attach_only {
+        PtyClientSession.attach_on(move conn, PtyAttachReq { name: opts.session.clone(), rows, cols, heartbeat: true })?
+    } else {
+        PtyClientSession.open_on(
+            move conn,
+            PtyOpenReq {
+                name: opts.session.clone(),
+                shell: opts.shell.clone(),
+                cwd: opts.cwd.clone(),
+                rows,
+                cols,
+                attach_if_exists: true,
+                heartbeat: true,
+            },
+        )?
+    }
+    let pending = std.bytes.Bytes.new()
+    while true {
+        if !write_shell_output(sess.replay) {
+            PtyClientSession.detach_and_close(move sess)
+            return 0u8
+        }
+        if !sess.alive {
+            let code = sess.exit_code
+            PtyClientSession.detach_and_close(move sess)
+            return code
+        }
+        let end_res: Result<StreamEnd, BsshError> = try { pump_shell(mut sess, mut pending, is_tty)? }
+        let cursor = PtyCursor {
+            session: sess.name.clone(),
+            session_id: sess.session_id,
+            seq_next: sess.seq_next,
+            rows,
+            cols,
+        }
+        match end_res {
+            .Ok(.Exited { code }) => {
+                PtyClientSession.detach_and_close(move sess)
+                return code
+            }
+            .Ok(.Detached) => {
+                PtyClientSession.detach_and_close(move sess)
+                return 0u8
+            }
+            .Ok(.Lost { why }) => {
+                PtyClientSession.drop_abruptly(move sess)
+                if !opts.auto_reconnect {
+                    fail BsshError.Io { msg: "connection lost ($why); session '${cursor.session}' keeps running, reattach with `bssh attach`" }
+                }
+            }
+            .Err(e) => {
+                PtyClientSession.drop_abruptly(move sess)
+                fail e
+            }
+        }
+        match reconnect_shell(opts, kp, trust, cursor, mut pending, is_tty)? {
+            .None => return 0u8,
+            .Some(s) => {
+                sess = move s
+            }
+        }
+        if sess.session_id == cursor.session_id && sess.session_id != 0 {
+            let resumed_at = sess.seq_next - sess.replay.len()
+            if resumed_at > cursor.seq_next {
+                std.sys.Stdio.eprintln("\r\n[bssh: ${resumed_at - cursor.seq_next} bytes of output scrolled out of the daemon buffer while offline]\r")
+            }
+        }
+    }
+    PtyClientSession.detach_and_close(move sess)
+    0u8
+}

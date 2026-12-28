@@ -1,0 +1,402 @@
+namespace bssh
+
+// --- CLI Front Ends for Host-Key Pins, File Copy, Offload and Upgrade ---
+
+/// Connection flags accepted by every subcommand, before any `--`.
+pub struct TrustFlags {
+    pub strict: bool = false,
+    pub accept_new: bool = false,
+    pub via_ssh: str = "",
+}
+
+/// Takes `--strict-host-key`, `--accept-new-host-key` and `--via-ssh DEST` out of `args`.
+/// Everything after `--` belongs to the remote command and stays untouched.
+pub fn split_trust_flags(args: [str]) -> (TrustFlags, Vec<str>) fails { BsshError } {
+    let flags = TrustFlags {}
+    let rest: Vec<str> = Vec.with_capacity(args.len())
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            while i < args.len() {
+                rest.push(args[i].clone())
+                i = i + 1
+            }
+            break
+        }
+        if a == "--strict-host-key" {
+            flags.strict = true
+        } else if a == "--accept-new-host-key" {
+            flags.accept_new = true
+        } else if a == "--via-ssh" {
+            flags.via_ssh = need_val(args, mut i, "--via-ssh")?
+        } else if a.starts_with("--via-ssh=") {
+            flags.via_ssh = a[10..a.len()].clone()
+        } else {
+            rest.push(a.clone())
+        }
+        i = i + 1
+    }
+    (flags, rest)
+}
+
+/// Makes command-line trust flags visible as their `BSSH_*` variables, so every code path that
+/// reads the environment obeys them without extra parameters.
+pub layer TrustFlagEnv(flags: view TrustFlags): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if name == "BSSH_STRICT_HOST_KEY" && flags.strict {
+            return .Some("1")
+        }
+        if name == "BSSH_ACCEPT_NEW_HOST_KEY" && flags.accept_new {
+            return .Some("1")
+        }
+        if name == "BSSH_VIA_SSH" && !flags.via_ssh.is_empty() {
+            return .Some(flags.via_ssh.clone())
+        }
+        std.sys.Env.var(name)
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { std.sys.Env.var_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+// --- bssh known-hosts ---
+
+@derive(std.Json)
+priv struct KnownHostJson {
+    pub host: str,
+    pub fingerprint: str,
+    pub public_key: str,
+}
+
+@derive(std.Json)
+priv struct KnownHostsJson {
+    pub ok: bool,
+    pub path: str,
+    /// Fingerprint this machine's own daemon proves to its clients (empty before its first start).
+    pub self_fingerprint: str,
+    pub count: u64,
+    pub hosts: Vec<KnownHostJson>,
+}
+
+@derive(std.Json)
+priv struct KnownHostRemovedJson {
+    pub ok: bool,
+    pub host: str,
+    pub removed: bool,
+}
+
+priv fn cmd_known_hosts(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BsshError } {
+    let as_json = false
+    let pos: Vec<str> = Vec.new()
+    for i in 1..args.len() {
+        if args[i] == "--json" {
+            as_json = true
+        } else if args[i].starts_with("-") {
+            fail BsshError.Config { msg: "unknown known-hosts flag: ${args[i]}" }
+        } else {
+            pos.push(args[i].clone())
+        }
+    }
+    let paths = resolve_bssh_paths()
+    let trust = HostTrust.from_env("")
+    let action = if pos.is_empty() { "list" } else { pos[0].clone() }
+    if action == "list" && pos.len() <= 1 {
+        let hosts: Vec<KnownHostJson> = Vec.new()
+        for h in load_known_hosts(trust.known_hosts_path)? {
+            hosts.push(KnownHostJson {
+                host: h.host.clone(),
+                fingerprint: key_fingerprint(h.pubkey),
+                public_key: encode_openssh_pubkey_line(h.pubkey, "").trim(),
+            })
+        }
+        let own_path = std.path.join(paths.config_dir, "host_ed25519")
+        let own = if fs_exists_quiet(own_path) { key_fingerprint(load_ed25519_keypair(own_path)?.pubkey) } else { "" }
+        if as_json {
+            let n = hosts.len()
+            write_stdout("${std.json.encode(KnownHostsJson { ok: true, path: trust.known_hosts_path, self_fingerprint: own, count: n, hosts })}\n")?
+            return 0u8
+        }
+        for h in hosts {
+            write_stdout("${h.host}  ${h.fingerprint}\n")?
+        }
+        if hosts.is_empty() {
+            write_stdout("no pinned hosts (${trust.known_hosts_path})\n")?
+        }
+        if !own.is_empty() {
+            write_stdout("this machine's daemon: $own\n")?
+        }
+        return 0u8
+    }
+    if action == "remove" && pos.len() == 2 {
+        let host = pos[1]
+        let r = resolve_target_host(paths, host, "", "")
+        let removed = remove_known_host(trust.known_hosts_path, [host.clone(), r.addr.clone()])?
+        if as_json {
+            write_stdout("${std.json.encode(KnownHostRemovedJson { ok: removed, host: host.clone(), removed })}\n")?
+        } else if removed {
+            write_stdout("removed the pinned host key of $host; the next connection pins the key it finds\n")?
+        } else {
+            std.sys.Stdio.eprintln("bssh: no pinned host key for $host")
+        }
+        return if removed { 0u8 } else { 1u8 }
+    }
+    fail BsshError.Config { msg: "usage: bssh known-hosts list | remove HOST [--json]" }
+}
+
+// --- bssh cp / bssh pull ---
+
+@derive(std.Json)
+priv struct ErrorJson {
+    pub ok: bool,
+    pub error: str,
+}
+
+priv fn cmd_copy(args: [str], pull_only: bool) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, PtyShim } fails { BsshError } {
+    let as_json = false
+    let key = ""
+    let pos: Vec<str> = Vec.new()
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "--key" {
+            key = need_val(args, mut i, "--key")?
+        } else if a.starts_with("-") {
+            fail BsshError.Config { msg: "unknown ${args[0]} flag: $a" }
+        } else {
+            pos.push(a.clone())
+        }
+        i = i + 1
+    }
+    if pull_only && pos.len() == 1 {
+        pos.push(".")
+    }
+    if pos.len() != 2 {
+        fail BsshError.Config {
+            msg: if pull_only { "usage: bssh pull HOST:REMOTE_PATH [LOCAL_PATH]" } else { "usage: bssh cp SRC DST, where one side is HOST:PATH" }
+        }
+    }
+    let src = parse_copy_spec(pos[0])?
+    let dst = parse_copy_spec(pos[1])?
+    if src.host.is_empty() == dst.host.is_empty() || (pull_only && src.host.is_empty()) {
+        fail BsshError.Config {
+            msg: if pull_only { "pull needs HOST:REMOTE_PATH as its source" } else { "exactly one side of cp must be HOST:PATH (write ./name for a local file with a colon)" }
+        }
+    }
+    let upload = src.host.is_empty()
+    let host = if upload { dst.host } else { src.host }
+    let target = resolve_cli_endpoint(host, key, "")?
+    if target.fallback_ssh {
+        fail BsshError.Config { msg: "host '${target.alias}' has no bssh daemon configured (set addr or tunnel_ssh)" }
+    }
+    let res: Result<FileTransferReport, BsshError> = try {
+        run_copy_command(CopyRequest {
+            addr: target.addr,
+            key_path: target.key_path,
+            host: target.alias,
+            upload,
+            local: if upload { src.path.clone() } else { dst.path.clone() },
+            remote: if upload { dst.path } else { src.path },
+        })?
+    }
+    match res {
+        .Err(BsshError.Bypassed { reason }) => report_bypassed(reason, as_json)?,
+        .Err(e) => {
+            if as_json {
+                write_stdout("${std.json.encode(ErrorJson { ok: false, error: error_text(e) })}\n")?
+                return 1u8
+            }
+            fail e
+        }
+        .Ok(r) => {
+            if as_json {
+                write_stdout("${std.json.encode(r)}\n")?
+            } else {
+                let (from, to) = if r.direction == "upload" { (r.local, "${r.host}:${r.remote}") } else { ("${r.host}:${r.remote}", r.local) }
+                write_stdout("$from -> $to  ${r.bytes} bytes in ${r.elapsed_ms}ms, sent ${r.chunks_sent}/${r.chunks_total} chunks, sha256 ${r.sha256} verified\n")?
+            }
+            0u8
+        }
+    }
+}
+
+priv fn report_bypassed(reason: str, as_json: bool) -> u8 needs { std.sys.Stdio } fails { BsshError } {
+    if as_json {
+        write_stdout("${std.json.encode(BypassJson { ok: false, bypassed: true, reason: reason.clone() })}\n")?
+    } else {
+        std.sys.Stdio.eprintln("bssh: bypassed ($reason)")
+    }
+    78u8
+}
+
+// --- bssh offload ---
+
+priv fn cmd_offload(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let target = OffloadTarget {}
+    let opts = OffloadOptions {}
+    let as_json = false
+    let auto_pick = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            i = i + 1
+            while i < args.len() {
+                opts.argv.push(args[i].clone())
+                i = i + 1
+            }
+            break
+        } else if a == "--group" {
+            target.group = need_val(args, mut i, "--group")?
+        } else if a == "--auto-pick" {
+            auto_pick = true
+        } else if a == "--need-ram-mb" {
+            target.need_ram_mb = parse_u64_flag(need_val(args, mut i, "--need-ram-mb")?, "--need-ram-mb")?
+        } else if a == "--key" {
+            target.key = need_val(args, mut i, "--key")?
+        } else if a == "--os" {
+            opts.platform.os = normalize_platform(need_val(args, mut i, "--os")?, "").0
+            if opts.platform.os != "linux" && opts.platform.os != "macos" {
+                fail BsshError.Config { msg: "--os must be linux or macos" }
+            }
+        } else if a == "--arch" {
+            opts.platform.arch = normalize_platform("", need_val(args, mut i, "--arch")?).1
+            if opts.platform.arch != "x86_64" && opts.platform.arch != "arm64" {
+                fail BsshError.Config { msg: "--arch must be x86_64 or arm64" }
+            }
+        } else if a == "--dir" {
+            opts.dir = need_val(args, mut i, "--dir")?
+        } else if a == "--lane" {
+            opts.lane = need_val(args, mut i, "--lane")?
+        } else if a == "--cmd" {
+            opts.cmd = need_val(args, mut i, "--cmd")?
+        } else if a == "--pull" {
+            opts.pulls.push(need_val(args, mut i, "--pull")?)
+        } else if a == "--timeout" {
+            opts.timeout_ms = parse_timeout_duration_ms(need_val(args, mut i, "--timeout")?)?
+        } else if a == "--filter" {
+            opts.filter = true
+        } else if a == "--raw" {
+            opts.filter = false
+        } else if a == "--json" {
+            as_json = true
+        } else if a.starts_with("-") {
+            fail BsshError.Config { msg: "unknown offload flag: $a" }
+        } else if target.host.is_empty() {
+            target.host = a.clone()
+        } else {
+            fail BsshError.Config { msg: "unexpected offload argument: $a (put the command after -- or in --cmd)" }
+        }
+        i = i + 1
+    }
+    if target.host.starts_with("@") && target.group.is_empty() {
+        target.group = target.host.clone()
+        target.host = ""
+    }
+    if !target.host.is_empty() && (auto_pick || !target.group.is_empty()) {
+        fail BsshError.Config { msg: "give either a host or --group, not both" }
+    }
+    if target.host.is_empty() && target.group.is_empty() && !auto_pick {
+        fail BsshError.Config { msg: "offload needs a HOST, or --group NAME --auto-pick" }
+    }
+    if !opts.cmd.is_empty() && !opts.argv.is_empty() {
+        fail BsshError.Config { msg: "give either --cmd or -- CMD, not both" }
+    }
+
+    let res: Result<OffloadReport, BsshError> = try { run_offload_command(target, opts, !as_json)? }
+    match res {
+        .Err(BsshError.Bypassed { reason }) => report_bypassed(reason, as_json)?,
+        .Err(e) => {
+            if as_json {
+                write_stdout("${std.json.encode(ErrorJson { ok: false, error: error_text(e) })}\n")?
+                return 1u8
+            }
+            fail e
+        }
+        .Ok(r) => {
+            if as_json {
+                write_stdout("${std.json.encode(r)}\n")?
+                return r.exit_code
+            }
+            for p in r.pulled_artifacts {
+                std.sys.Stdio.eprintln(
+                    if p.verified { "bssh: pulled ${p.remote} -> ${p.local} (${p.bytes} bytes, sha256 ${p.sha256})" } else { "bssh: could not pull ${p.remote}: ${p.error}" }
+                )
+            }
+            if !r.error.is_empty() {
+                std.sys.Stdio.eprintln("bssh: ${r.error}")
+            }
+            std.sys.Stdio.eprintln(
+                "bssh offload: ${r.host} (${r.os}/${r.arch}) lane=${r.lane} exit=${r.exit_code} sync=${r.sync_ms}ms (${r.sync_sent}/${r.sync_files} files) exec=${r.exec_ms}ms"
+            )
+            r.exit_code
+        }
+    }
+}
+
+// --- bssh upgrade ---
+
+priv fn cmd_upgrade(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let target = ""
+    let opts = UpgradeOptions { bin_path: "" }
+    let as_json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--bin" {
+            opts.bin_path = need_val(args, mut i, "--bin")?
+        } else if a == "--key" {
+            opts.key = need_val(args, mut i, "--key")?
+        } else if a == "--dry-run" {
+            opts.dry_run = true
+        } else if a == "--force" {
+            opts.force = true
+        } else if a == "--restart-busy" {
+            opts.restart_busy = true
+        } else if a == "--json" {
+            as_json = true
+        } else if !a.starts_with("-") && target.is_empty() {
+            target = a.clone()
+        } else {
+            fail BsshError.Config { msg: "unknown upgrade argument: $a" }
+        }
+        i = i + 1
+    }
+    if target.is_empty() || opts.bin_path.is_empty() {
+        fail BsshError.Config { msg: "usage: bssh upgrade HOST|@GROUP --bin PATH [--dry-run] [--force] [--restart-busy] [--json]" }
+    }
+    let res: Result<UpgradeReport, BsshError> = try { run_upgrade_command(target, opts)? }
+    match res {
+        .Err(BsshError.Bypassed { reason }) => report_bypassed(reason, as_json)?,
+        .Err(e) => {
+            if as_json {
+                write_stdout("${std.json.encode(ErrorJson { ok: false, error: error_text(e) })}\n")?
+                return 1u8
+            }
+            fail e
+        }
+        .Ok(r) => {
+            if as_json {
+                write_stdout("${std.json.encode(r)}\n")?
+            } else {
+                write_stdout("${r.binary}: ${r.binary_format} ${r.binary_os}/${plus_joined(r.binary_archs)}, ${r.binary_bytes} bytes, sha256 ${r.binary_sha256}\n")?
+                for h in r.hosts {
+                    let ver = if h.new_version.is_empty() || h.new_version == h.old_version { h.old_version.clone() } else { "${h.old_version} -> ${h.new_version}" }
+                    write_stdout("  ${h.host}: ${h.status}  ${h.os}/${h.arch}  $ver  ${h.bin_path}\n")?
+                    if !h.old_sha256.is_empty() {
+                        write_stdout("    installed sha256 ${h.old_sha256}\n")?
+                    }
+                    if !h.detail.is_empty() {
+                        write_stdout("    ${h.detail}\n")?
+                    }
+                }
+            }
+            if r.ok { 0u8 } else { 1u8 }
+        }
+    }
+}

@@ -3,9 +3,9 @@
   <img src="logo/wordmark-light.svg" alt="bssh" height="56">
 </picture>
 
-`bssh` is a speed-of-light remote execution, content-addressed delta sync, persistent PTY terminal, federated multi-host mobile PWA hub, agent job broker, encrypted port forwarder, and MCP server written in [Blood](https://blood-lang.org). It reuses standard OpenSSH Ed25519 keys, encrypts every frame with ephemeral X25519 + ChaCha20-Poly1305, runs in **~3.9 MB** idle RAM, and falls back cleanly to stock `ssh` behind `BSSH_OFF=1`.
+`bssh` is a speed-of-light remote execution, cross-machine offload, content-addressed delta sync, verified file copy, persistent PTY terminal, federated multi-host mobile PWA hub, agent job broker, encrypted port forwarder, and MCP server written in [Blood](https://blood-lang.org). It reuses standard OpenSSH Ed25519 keys, encrypts every frame with ephemeral X25519 + ChaCha20-Poly1305, runs in **~4.3 MB** idle RAM, and falls back cleanly to stock `ssh` behind `BSSH_OFF=1`.
 
-> **Security note:** `bssh` binds to `127.0.0.1` (or your explicit Tailscale/WireGuard IP) by default and refuses `0.0.0.0`/`[::]` without `--allow-public`. It does not verify `known_hosts`, so run it on localhost or a private VPN you trust, and keep `ssh` installed.
+> **Security note:** `bssh` binds to `127.0.0.1` (or your explicit Tailscale/WireGuard IP) by default and refuses `0.0.0.0`/`[::]` without `--allow-public`. Each daemon proves its own Ed25519 host key, and clients pin that key on first use and refuse a changed one. Daemons older than 1.1 have no host key and stay unverified until you [upgrade](#upgrade-the-fleet) them. Run `bssh` on localhost or a private VPN, and keep `ssh` installed.
 
 ## Round trips
 
@@ -25,7 +25,7 @@ These come from medians of 11 runs of `true` with `bssh` 0.1.0 and OpenSSH 10.5 
 ## Build
 
 ```sh
-blood build --release -o bssh    # needs Blood 0.0.23; builds a single 2.9 MB binary
+blood build --release -o bssh    # built with Blood 0.0.25; one 3.2 MB binary
 ```
 
 ## Quick Start (Zero-Flag Daily Driver)
@@ -33,7 +33,7 @@ blood build --release -o bssh    # needs Blood 0.0.23; builds a single 2.9 MB bi
 ```sh
 ./bssh up                        # auto-creates ~/.config/bssh keys & 0600 web token, starts daemon + mobile PWA hub
 ./bssh status                    # live PID, RSS, ping RTT, active PTY sessions & mobile URL
-./bssh shell                     # opens or re-attaches persistent `main` PTY session (zero flags!)
+./bssh shell                     # opens or re-attaches persistent `main` PTY session; survives dropped connections
 ./bssh ls                        # list live persistent PTY sessions
 ./bssh qr                        # crisp UTF-8 QR code — scan with iPhone camera for instant one-tap terminal login!
 ./bssh doctor                    # <50 ms health check (keys, 0600 perms, daemon, mux, Tailscale, ssh fallback)
@@ -42,6 +42,56 @@ blood build --release -o bssh    # needs Blood 0.0.23; builds a single 2.9 MB bi
 ```
 
 Every everyday command defaults to `$BSSH_CONFIG_DIR` (`~/.config/bssh`), its `id_ed25519` key (or `~/.ssh/id_ed25519`), and the running local daemon (`127.0.0.1:7722`). Typos get smart Damerau-Levenshtein suggestions across subcommands, host aliases, and live PTY session names (`bssh shlel` -> `Did you mean: bssh shell?`).
+
+## Offload Work to Another Machine
+
+```sh
+./bssh offload vps-1 -- make test                                  # sync this directory, run there, stream the filtered output
+./bssh offload --group linux --auto-pick --arch x86_64 \
+  --cmd 'make release' --pull dist/app.tar.gz --timeout 20m        # least busy matching host; artifact pulled and SHA-256 checked
+```
+
+- **Workspace:** each project directory gets its own persistent workspace on the target (`~/.bssh/offload/`), one per `--lane NAME`. Files the remote build creates stay there, so the next run starts warm. Files you delete locally are deleted there too. Run one offload per lane at a time.
+- **What is sent:** everything except `.git`, `.venv`, `venv`, `node_modules`, `target`, Python caches, `*.o`, `*.so`, `*.dylib`, `*.dll`, `*.exe` and what your `.gitignore` files list. These names match at any depth; re-include a path with a `.gitignore` line such as `!src/target/`. Secrets (`.env*`, `*.pem`, `*.key`, SSH keys) are never sent, and symlinks are skipped.
+- **Command:** `-- CMD ARGS` keeps the arguments exact; `--cmd 'SCRIPT'` runs a shell script. The exit code is the command's own. `--timeout` covers the whole call, kills the remote process group and exits `124`.
+- **Artifacts:** `--pull REMOTE_REL[:LOCAL]` can be repeated. Artifacts are also pulled when the command fails, but not after a timeout.
+- **Output:** the daemon-side log filter is on; `--raw` turns it off. `--json` prints one report with host, timings, exit code, artifacts and output.
+
+## Copy Files
+
+```sh
+./bssh cp ./app.tar.gz vps-1:/srv/                                 # upload; also HOST:PATH -> local
+./bssh pull vps-1:/var/log/app.log                                 # download into the current directory
+```
+
+Copies stream in 1 MiB chunks and send only the chunks that changed. The whole file must match its SHA-256 before it replaces the old one in one atomic step. The executable bit is kept. Secret file names and private key contents are refused in both directions. Copying whole directories is the job of `bssh sync`.
+
+## Upgrade the Fleet
+
+```sh
+./bssh upgrade vps-1 --bin ./bssh-linux --dry-run                  # show OS, version, path and SHA-256; change nothing
+./bssh upgrade @linux --bin ./bssh-linux                           # all hosts of the group in parallel
+```
+
+The new binary is checked for the right OS and CPU, uploaded beside the old one, verified by SHA-256 and started once with `--version` before it takes the old one's place. The old binary stays as `<bin>.prev`. The daemon then restarts itself with the same process ID, so `launchd` and `systemd` do not notice.
+
+- If shells or jobs are running, the new binary is installed but the restart waits. `--restart-busy` restarts anyway and ends them.
+- `--force` accepts a binary whose header names another platform. It must still run on the host.
+- Hosts on bssh 0.1 can be upgraded the same way. Their restart takes a few seconds and leaves a small `<bin>.stage` directory behind.
+
+## Host Keys, Dropped Connections & SSH Tunnels
+
+```sh
+./bssh known-hosts list                                            # pinned keys and this machine's own fingerprint
+./bssh known-hosts remove vps-1                                    # forget a key after you reinstalled a host
+./bssh exec vps-1 --strict-host-key -- uptime                      # refuse hosts that are not pinned yet
+./bssh exec vps-1 --accept-new-host-key -- uptime                  # replace the pin once
+./bssh shell 127.0.0.1:7722 --via-ssh me@vps.example               # reach a daemon behind ssh
+```
+
+- **Host keys:** pins live in `$BSSH_CONFIG_DIR/known_hosts` (`0600`). The check happens inside the existing handshake and costs no extra round trip. A changed or missing key stops the command before the client authenticates. `BSSH_STRICT_HOST_KEY=1` makes strict mode the default. The pin belongs to the address you dial.
+- **Dropped connections:** `bssh shell` and `bssh attach` check the connection every second, reconnect by themselves and continue at the exact next output byte. What you type while offline is sent afterwards. If more than 256 KB went by in the meantime, `bssh` says how much was skipped. Scripts without a terminal do not reconnect unless you pass `--auto-reconnect`; `--no-auto-reconnect` turns it off.
+- **SSH tunnels:** `tunnel_ssh = "me@vps.example"` in `fleet.toml` or `hosts.toml` sends every connection to that host through `ssh`. It uses your normal ssh setup without prompts, so key login must already work. `addr` is then the daemon address as seen from the ssh host and defaults to `127.0.0.1:7722`. A tunnel closes by itself about five minutes after it was opened, once no connection uses it.
 
 ## Fleet Mesh Hub, 1-Click iPhone 15 Switcher & QR Pairing
 
@@ -108,13 +158,13 @@ eval "$(./bssh completion zsh)"                                    # also suppor
 ./bssh mcp                                                         # stdio JSON-RPC 2.0 MCP server (zero-key-arg defaults)
 ```
 
-MCP exposes `bssh_exec`, `bssh_sync`, `bssh_run` (with `group`, `auto_pick`, `need_ram_mb`, `workspace_lane`, `async`), `bssh_pick_host`, `bssh_jobs`, `bssh_cancel`, `bssh_group_run`, `bssh_clip`, `bssh_sessions`, `bssh_hosts`, `bssh_doctor`, and `bssh_fleet` — with secret redaction and `BSSH_OFF=1` fail-open.
+MCP exposes `bssh_offload` (same options and report as `bssh offload --json`), `bssh_exec`, `bssh_sync`, `bssh_run` (with `group`, `auto_pick`, `need_ram_mb`, `workspace_lane`, `async`), `bssh_pick_host`, `bssh_jobs`, `bssh_cancel`, `bssh_group_run`, `bssh_clip`, `bssh_sessions`, `bssh_hosts`, `bssh_doctor`, and `bssh_fleet` — with secret redaction and `BSSH_OFF=1` fail-open.
 
 ## Verification
 
 ```sh
 blood check && blood lint && blood test
-./bssh torture-check --all                                         # 23/23 isolated multi-daemon loopback torture checks
+./bssh torture-check --all                                         # 27/27 isolated multi-daemon loopback torture checks
 ```
 
 [Design](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md)

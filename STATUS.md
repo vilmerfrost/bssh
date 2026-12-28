@@ -1,6 +1,8 @@
 # bssh Status
 
-- **Toolchain:** Blood `0.0.23` (pure stdlib + portable POSIX `pty_shim.c` for macOS/Linux `openpty`/`TIOCSWINSZ`/native OS telemetry/APFS `clonefile`/process-group teardown, zero external package dependencies, `2.9 MB` release binary)
+- **Version:** `1.1.0`
+- **Toolchain:** Blood `0.0.25` (pure stdlib + portable POSIX `pty_shim.c` for macOS/Linux `openpty`/`TIOCSWINSZ`/native OS telemetry/APFS `clonefile`/process-group teardown, zero external package dependencies, `3.2 MB` release binary)
+- **v1.1 Slice 1 is complete:** host-key pinning, byte-exact PTY resume, ssh tunnels, `offload`, `cp`/`pull` and `upgrade`. Details are below.
 - **Status:** **Slice 4 Complete (Slices 0 -> 4 Shipped)** — Full Fleet Mesh Hub (`fleet.toml` declarative hosts + `@groups`, `76 µs` native OS `SYSINFO` telemetry with 0 shell spawns, parallel `@group` fan-out via `PoolTasks`), Agent Job Broker (`bssh pick-host` / `bssh run --group ... --auto-pick`, `max_jobs` concurrency caps, `bssh jobs`/`job-logs`/`cancel` with guaranteed 0-zombie process-group teardown, APFS CoW `--workspace-lane` isolated remote workspaces, daemon-enforced `--sudo` policy guard with default-deny/root-only/1-command/0-secret-echo), Federated Web Hub (`bssh hub`, pooled encrypted upstream tunnels, `/api/fleet`, `/api/hosts/:host/sessions`, `/api/hosts/:host/exec`, `/ws/pty/:host/:session`, `/api/clip`), 1-Click iPhone 15 Machine Switcher with Live Fleet Pulse Strip + silent `localStorage` auto-reconnect (`0` CDN URLs), multiplexed encrypted TCP port forwarding (`bssh port`), cross-machine clipboard (`bssh clip`), and expanded MCP (`bssh_pick_host`, `bssh_jobs`, `bssh_cancel`, `bssh_group_run`, `bssh_clip`, plus `group`/`auto_pick`/`workspace_lane` on `bssh_run`) all implemented, verified, and benchmarked on `main`.
 
 ## Milestones
@@ -13,6 +15,22 @@
 | **Slice 2:** Mobile PWA WebTerminal bridge (iPhone -> live persistent PTY sessions) | **Done** | `blood check` ok, `0` lint findings, `20/20` tests passing, `12/12` torture suite, `150 µs` WS reconnect / `686 µs` CLI->WS handoff, `0` external CDN URLs, `3.58 MB` idle daemon RSS |
 | **Slice 3:** Flagship daily-driver UX, iPhone 15 live terminal QOL, QR pairing, completions, service installer & zero-arg MCP | **Done** | `blood check` ok, `0` lint findings, `23/23` tests passing, `16/16` torture suite, `239 µs` dual CLI+WS live fan-out, `1 ms` `bssh doctor`, `0` external CDN URLs, `3.64 MB` idle daemon RSS |
 | **Slice 4:** Fleet Mesh Hub, 1-click multi-host iPhone switcher + auto-reconnect, `@groups` fan-out, live telemetry + `auto_pick` job broker, per-lane workspaces, safe sudo policy, port tunnels & clipboard | **Done** | `blood check` ok, `0` lint findings, **`25/25` tests passing**, **`22/22` torture suite**, **`76 µs` (`0.08 ms`) warm `SYSINFO` telemetry**, **`1.04 ms` (`1,040 µs`) federated hub WS host switch**, **`0` external CDN URLs**, **`3.91 MB` (`4,000 KB`) idle daemon RSS** |
+| **v1.1 Slice 1:** Host-key pinning, PTY byte-offset resume + auto-reconnect, ssh tunnels, `offload`, `cp`/`pull`, `upgrade` | **Done** | `blood check` ok, `0` lint findings, **`40/40` tests passing**, **`27/27` torture suite**, compatible with 0.1 clients and daemons |
+
+## v1.1 Slice 1 Verification (Release Build, Loopback on One Mac)
+
+New torture checks (23 is `hard_timeout_remote_and_client`, added after Slice 4):
+
+- **24 `known_hosts_pin_mitm_and_rotation`:** first use pins the key (`0600`); strict mode refuses unknown hosts; a changed key and a missing key are refused with a warning and exit code `1`; `known-hosts remove` allows a new pin.
+- **25 `pty_byte_offset_resume`:** 6 connection drops in the middle of 55 KB of output; the collected bytes equal the session byte for byte. Slowest resume `0.5 ms` on a quiet machine, `8.5 ms` with tests running beside it.
+- **26 `offload_pull_and_cp_parity`:** none of 10 platform or secret files were sent; the second run kept its cache and sent 1 file; the artifact's SHA-256 matched; a timeout gave exit `124` and left no process; a 2.5 MB copy came back identical, and a one-byte change sent 1 of 3 chunks.
+- **27 `self_upgrade_staged_and_guarded`:** a binary for another OS was refused; `--dry-run` changed nothing; a daemon with an open shell kept running; a real daemon process was replaced and answered again in under `0.1 s` with the same process ID.
+
+Checked by hand with separate processes: `bssh shell` on a real terminal behind a proxy that was cut six times (3,000 lines, all in order), `--via-ssh` and `tunnel_ssh` through a private `sshd`, 0.1 clients with a 1.1 daemon and the reverse, and an upgrade of a running 0.1 daemon to 1.1.
+
+**Not tested on a real Linux host:** the Linux half of `pty_shim.c` and the shell steps for 0.1 hosts ran in containers only.
+
+Also fixed: `bssh shell` could report exit code `0` for a shell that ended with another code, and could miss its last output.
 
 ## Slice 4 Verification & Loopback Benchmarks (Release Build)
 
@@ -46,8 +64,8 @@
 
 ## Footprint & Baseline Benchmarks
 
-- **Release binary size:** `2.9 MB` (zero external dependencies, full offline iPhone 15 federated PWA + pure-Blood QR encoder embedded)
-- **Idle daemon RSS (with `--web-listen` + Federated Hub + Job Broker):** **`3.91 MB` (`4,000 KB`)**
+- **Release binary size:** `3.2 MB` (zero external dependencies, full offline iPhone 15 federated PWA + pure-Blood QR encoder embedded)
+- **Idle daemon RSS (with `--web-listen` + Federated Hub + Job Broker):** **`4.28 MB` (`4,384 KB`)**
 - **Warm native `SYSINFO` telemetry RTT (0 shell spawns):** **`76 µs` (`0.08 ms`)**
 - **Federated Hub WS host switch (`node-b` -> `node-c`):** **`1.04 ms` (`1,040 µs`)**
 - **Dual-subscriber (CLI + Mobile WS) live streaming latency:** **`86 µs` (`0.09 ms`)** (`< 5 ms` target)

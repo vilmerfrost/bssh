@@ -95,7 +95,7 @@ priv fn check_1_auth_and_exec(addr: str, kp: Ed25519Keypair) -> str needs { std.
     }
 }
 
-priv fn check_2_crypto_adversarial(addr_str: str, valid_kp: Ed25519Keypair) -> str needs { std.sys.Net, std.sys.Random } fails { BsshError } {
+priv fn check_2_crypto_adversarial(addr_str: str, valid_kp: Ed25519Keypair) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { BsshError } {
     let addr = parse_remote_addr(addr_str)?
 
     // (a) Wrong Ed25519 key -> MUST reject
@@ -241,7 +241,7 @@ priv fn check_2_crypto_adversarial(addr_str: str, valid_kp: Ed25519Keypair) -> s
     "7/7 adversarial attacks rejected (rogue key, ciphertext bit-flip, AAD flip, handshake replay, frame replay, unauth exec, oversized frame)"
 }
 
-priv fn check_3_multiplexed_10x(addr_str: str, kp: Ed25519Keypair) -> str needs { std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { BsshError } {
+priv fn check_3_multiplexed_10x(addr_str: str, kp: Ed25519Keypair) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { BsshError } {
     let conn = ClientConn.connect(addr_str, kp)?
     let ClientConn { fd, rbuf: init_rbuf, tx, rx, next_stream: _ } = move conn
     defer std.sys.Net.close_quiet(move fd)
@@ -355,7 +355,7 @@ priv fn check_3_multiplexed_10x(addr_str: str, kp: Ed25519Keypair) -> str needs 
             send_encrypted_locked(fd, tx_lock, FT_CLOSE, 0u16, 0u32, "")?
             true
         } catch {
-            BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+            BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
         }
         let _ = try {
             std.sys.Net.shutdown_write(fd)?
@@ -374,7 +374,7 @@ priv fn check_3_multiplexed_10x(addr_str: str, kp: Ed25519Keypair) -> str needs 
     "10/10 concurrent multiplexed exec streams passed (incl. 1,048,576B stdout stream, 0 corruption)"
 }
 
-priv fn check_4_delta_sync_500(addr_str: str, kp: Ed25519Keypair, work_root: str) -> str needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+priv fn check_4_delta_sync_500(addr_str: str, kp: Ed25519Keypair, work_root: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
     let src_dir = std.path.join(work_root, "sync_src")
     let dst_dir = std.path.join(work_root, "sync_dst")
     try {
@@ -522,7 +522,7 @@ priv fn check_6_run_single_flight_remote_filter(
     key_path: str,
     work_root: str,
     conn_count: Atomic<u64>,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
     let run_src = std.path.join(work_root, "run_sync_src")
     let run_dst = std.path.join(work_root, "run_sync_dst")
     try { std.sys.Fs.make_dir_all(run_src)? } catch { e => fail io_err(e) }
@@ -639,12 +639,12 @@ priv fn check_6_run_single_flight_remote_filter(
     "1-flight sync+exec+filter: raw=${r.bytes_raw}B -> wire=${r.bytes_wire}B (${r.bytes_saved_pct}% saved on daemon), 100% errors kept, exit=3, 0600 redacted log verified"
 }
 
-priv fn try_kill_pty_cleanup(addr_str: str, key_path: str, sess_name: str) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } {
+priv fn try_kill_pty_cleanup(addr_str: str, key_path: str, sess_name: str) -> bool needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } {
     try {
         let _ = run_pty_kill_command(addr_str, key_path, sess_name)?
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
     }
 }
 
@@ -652,7 +652,7 @@ priv fn check_7_pty_survives_disconnect_reattach(
     addr_str: str,
     key_path: str,
     kp: Ed25519Keypair,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, PtyShim } fails { BsshError } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
     let sess_name = "persist-torture"
 
     // 1. Open persistent PTY session & set shell state
@@ -876,7 +876,7 @@ priv fn check_9_mcp_roundtrip_and_fail_open(
     if !cl_out.contains("Content-Length:") || !cl_out.contains("2024-11-05") {
         fail BsshError.Proto { msg: "MCP Content-Length initialize failed" }
     }
-    let tool_names: Vec<str> = ["bssh_exec", "bssh_sync", "bssh_run", "bssh_sessions", "bssh_hosts"]
+    let tool_names: Vec<str> = ["bssh_exec", "bssh_sync", "bssh_run", "bssh_offload", "bssh_sessions", "bssh_hosts"]
     for tn in tool_names {
         if !cl_out.contains(tn) {
             fail BsshError.Proto { msg: "MCP tools/list missing tool $tn" }
@@ -1053,7 +1053,7 @@ priv fn check_11_web_ws_pty_handoff_and_reconnect(
     kp: Ed25519Keypair,
     web_addr: str,
     web_token: str,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, PtyShim } fails { BsshError } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
     let sess_name = "web-handoff-1"
 
     // 1. Open persistent PTY session via CLI (`bssh shell` path) & seed scrollback
@@ -1283,6 +1283,9 @@ priv fn check_12_pwa_offline_zero_cdn_and_rss(
                 tok_path.clone(),
                 "--pid-file",
                 pid_path.clone(),
+                // Keeps the generated host key out of the real config directory.
+                "--config-dir",
+                std.path.join(work_root, "idle_cfg"),
             ],
             cwd: "",
             stdout: std.sys.Stream.Capture,
@@ -1356,9 +1359,18 @@ priv fn run_env_bssh(
     iso_dir: str,
     bssh_args: [str],
 ) -> (u8, str, str) needs { std.sys.Process } fails { BsshError } {
+    run_bssh_bin("./bssh", iso_dir, bssh_args)?
+}
+
+/// Runs the CLI at `bin` against an isolated config directory: `(exit code, stdout, stderr)`.
+priv fn run_bssh_bin(
+    bin: str,
+    iso_dir: str,
+    bssh_args: [str],
+) -> (u8, str, str) needs { std.sys.Process } fails { BsshError } {
     let args: Vec<str> = Vec.with_capacity(bssh_args.len() + 2)
     args.push("BSSH_CONFIG_DIR=$iso_dir")
-    args.push("./bssh")
+    args.push(bin.clone())
     for a in bssh_args {
         args.push(a.clone())
     }
@@ -1653,7 +1665,7 @@ priv fn check_15_live_dual_subscriber_streaming_and_mobile_qol(
     kp: Ed25519Keypair,
     web_addr: str,
     web_token: str,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let sess_name = "dual-live-15"
 
     // 1. Connect Subscriber #1 (desktop CLI `bssh shell`/`attach`)
@@ -1977,7 +1989,7 @@ priv fn check_16_service_manifests_doctor_and_zero_arg_mcp(
     "launchd+systemd dry-run manifests verified, doctor ok in ${doc.elapsed_ms}ms, zero-key-arg MCP (bssh_doctor, bssh_sessions, bssh_run, bssh_fleet) passed with 0 key leaks"
 }
 
-/// Runs the complete isolated loopback adversarial security & stress torture suite (12/12).
+/// Runs the complete isolated loopback adversarial security & stress torture suite (27 checks).
 pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let tmp = try {
         std.r#test.TempDir.with_prefix("bssh_torture_")?
@@ -2029,7 +2041,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
 
     let stop_flag = Atomic.new(false)
     let conn_count = Atomic.new(0u64)
-    let checks: Vec<TortureCheckItem> = Vec.with_capacity(23)
+    let checks: Vec<TortureCheckItem> = Vec.with_capacity(27)
     let passed: u64 = 0
 
     // Transfer linear listeners cleanly into the daemon fork via one-shot channels
@@ -2057,7 +2069,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
                     serve_daemon_with_web(move lfd, move wopt, web_token, auth_keys, 0, stop_flag, conn_count)?
                     true
                 } catch {
-                    BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+                    BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
                 }
             }
         }
@@ -2340,7 +2352,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
         // Check 22 (Slice 4)
         let t22 = std.perf.now_ns()
         let r22: Result<str, BsshError> = try {
-            check_22_encrypted_port_tunnel_roundtrip(addr_str, key_path)?
+            check_22_encrypted_port_tunnel_roundtrip(addr_str, key_path, HostTrust.in_dir(root))?
         }
         let d22 = (std.perf.now_ns() - t22) / 1_000_000u64
         match r22 {
@@ -2364,6 +2376,8 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
             }
             .Err(e) => checks.push(TortureCheckItem { name: "hard_timeout_remote_and_client", passed: false, detail: "$e", elapsed_ms: d23 }),
         }
+
+        run_v11_checks(root, addr_str, key_path, kp, auth_keys, mut checks, mut passed)
 
         stop_flag.store(true, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move daemon_task)

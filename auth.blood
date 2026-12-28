@@ -1,5 +1,8 @@
 namespace bssh
 
+/// Keep in step with `package.blood`.
+pub const BSSH_VERSION: str = "1.1.0"
+
 @derive(Eq, Show)
 pub enum BsshError {
     Crypto { msg: str },
@@ -9,6 +12,17 @@ pub enum BsshError {
     Sync { msg: str },
     Config { msg: str },
     Bypassed { reason: str },
+    /// Server identity refused: pinned host key changed, disappeared, or failed its signature check.
+    HostKey { msg: str },
+}
+
+/// The plain message of an error, without its internal type name.
+pub fn error_text(e: BsshError) -> str {
+    match e {
+        BsshError.Io { msg } | BsshError.Crypto { msg } | BsshError.Proto { msg } | BsshError.Auth { msg }
+        | BsshError.Sync { msg } | BsshError.Config { msg } | BsshError.HostKey { msg } => msg.clone(),
+        BsshError.Bypassed { reason } => "bypassed ($reason)",
+    }
 }
 
 pub fn io_err(e: std.sys.IoError) -> BsshError {
@@ -544,6 +558,35 @@ pub fn sign_auth_challenge(kp: Ed25519Keypair, transcript: [u8; 32]) -> [u8; 64]
 pub fn verify_auth_challenge(pubkey: [u8; 32], transcript: [u8; 32], sig: [u8; 64]) -> bool {
     let msg = build_auth_message(transcript, pubkey)
     std.crypto.ed25519_verify_bytes(pubkey, msg, sig) is .Valid
+}
+
+/// Bytes the daemon signs with its long-lived host key: binds identity + capabilities to this
+/// handshake's ephemeral keys and nonces, so a relayed or replayed signature never verifies.
+pub fn build_host_key_message(transcript: [u8; 32], host_pubkey: [u8; 32], caps: u32) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.with_capacity(85)
+    m.push_str("bssh-v1.1-hostkey")
+    m.push_bytes(transcript)
+    m.push_bytes(host_pubkey)
+    m.push_u32_be(caps)
+    m
+}
+
+pub fn sign_host_key(host: Ed25519Keypair, transcript: [u8; 32], caps: u32) -> [u8; 64] {
+    std.crypto.ed25519_sign_bytes(host.seed, build_host_key_message(transcript, host.pubkey, caps))
+}
+
+pub fn verify_host_key(host_pubkey: [u8; 32], transcript: [u8; 32], caps: u32, sig: [u8; 64]) -> bool {
+    std.crypto.ed25519_verify_bytes(host_pubkey, build_host_key_message(transcript, host_pubkey, caps), sig) is .Valid
+}
+
+/// OpenSSH-style `SHA256:<base64>` fingerprint of an Ed25519 public key.
+pub fn key_fingerprint(pubkey: [u8; 32]) -> str {
+    let b64 = std.enc.base64_str(std.crypto.sha256(encode_openssh_pubkey_blob(pubkey)), std.enc.Base64.Standard)
+    let end = b64.len()
+    while end > 0 && b64.byte(end - 1) == 61u8 {
+        end = end - 1
+    }
+    "SHA256:${b64[0..end]}"
 }
 
 /// Generates a cryptographically random 32-byte (64 lowercase hex char) bearer token for the web bridge.

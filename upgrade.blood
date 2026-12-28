@@ -1,0 +1,484 @@
+namespace bssh
+
+// --- `bssh upgrade`: Replace bssh on Remote Machines Through bssh Itself ---
+//
+// The new binary is staged beside the installed one, hash-checked, started once with `--version`,
+// and only then renamed into place (the old one stays as `<bin>.prev`). The daemon then re-execs
+// itself in place. Hosts still on bssh 0.1 lack those frames and take a shell-based path.
+
+pub struct UpgradeOptions {
+    pub bin_path: str,
+    pub key: str = "",
+    pub dry_run: bool = false,
+    /// Accept a binary whose header names another OS/architecture or no known format. It must
+    /// still run on the host.
+    pub force: bool = false,
+    /// Restart although shells, jobs or commands are running there.
+    pub restart_busy: bool = false,
+}
+
+/// What the header of an executable says it runs on.
+pub struct BinaryInfo {
+    pub size: u64,
+    pub sha256: str,
+    /// `elf`, `macho` or `unknown`
+    pub format: str,
+    pub os: str,
+    pub archs: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct UpgradeHostReport {
+    pub host: str,
+    pub ok: bool,
+    /// `planned`, `current`, `installed` (restart pending), `upgraded`, `refused` or `failed`
+    pub status: str,
+    pub os: str,
+    pub arch: str,
+    pub bin_path: str,
+    pub old_version: str,
+    pub new_version: str,
+    pub old_sha256: str,
+    pub remote_sha256: str,
+    pub active_sessions: u32,
+    pub restarted: bool,
+    pub elapsed_ms: u64,
+    pub detail: str,
+}
+
+@derive(std.Json)
+pub struct UpgradeReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub binary: str,
+    pub binary_format: str,
+    pub binary_os: str,
+    pub binary_archs: Vec<str>,
+    pub binary_bytes: u64,
+    pub binary_sha256: str,
+    pub elapsed_ms: u64,
+    pub hosts: Vec<UpgradeHostReport>,
+}
+
+priv fn u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8u32) | (b[at + 2].to_u32() << 16u32) | (b[at + 3].to_u32() << 24u32)
+}
+
+priv fn u32_be(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32) | (b[at + 1].to_u32() << 16u32) | (b[at + 2].to_u32() << 8u32) | b[at + 3].to_u32()
+}
+
+priv fn mach_arch(cputype: u32) -> str {
+    if cputype == 0x0100_0007u32 { "x86_64" } else if cputype == 0x0100_000Cu32 { "arm64" } else { "unknown" }
+}
+
+/// Reads `(format, os, architectures)` from an executable's first bytes.
+pub fn detect_binary_platform(head: [u8]) -> (str, str, Vec<str>) {
+    if head.len() >= 20 && u32_be(head, 0) == 0x7F45_4C46u32 {
+        let machine = head[18].to_u32() | (head[19].to_u32() << 8u32)
+        let arch = if machine == 62u32 { "x86_64" } else if machine == 183u32 { "arm64" } else { "unknown" }
+        return ("elf", "linux", [arch])
+    }
+    if head.len() >= 8 && u32_le(head, 0) == 0xFEED_FACFu32 {
+        return ("macho", "macos", [mach_arch(u32_le(head, 4))])
+    }
+    // Universal binaries share their magic with Java classes, whose next word is far above 16.
+    if head.len() >= 8 && u32_be(head, 0) == 0xCAFE_BABEu32 {
+        let n = u32_be(head, 4).to_u64()
+        if n >= 1 && n <= 16 && head.len() >= 8 + n * 20 {
+            let archs: Vec<str> = Vec.new()
+            for i in 0..n {
+                archs.push(mach_arch(u32_be(head, 8 + i * 20)))
+            }
+            return ("macho", "macos", archs)
+        }
+    }
+    ("unknown", "unknown", Vec.new())
+}
+
+pub fn inspect_binary(path: str) -> BinaryInfo needs { std.sys.Fs } fails { BsshError } {
+    let (real, size, _) = check_source_file(path)?
+    if size == 0 {
+        fail BsshError.Config { msg: "binary is empty: $path" }
+    }
+    let file = try { std.sys.Fs.open(real, std.sys.OpenHow.Read)? } catch { e => fail io_err(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    let head = std.bytes.Bytes.with_capacity(512)
+    read_exact_at(file, 0, std.num.min(size, 512u64), mut head)?
+    let (format, os, archs) = detect_binary_platform(head)
+    BinaryInfo { size, sha256: sha256_file(real)?, format, os, archs }
+}
+
+pub fn plus_joined(parts: [str]) -> str {
+    let out = ""
+    for p in parts {
+        out = if out.is_empty() { p.clone() } else { "$out+$p" }
+    }
+    out
+}
+
+/// Why `bin` must not replace the binary of an `os`/`arch` host, if it must not.
+pub fn upgrade_refusal(bin: BinaryInfo, os: str, arch: str) -> Option<str> {
+    if bin.format == "unknown" {
+        return .Some("the file is neither an ELF nor a Mach-O executable")
+    }
+    if bin.os != os {
+        return .Some("${bin.format} binary is for ${bin.os}, but the host runs $os/$arch")
+    }
+    for a in bin.archs {
+        if a == arch {
+            return .None
+        }
+    }
+    .Some("binary is for ${bin.os}/${plus_joined(bin.archs)}, but the host runs $os/$arch")
+}
+
+/// Proves the staged file `$1` runs here, then swaps it in for `$2` atomically.
+const INSTALL_SCRIPT: str = r#"chmod 0755 "$1" || exit 1
+v=$("$1" --version 2>&1) || { echo "the new binary does not run here: $v" >&2; exit 1; }
+case "$v" in 'bssh '*) ;; *) echo "the new binary is not bssh: $v" >&2; exit 1;; esac
+ln -f "$2" "$2.prev" 2>/dev/null || cp -p "$2" "$2.prev" || exit 1
+mv -f "$1" "$2" || exit 1
+echo "$v""#
+
+/// Prints pid, binary path and version of the bssh 0.1 daemon that runs this command.
+const LEGACY_PROBE_SCRIPT: str = r#"p=$PPID
+if [ -e "/proc/$p/exe" ]; then b=$(readlink "/proc/$p/exe"); b=${b%" (deleted)"}; else b=$(ps -o comm= -p "$p"); fi
+case "$b" in */*) ;; *) b=$(command -v "$b");; esac
+[ -f "$b" ] || { echo "cannot locate the running bssh binary" >&2; exit 1; }
+b=$(cd "$(dirname "$b")" && pwd -P)/$(basename "$b")
+echo "$p"; echo "$b"; "$b" --version"#
+
+/// Adds the uploaded part `$1` to the staged file `$2`; the first part (`$3` = 0) starts it afresh.
+const LEGACY_APPEND_SCRIPT: str = r#"if [ "$3" = 0 ]; then cat "$1" > "$2"; else cat "$1" >> "$2"; fi"#
+
+const LEGACY_SHA_SCRIPT: str = r#"if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi"#
+
+/// Restarts daemon `$1` from binary `$2`, keeping its saved command line in `$3`. SIGKILL makes
+/// launchd and `Restart=on-failure` units start it again by themselves; otherwise the saved
+/// command line is started. If a supervisor was faster, that second start only fails to bind.
+const LEGACY_RESTART_SCRIPT: str = r#"trap '' HUP
+if [ -r "/proc/$1/cmdline" ]; then
+  cat "/proc/$1/cmdline" > "$3" || exit 1
+  (sleep 1; kill -9 "$1"; sleep 6; xargs -0 sh -c 'b=$0; shift; exec "$b" "$@"' "$2" < "$3") >/dev/null 2>&1 &
+else
+  a=$(ps -o args= -p "$1") || exit 1
+  (sleep 1; kill -9 "$1"; sleep 6; set -f; exec "$2" ${a#* }) >/dev/null 2>&1 &
+fi"#
+
+pub struct UpgradeTarget {
+    pub name: str,
+    pub addr: str,
+    pub key_path: str,
+}
+
+/// Uploads the binary to `staged` with frames that bssh 0.1 daemons understand.
+priv fn ClientConn.stage_legacy(
+    mut c: ClientConn,
+    bin_path: str,
+    size: u64,
+    staged: str,
+    stage_dir: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, PtyShim } fails { BsshError } {
+    let file = try { std.sys.Fs.open(bin_path, std.sys.OpenHow.Read)? } catch { e => fail io_err(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    let off: u64 = 0
+    while off < size {
+        let n = std.num.min(FILE_CHUNK_BYTES, size - off)
+        let buf = std.bytes.Bytes.with_capacity(n)
+        read_exact_at(file, off, n, mut buf)?
+        let _ = c.send_sync_bundle(stage_dir, [SyncFileBlob { rel_path: "part", is_exec: false, data: buf.into_vec() }])?
+        let _ = c.remote_script(LEGACY_APPEND_SCRIPT, [std.path.join(stage_dir, "part"), staged.clone(), "$off"])?
+        off = off + n
+    }
+}
+
+/// Waits until the daemon at `t` runs a process image other than `old_boot`.
+priv fn wait_for_new_daemon(
+    t: UpgradeTarget,
+    kp: Ed25519Keypair,
+    trust: HostTrust,
+    old_boot: str,
+) -> NodeInfo needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } fails { BsshError } {
+    let give_up = std.perf.now_ns() + NODE_RELOAD_TIMEOUT_MS * 1_000_000u64
+    let no_fds: [i32; 1] = [-1i32]
+    let no_ready: [u8; 1] = [0u8]
+    let last = "no answer"
+    while std.perf.now_ns() < give_up {
+        let res: Result<Option<NodeInfo>, BsshError> = try {
+            match dial_host_deadline(t.addr, kp, trust, std.perf.now_ns() + 3_000_000_000u64)? {
+                .None => .None,
+                .Some(conn) => {
+                    conn.deadline_ns = std.perf.now_ns() + 5_000_000_000u64
+                    let info: Result<Option<NodeInfo>, BsshError> = if conn.has_node_control() {
+                        try { .Some(conn.query_node_info()?) }
+                    } else {
+                        .Ok(.None)
+                    }
+                    ClientConn.close(move conn)
+                    match info {
+                        .Ok(i) => i,
+                        .Err(e) => fail e,
+                    }
+                }
+            }
+        }
+        match res {
+            .Ok(.Some(i)) => {
+                if i.boot_id != old_boot {
+                    return i
+                }
+                last = "the old daemon is still running"
+            }
+            .Ok(.None) => {
+                last = "the old daemon is still running"
+            }
+            .Err(BsshError.HostKey { msg }) => fail BsshError.HostKey { msg },
+            .Err(e) => {
+                last = error_text(e)
+            }
+        }
+        let _ = PtyShim.poll_many(no_fds, 0u32, 50, mut no_ready)
+    }
+    fail BsshError.Io { msg: "the daemon did not come back within ${NODE_RELOAD_TIMEOUT_MS / 1000u64}s ($last); the previous binary is kept as <bin>.prev" }
+}
+
+/// What a host runs now, asked through node control or, on bssh 0.1, through the shell.
+priv struct RemoteInstall {
+    pid: str,
+    bin_path: str,
+    version: str,
+    sha256: str,
+    boot_id: str,
+    exe_replaced: bool,
+    busy: u32,
+}
+
+priv fn ClientConn.query_install(mut c: ClientConn, busy: u32) -> RemoteInstall needs { std.sys.Net, std.sys.Poll, PtyShim } fails { BsshError } {
+    if c.has_node_control() {
+        let i = c.query_node_info()?
+        if i.bin_path.is_empty() {
+            fail BsshError.Config { msg: "this daemon runs inside another program and cannot be upgraded" }
+        }
+        return RemoteInstall {
+            pid: "${i.pid}",
+            bin_path: i.bin_path,
+            version: i.version,
+            sha256: i.bin_sha256,
+            boot_id: i.boot_id,
+            exe_replaced: i.exe_replaced,
+            busy: i.active_sessions,
+        }
+    }
+    let lines = std.text.from_utf8_lossy(c.remote_script(LEGACY_PROBE_SCRIPT, [])?).trim().lines()
+    if lines.len() < 3 {
+        fail BsshError.Proto { msg: "cannot identify the remote bssh installation" }
+    }
+    let bin = lines[1].clone()
+    let sha = c.remote_sha256(bin)?
+    RemoteInstall {
+        pid: lines[0].clone(),
+        bin_path: bin,
+        version: lines[2].replace("bssh ", "").trim(),
+        sha256: sha,
+        boot_id: "",
+        exe_replaced: false,
+        busy,
+    }
+}
+
+priv fn ClientConn.remote_sha256(mut c: ClientConn, path: str) -> str needs { std.sys.Net, std.sys.Poll, PtyShim } fails { BsshError } {
+    let out = std.text.from_utf8_lossy(c.remote_script(LEGACY_SHA_SCRIPT, [path.clone()])?).trim()
+    if out.len() < 64 {
+        fail BsshError.Proto { msg: "cannot hash $path on the remote host" }
+    }
+    out[0..64].clone()
+}
+
+priv fn ClientConn.upgrade_steps(
+    mut c: ClientConn,
+    t: UpgradeTarget,
+    kp: Ed25519Keypair,
+    trust: HostTrust,
+    bin: BinaryInfo,
+    opts: UpgradeOptions,
+    mut rep: UpgradeHostReport,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } fails { BsshError } {
+    let (si, _) = c.query_sysinfo()?
+    rep.os = si.os
+    rep.arch = si.arch
+    let cur = c.query_install(si.active_ptys + si.active_jobs)?
+    rep.bin_path = cur.bin_path.clone()
+    rep.old_version = cur.version.clone()
+    rep.old_sha256 = cur.sha256.clone()
+    rep.active_sessions = cur.busy
+
+    if upgrade_refusal(bin, rep.os, rep.arch) is .Some(why) {
+        if !opts.force {
+            rep.status = "refused"
+            rep.detail = "$why (use --force only if you are sure)"
+            return
+        }
+        rep.detail = "forced: $why"
+    }
+    let same = cur.sha256 == bin.sha256
+    if opts.dry_run {
+        rep.ok = true
+        rep.status = if same && !cur.exe_replaced { "current" } else { "planned" }
+        return
+    }
+    if same && !cur.exe_replaced {
+        rep.ok = true
+        rep.status = "current"
+        rep.new_version = cur.version
+        rep.remote_sha256 = cur.sha256
+        return
+    }
+
+    let modern = c.has_node_control()
+    let stage_dir = "${cur.bin_path}.stage"
+    if !same {
+        let staged = "${cur.bin_path}.new"
+        if modern {
+            let _ = c.put_file(opts.bin_path, staged)?
+        } else {
+            c.stage_legacy(opts.bin_path, bin.size, staged, stage_dir)?
+        }
+        let got = if modern { bin.sha256.clone() } else { c.remote_sha256(staged)? }
+        if got != bin.sha256 {
+            fail BsshError.Sync { msg: "SHA-256 mismatch after upload; the installed binary was not touched" }
+        }
+        let _ = c.remote_script(INSTALL_SCRIPT, [staged, cur.bin_path.clone()])?
+    }
+    rep.remote_sha256 = c.remote_sha256(cur.bin_path)?
+    if rep.remote_sha256 != bin.sha256 {
+        fail BsshError.Sync { msg: "installed binary has an unexpected SHA-256; not restarting" }
+    }
+
+    if cur.busy > 0u32 && !opts.restart_busy {
+        rep.ok = true
+        rep.status = "installed"
+        rep.detail = "${cur.busy} running session(s) or job(s): the old daemon keeps serving until its next restart (rerun with --restart-busy to restart now)"
+        return
+    }
+    if modern {
+        c.reload_node()?
+    } else {
+        let _ = c.remote_script(LEGACY_RESTART_SCRIPT, [cur.pid, cur.bin_path.clone(), std.path.join(stage_dir, "args")])?
+    }
+    let now = wait_for_new_daemon(t, kp, trust, cur.boot_id)?
+    if now.bin_sha256 != bin.sha256 {
+        fail BsshError.Sync { msg: "the restarted daemon runs a different binary (${now.bin_path})" }
+    }
+    rep.new_version = now.version
+    rep.restarted = true
+    rep.ok = true
+    rep.status = "upgraded"
+}
+
+priv fn upgrade_one_host(
+    t: UpgradeTarget,
+    trust: HostTrust,
+    bin: BinaryInfo,
+    opts: UpgradeOptions,
+) -> UpgradeHostReport needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } {
+    let t0 = std.perf.now_ns()
+    let rep = UpgradeHostReport {
+        host: t.name.clone(),
+        ok: false,
+        status: "failed",
+        os: "",
+        arch: "",
+        bin_path: "",
+        old_version: "",
+        new_version: "",
+        old_sha256: "",
+        remote_sha256: "",
+        active_sessions: 0u32,
+        restarted: false,
+        elapsed_ms: 0,
+        detail: "",
+    }
+    let res: Result<(), BsshError> = try {
+        if t.addr.is_empty() {
+            fail BsshError.Config { msg: "no bssh daemon address configured (set addr or tunnel_ssh)" }
+        }
+        let kp = load_ed25519_keypair(t.key_path)?
+        match dial_host_deadline(t.addr, kp, trust, std.perf.now_ns() + 15_000_000_000u64)? {
+            .None => fail BsshError.Io { msg: "connect timed out" },
+            .Some(conn) => {
+                let r: Result<(), BsshError> = try { conn.upgrade_steps(t, kp, trust, bin, opts, mut rep)? }
+                ClientConn.close(move conn)
+                if r is .Err(e) {
+                    fail e.clone()
+                }
+            }
+        }
+    }
+    if res is .Err(e) {
+        rep.ok = false
+        rep.status = "failed"
+        rep.detail = error_text(e)
+    }
+    rep.elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    rep
+}
+
+/// Upgrades every target in parallel with the binary at `opts.bin_path`.
+pub fn run_upgrade(
+    targets: [UpgradeTarget],
+    trust: HostTrust,
+    opts: UpgradeOptions,
+) -> UpgradeReport needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let t0 = std.perf.now_ns()
+    let bin = inspect_binary(opts.bin_path)?
+    let hosts: Vec<UpgradeHostReport> = Vec.with_capacity(targets.len())
+    scope {
+        let tasks: Vec<std.tasks.Task<UpgradeHostReport, std.tasks.NoError>> = Vec.with_capacity(targets.len())
+        for i in 0..targets.len() {
+            let t = fork {
+                upgrade_one_host(targets[i], trust, bin, opts)
+            }
+            tasks.push(move t)
+        }
+        for t in move tasks {
+            hosts.push(std.tasks.Task.join_ok(move t))
+        }
+    }
+    let ok = for h in hosts { if !h.ok { break false } } else { true }
+    UpgradeReport {
+        ok,
+        dry_run: opts.dry_run,
+        binary: opts.bin_path.clone(),
+        binary_format: bin.format,
+        binary_os: bin.os,
+        binary_archs: bin.archs,
+        binary_bytes: bin.size,
+        binary_sha256: bin.sha256,
+        elapsed_ms: (std.perf.now_ns() - t0) / 1_000_000u64,
+        hosts,
+    }
+}
+
+/// `bssh upgrade <host|@group>`: resolves the targets, then upgrades them.
+pub fn run_upgrade_command(
+    target: str,
+    opts: UpgradeOptions,
+) -> UpgradeReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    check_killswitch()?
+    let targets: Vec<UpgradeTarget> = Vec.new()
+    if target.starts_with("@") {
+        let paths = resolve_bssh_paths()
+        for h in resolve_fleet_group(load_fleet_config(""), target) {
+            let key = if !opts.key.is_empty() { opts.key.clone() } else if !h.key.is_empty() { h.key.clone() } else { paths.key_path.clone() }
+            targets.push(UpgradeTarget { name: h.name.clone(), addr: if h.ssh_fallback { "" } else { h.addr.clone() }, key_path: key })
+        }
+        if targets.is_empty() {
+            fail BsshError.Config { msg: "no hosts found in fleet group '$target'" }
+        }
+    } else {
+        let r = resolve_cli_endpoint(target, opts.key, "")?
+        targets.push(UpgradeTarget { name: r.alias.clone(), addr: if r.fallback_ssh { "" } else { r.addr.clone() }, key_path: r.key_path })
+    }
+    run_upgrade(targets, HostTrust.from_env(""), opts)?
+}

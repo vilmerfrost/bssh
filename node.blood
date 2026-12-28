@@ -1,0 +1,126 @@
+namespace bssh
+
+// --- Daemon Self-Description and In-Place Reload (used by `bssh upgrade`) ---
+//
+// A reload replaces the process image with `execv`: the PID stays the same, so launchd, systemd
+// or a plain shell parent never sees the daemon exit, and it needs no service-manager access.
+
+/// How long a reloading daemon may take to answer again.
+pub const NODE_RELOAD_TIMEOUT_MS: u64 = 30_000
+
+@derive(std.Json)
+pub struct NodeInfo {
+    pub version: str,
+    pub os: str,
+    pub arch: str,
+    pub pid: u32,
+    pub bin_path: str,
+    pub bin_sha256: str,
+    /// The file at `bin_path` is not the one this process was started from.
+    pub exe_replaced: bool,
+    pub boot_id: str,
+    /// Running shells, jobs and commands that a restart would kill.
+    pub active_sessions: u32,
+}
+
+@derive(std.Json)
+pub struct ReloadResp {
+    pub ok: bool,
+    pub err: str,
+}
+
+priv fn file_inode(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.inode } catch { std.sys.IoError { .. } => 0u64 }
+}
+
+/// Records the running binary and its arguments. Must run before anything can replace the binary.
+pub fn capture_daemon_boot() -> DaemonBoot needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { BsshError } {
+    let raw = try { std.sys.Process.self_path()? } catch { e => fail io_err(e) }
+    let bin_path = try { std.sys.Fs.resolve(raw)? } catch { e => fail io_err(e) }
+    let args: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(a) {
+        args.push(a)
+        i = i + 1
+    }
+    let id = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { .. } => fail BsshError.Crypto { msg: "no system randomness" } }
+    DaemonBoot { bin_path: bin_path.clone(), args, inode: file_inode(bin_path), boot_id: std.enc.hex_str(id) }
+}
+
+pub fn daemon_node_info(policy: DaemonPolicy) -> NodeInfo needs { std.sys.Fs, std.sys.Process, PtyShim } {
+    let si = collect_local_sysinfo(policy.host_name, 0u32, 0u32, policy.max_jobs, policy.allow_sudo, policy.started_ns)
+    let sha = if policy.boot.bin_path.is_empty() {
+        ""
+    } else {
+        try { sha256_file(policy.boot.bin_path)? } catch { BsshError.Io { .. } | BsshError.Sync { .. } => "unreadable", e => error_text(e) }
+    }
+    NodeInfo {
+        version: BSSH_VERSION,
+        os: si.os,
+        arch: si.arch,
+        pid: std.sys.Process.pid(),
+        bin_path: policy.boot.bin_path.clone(),
+        bin_sha256: sha,
+        exe_replaced: !policy.boot.bin_path.is_empty() && file_inode(policy.boot.bin_path) != policy.boot.inode,
+        boot_id: policy.boot.boot_id.clone(),
+        active_sessions: std.num.max(PtyShim.child_count(), 0i32).to_u32(),
+    }
+}
+
+pub fn daemon_check_reload(boot: DaemonBoot) -> ReloadResp needs { std.sys.Fs } {
+    if boot.bin_path.is_empty() {
+        return ReloadResp { ok: false, err: "this daemon runs inside another program and cannot reload itself" }
+    }
+    if stat_followed(boot.bin_path) is .Some(st) && st.kind is .File && st.len > 0 && (st.mode & 0o111u16) != 0u16 {
+        return ReloadResp { ok: true, err: "" }
+    }
+    ReloadResp { ok: false, err: "${boot.bin_path} is missing or not executable" }
+}
+
+/// Becomes the binary now at `boot.bin_path`. Returns only when `execv` failed; the old daemon
+/// then keeps serving.
+pub fn daemon_reexec(boot: DaemonBoot) needs { PtyShim } {
+    let argv: Vec<str> = [boot.bin_path.clone()]
+    for a in boot.args {
+        argv.push(a.clone())
+    }
+    let packed = pack_argv_nul(argv)
+    provide { std.mem.Arena } {
+        let path: Result<std.ffi.CStr, std.Malformed> = try { std.ffi.CStr.from_str(boot.bin_path)? }
+        if path is .Ok(p) {
+            let _ = PtyShim.reexec(p, packed, packed.len().to_u32(), argv.len().to_u32())
+        }
+    }
+}
+
+// --- Client Side ---
+
+/// Whether the daemon answers node-control and file frames (bssh 1.1 or later).
+pub fn ClientConn.has_node_control(c: ClientConn) -> bool {
+    (c.caps & CAP_NODE_CONTROL) != 0u32
+}
+
+priv fn ClientConn.node_call(mut c: ClientConn, req: u8, resp: u8) -> str needs { std.sys.Net, PtyShim } fails { BsshError } {
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    write_encrypted_frame(c.fd, mut c.tx, req, 0u16, sid, "")?
+    let f = c.read_file_frame(sid)?
+    if f.frame_type != resp {
+        fail BsshError.Proto { msg: "unexpected node-control frame ${f.frame_type}" }
+    }
+    std.text.from_utf8_lossy(f.payload)
+}
+
+pub fn ClientConn.query_node_info(mut c: ClientConn) -> NodeInfo needs { std.sys.Net, PtyShim } fails { BsshError } {
+    let txt = c.node_call(FT_NODE_INFO_REQ, FT_NODE_INFO_RESP)?
+    try { std.json.decode<NodeInfo>(txt)? } catch { e => fail BsshError.Proto { msg: "invalid node info: ${e.format()}" } }
+}
+
+/// Asks the daemon to become the binary now on disk. The connection ends right after.
+pub fn ClientConn.reload_node(mut c: ClientConn) needs { std.sys.Net, PtyShim } fails { BsshError } {
+    let txt = c.node_call(FT_NODE_RELOAD_REQ, FT_NODE_RELOAD_RESP)?
+    let r = try { std.json.decode<ReloadResp>(txt)? } catch { e => fail BsshError.Proto { msg: "invalid reload reply: ${e.format()}" } }
+    if !r.ok {
+        fail BsshError.Config { msg: "remote refused to reload: ${r.err}" }
+    }
+}

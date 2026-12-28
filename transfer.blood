@@ -1,0 +1,684 @@
+namespace bssh
+
+// --- Chunked, SHA-256-Verified File Transfer (`bssh cp` / `bssh pull`) ---
+//
+// The receiver sends BLAKE2s hashes of the chunks it already has at the destination. The sender
+// makes one pass over its file, sends only chunks that differ, and finishes with the SHA-256 of
+// the whole file. The receiver rebuilds it in a temp file and renames it only if the hash matches.
+
+pub const FILE_CHUNK_BYTES: u64 = 1_048_576
+/// Above this many chunks the receiver offers no delta base (the hash list must fit in one frame).
+pub const FILE_MAX_DELTA_CHUNKS: u64 = 100_000
+/// Longest silence tolerated while the peer hashes, copies or syncs a large file.
+pub const FILE_SILENCE_MS: u64 = 120_000
+
+@derive(std.Json)
+pub struct FileTransferReport {
+    pub ok: bool,
+    pub direction: str,
+    pub host: str,
+    pub local: str,
+    pub remote: str,
+    pub bytes: u64,
+    pub sha256: str,
+    pub verified: bool,
+    pub executable: bool,
+    pub chunks_total: u64,
+    pub chunks_sent: u64,
+    pub wire_bytes: u64,
+    pub elapsed_ms: u64,
+}
+
+/// `host:path` or a local path (`host` empty).
+pub struct CopySpec {
+    pub host: str,
+    pub path: str,
+}
+
+/// Parses one `bssh cp` operand. `ip:port:/path`, `[v6]:port:/path` and `alias:/path` are remote;
+/// anything starting with `/`, `.` or `~`, or with a `/` before the first `:`, is local.
+pub fn parse_copy_spec(spec: str) -> CopySpec fails { BsshError } {
+    if spec.is_empty() {
+        fail BsshError.Config { msg: "empty path" }
+    }
+    if spec.starts_with("/") || spec.starts_with(".") || spec.starts_with("~") {
+        return CopySpec { host: "", path: spec.clone() }
+    }
+    if spec.starts_with("[") {
+        let (host, path) = parse_sync_target(spec)?
+        return CopySpec { host, path }
+    }
+    let c1_res: Result<u64, std.NotFound> = try { spec.find(":")? }
+    let .Ok(c1) = c1_res else {
+        return CopySpec { host: "", path: spec.clone() }
+    }
+    if c1 == 0 {
+        fail BsshError.Config { msg: "missing host in '$spec'" }
+    }
+    if spec[0..c1].contains("/") {
+        return CopySpec { host: "", path: spec.clone() }
+    }
+    let split = c1
+    let c2_res: Result<u64, std.NotFound> = try { spec.find_from(":", c1 + 1)? }
+    if c2_res is .Ok(c2) && (try { std.sys.SocketAddr.parse(spec[0..c2])? }) is .Ok(_) {
+        split = c2
+    }
+    let path = spec[(split + 1)..spec.len()].clone()
+    CopySpec { host: spec[0..split].clone(), path: if path.is_empty() { "~/" } else { path } }
+}
+
+/// Refuses names that commonly hold secrets (`.env*`, private keys, credential files).
+pub fn fence_transfer_name(path: str) fails { BsshError } {
+    if is_secret_fenced_relpath(path) {
+        fail BsshError.Sync { msg: "secret-fenced file refused: $path" }
+    }
+}
+
+/// Whether file content starts with (or carries near its start) a PEM private key header.
+pub fn looks_like_private_key(head: [u8]) -> bool {
+    let text = std.text.from_utf8_lossy(head[0..std.num.min(head.len(), 4096u64)])
+    for line in text.lines() {
+        if line.starts_with("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn stat_followed(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Final location for a transfer to `path`: descends into directories, follows existing symlinks,
+/// and applies the secret fence to every name involved.
+priv fn settle_destination(path: str, source_name: str) -> str needs { std.sys.Fs } fails { BsshError } {
+    let is_dir = path.ends_with("/") || (stat_followed(path) is .Some(st) && st.kind is .Dir)
+    let dst = if is_dir { std.path.join(path, source_name) } else { path.clone() }
+    fence_transfer_name(dst)?
+    if stat_followed(dst) is .Some(st) {
+        if !(st.kind is .File) {
+            fail BsshError.Sync { msg: "destination is not a regular file: $dst" }
+        }
+        dst = try { std.sys.Fs.resolve(dst)? } catch { e => fail io_err(e) }
+        fence_transfer_name(dst)?
+    }
+    dst
+}
+
+/// Opens a source file, returning `(resolved path, size, executable)` after the secret fence.
+priv fn check_source_file(path: str) -> (str, u64, bool) needs { std.sys.Fs } fails { BsshError } {
+    fence_transfer_name(path)?
+    let .Some(st) = stat_followed(path) else {
+        fail BsshError.Sync { msg: "no such file: $path" }
+    }
+    if st.kind is .Dir {
+        fail BsshError.Sync { msg: "$path is a directory (copy files one by one, or use `bssh sync`)" }
+    }
+    if !(st.kind is .File) {
+        fail BsshError.Sync { msg: "not a regular file: $path" }
+    }
+    let real = try { std.sys.Fs.resolve(path)? } catch { e => fail io_err(e) }
+    fence_transfer_name(real)?
+    (real, st.len, (st.mode & 0o111u16) != 0u16)
+}
+
+/// Reads exactly `len` bytes at `at`; a file that shrank underneath us is an error.
+priv fn read_exact_at(file: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { BsshError } {
+    let done: u64 = 0
+    while done < len {
+        let n = try { std.sys.Fs.read_at(file, at + done, len - done, mut into)? } catch { e => fail io_err(e) }
+        if n == 0 {
+            fail BsshError.Sync { msg: "file changed while it was being transferred" }
+        }
+        done = done + n
+    }
+}
+
+/// Hashes the chunks already present at `path`, the delta base for an incoming transfer.
+pub fn hash_existing_chunks(path: str) -> Vec<[u8; 32]> needs { std.sys.Fs } fails { BsshError } {
+    let out: Vec<[u8; 32]> = Vec.new()
+    let .Some(st) = stat_followed(path) else { return out }
+    if !(st.kind is .File) || st.len == 0 || st.len > FILE_MAX_DELTA_CHUNKS * FILE_CHUNK_BYTES {
+        return out
+    }
+    let file = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { e => fail io_err(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    let buf = std.bytes.Bytes.with_capacity(FILE_CHUNK_BYTES)
+    let off: u64 = 0
+    while off < st.len {
+        let n = std.num.min(FILE_CHUNK_BYTES, st.len - off)
+        buf.clear()
+        read_exact_at(file, off, n, mut buf)?
+        out.push(std.crypto.blake2s_256(buf))
+        off = off + n
+    }
+    out
+}
+
+/// SHA-256 of a whole file, read chunk by chunk.
+pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { BsshError } {
+    let file = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { e => fail io_err(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(65_536)
+    while true {
+        buf.clear()
+        let n = try { std.sys.Fs.read_some(file, mut buf)? } catch { e => fail io_err(e) }
+        if n == 0 {
+            break
+        }
+        h.update(buf)
+    }
+    std.enc.hex_32(h.finish())
+}
+
+// --- Sender (client on upload, daemon on download) ---
+
+priv struct ChunkSender {
+    size: u64,
+    off: u64,
+    hasher: std.crypto.Sha256,
+    chunks_sent: u64,
+    wire_bytes: u64,
+}
+
+priv fn ChunkSender.new(size: u64) -> ChunkSender {
+    ChunkSender { size, off: 0, hasher: std.crypto.Sha256.new(), chunks_sent: 0, wire_bytes: 0 }
+}
+
+/// Advances to the next chunk the receiver lacks and encodes it as `index u32 || body`.
+/// Returns `.None` at the end of the file, when `hasher` covers all of it.
+priv fn ChunkSender.next_changed(
+    mut s: ChunkSender,
+    file: std.os.Fd,
+    have: [[u8; 32]],
+) -> Option<(u16, Vec<u8>)> needs { std.sys.Fs } fails { BsshError } {
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(FILE_CHUNK_BYTES, s.size))
+    while s.off < s.size {
+        let idx = s.off / FILE_CHUNK_BYTES
+        let n = std.num.min(FILE_CHUNK_BYTES, s.size - s.off)
+        buf.clear()
+        read_exact_at(file, s.off, n, mut buf)?
+        if idx == 0 && looks_like_private_key(buf) {
+            fail BsshError.Sync { msg: "refusing to transfer a private key" }
+        }
+        s.hasher.update(buf)
+        s.off = s.off + n
+        if idx < have.len() && std.crypto.ct_eq_fixed(have[idx], std.crypto.blake2s_256(buf)) {
+            continue
+        }
+        let packed = std.compress.zstd.compress(buf)
+        let small = packed.len() < buf.len()
+        let out = std.bytes.Bytes.with_capacity(4 + std.num.min(packed.len(), buf.len()))
+        out.push_u32_be(idx.to_u32())
+        if small { out.push_bytes(packed) } else { out.push_bytes(buf) }
+        s.chunks_sent = s.chunks_sent + 1
+        s.wire_bytes = s.wire_bytes + out.len()
+        return .Some((if small { FLAG_COMPRESSED } else { 0u16 }, out.into_vec()))
+    }
+    .None
+}
+
+// --- Receiver (daemon on upload, client on download) ---
+
+/// Rebuilds a file in `tmp_path` from received chunks plus unchanged chunks of `final_path`.
+pub struct ChunkReceiver {
+    final_path: str,
+    tmp_path: str,
+    size: u64,
+    pos: u64,
+    hasher: std.crypto.Sha256,
+}
+
+pub fn ChunkReceiver.begin(final_path: str, size: u64, is_exec: bool) -> ChunkReceiver needs { std.sys.Fs } fails { BsshError } {
+    let dir_opt: Option<str> = try { .Some(std.path.parent(final_path)?) } catch { std.NotFound { .. } => .None }
+    if dir_opt is .Some(dir) && !dir.is_empty() {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_err(e) }
+    }
+    let tmp_path = "${final_path}.bssh.tmp.${std.perf.now_ns()}"
+    let mode = if is_exec { 0o755u32 } else { 0o644u32 }
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), std.sys.OpenHow.CreateNew, mode)?
+    } catch {
+        e => fail io_err(e)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    ChunkReceiver { final_path: final_path.clone(), tmp_path, size, pos: 0, hasher: std.crypto.Sha256.new() }
+}
+
+priv fn ChunkReceiver.append(mut r: ChunkReceiver, data: [u8]) needs { std.sys.Fs } fails { BsshError } {
+    let fd = try { std.sys.Fs.open(r.tmp_path, std.sys.OpenHow.Append)? } catch { e => fail io_err(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.write_all(fd, data)? } catch { e => fail io_err(e) }
+    r.hasher.update(data)
+    r.pos = r.pos + data.len()
+}
+
+/// Copies unchanged bytes `[pos, until)` from the existing destination file.
+priv fn ChunkReceiver.reuse_until(mut r: ChunkReceiver, until: u64) needs { std.sys.Fs } fails { BsshError } {
+    if r.pos >= until {
+        return
+    }
+    let old = try { std.sys.Fs.open(r.final_path, std.sys.OpenHow.Read)? } catch { e => fail io_err(e) }
+    defer std.sys.Fs.close_quiet(move old)
+    let buf = std.bytes.Bytes.with_capacity(FILE_CHUNK_BYTES)
+    while r.pos < until {
+        buf.clear()
+        read_exact_at(old, r.pos, std.num.min(FILE_CHUNK_BYTES, until - r.pos), mut buf)?
+        r.append(buf)?
+    }
+}
+
+/// Accepts one `index u32 || body` payload. Chunks arrive in ascending order.
+pub fn ChunkReceiver.accept(mut r: ChunkReceiver, flags: u16, payload: [u8]) needs { std.sys.Fs } fails { BsshError } {
+    let cursor: u64 = 0
+    let off = read_u32_at(payload, mut cursor)?.to_u64() * FILE_CHUNK_BYTES
+    if off < r.pos || off >= r.size {
+        fail BsshError.Proto { msg: "file chunk out of order" }
+    }
+    let want = std.num.min(FILE_CHUNK_BYTES, r.size - off)
+    r.reuse_until(off)?
+    if (flags & FLAG_COMPRESSED) != 0u16 {
+        let raw = try { std.compress.zstd.decompress(payload[4..payload.len()], FILE_CHUNK_BYTES)? } catch {
+            e => fail BsshError.Sync { msg: "zstd chunk decompress failed: $e" }
+        }
+        if raw.len() != want {
+            fail BsshError.Proto { msg: "file chunk has the wrong size" }
+        }
+        r.append(raw)?
+    } else {
+        if payload.len() - 4 != want {
+            fail BsshError.Proto { msg: "file chunk has the wrong size" }
+        }
+        r.append(payload[4..payload.len()])?
+    }
+}
+
+pub fn ChunkReceiver.discard(r: ChunkReceiver) needs { std.sys.Fs } {
+    let _ = try_remove_file(r.tmp_path)
+}
+
+/// Verifies the rebuilt file end to end, makes it durable, and atomically moves it into place.
+pub fn ChunkReceiver.commit(mut r: ChunkReceiver, expected: [u8; 32]) needs { std.sys.Fs } fails { BsshError } {
+    r.reuse_until(r.size)?
+    let got = r.hasher.finish()
+    if !std.crypto.ct_eq_fixed(got, expected) {
+        fail BsshError.Sync {
+            msg: "SHA-256 mismatch, transfer rejected (expected ${std.enc.hex_32(expected)}, got ${std.enc.hex_32(got)})"
+        }
+    }
+    let fd = try { std.sys.Fs.open(r.tmp_path, std.sys.OpenHow.ReadWrite)? } catch { e => fail io_err(e) }
+    let synced: Result<(), std.sys.IoError> = try { std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)? }
+    std.sys.Fs.close_quiet(move fd)
+    if synced is .Err(e) {
+        fail io_err(e)
+    }
+    try { std.sys.Fs.rename(r.tmp_path, r.final_path)? } catch { e => fail io_err(e) }
+}
+
+// --- Wire Codecs ---
+
+priv fn push_chunk_hashes(mut b: std.bytes.Bytes, hashes: [[u8; 32]]) {
+    b.push_u32_be(hashes.len().to_u32())
+    for h in hashes {
+        b.push_bytes(h)
+    }
+}
+
+priv fn read_chunk_hashes(data: [u8], mut pos: u64) -> Vec<[u8; 32]> fails { BsshError } {
+    let n = read_u32_at(data, mut pos)?.to_u64()
+    if n > FILE_MAX_DELTA_CHUNKS || n * 32 > data.len() - pos {
+        fail BsshError.Proto { msg: "invalid chunk hash list" }
+    }
+    let out: Vec<[u8; 32]> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(slice_to_32(data[pos..(pos + 32)])?)
+        pos = pos + 32
+    }
+    out
+}
+
+/// `ok u8 || err || path` prefix shared by every file reply.
+priv fn begin_file_reply(err: str, path: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_byte(if err.is_empty() { 1u8 } else { 0u8 })
+    push_lp_str(mut b, err)
+    push_lp_str(mut b, path)
+    b
+}
+
+priv fn read_file_reply(data: [u8], mut pos: u64) -> str fails { BsshError } {
+    let ok = read_u8_at(data, mut pos)? != 0u8
+    let err = read_lp_str(data, mut pos)?
+    let path = read_lp_str(data, mut pos)?
+    if !ok {
+        fail BsshError.Sync { msg: "remote: $err" }
+    }
+    path
+}
+
+// --- Daemon Side ---
+
+/// One upload in progress on a connection.
+pub struct FilePut {
+    stream_id: u32,
+    rx: ChunkReceiver,
+    /// First failure; later chunks are drained and the commit reports it.
+    err: str,
+}
+
+/// Expands `~`, `~/x` and relative remote paths against the daemon user's home directory.
+pub fn expand_remote_path(raw: str, home_dir: str) -> str {
+    if raw.starts_with("/") {
+        return raw.clone()
+    }
+    let rel = if raw == "~" { "" } else if raw.starts_with("~/") { raw[2..raw.len()].clone() } else { raw.clone() }
+    let base = if home_dir.is_empty() { "/tmp" } else { home_dir.clone() }
+    if rel.is_empty() { "$base/" } else { std.path.join(base, rel) }
+}
+
+/// Removes the temp file of an upload the client never finished.
+pub fn abandon_file_put(mut puts: Vec<FilePut>) needs { std.sys.Fs } {
+    for p in puts {
+        p.rx.discard()
+    }
+    puts.clear()
+}
+
+priv fn daemon_open_put(
+    payload: [u8],
+    stream_id: u32,
+    home_dir: str,
+    mut puts: Vec<FilePut>,
+) -> std.bytes.Bytes needs { std.sys.Fs } fails { BsshError } {
+    let pos: u64 = 0
+    let raw_path = read_lp_str(payload, mut pos)?
+    let source_name = read_lp_str(payload, mut pos)?
+    let size = read_u64_at(payload, mut pos)?
+    let is_exec = read_u8_at(payload, mut pos)? != 0u8
+    if source_name.is_empty() || source_name.contains("/") {
+        fail BsshError.Proto { msg: "invalid source file name" }
+    }
+    let dst = settle_destination(expand_remote_path(raw_path, home_dir), source_name)?
+    let have = hash_existing_chunks(dst)?
+    puts.push(FilePut { stream_id, rx: ChunkReceiver.begin(dst, size, is_exec)?, err: "" })
+    let b = begin_file_reply("", dst)
+    push_chunk_hashes(mut b, have)
+    b
+}
+
+priv fn daemon_send_file(
+    fd: std.os.Fd,
+    tx_lock: view Mutex<CipherState>,
+    stream_id: u32,
+    payload: [u8],
+    home_dir: str,
+) needs { std.sys.Net, std.sys.Fs } fails { BsshError } {
+    let pos: u64 = 0
+    let raw_path = read_lp_str(payload, mut pos)?
+    let have = read_chunk_hashes(payload, mut pos)?
+    let (path, size, is_exec) = check_source_file(expand_remote_path(raw_path, home_dir))?
+    let file = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { e => fail io_err(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    let sender = ChunkSender.new(size)
+    // Read the first chunk before promising anything, so a refused key yields a plain error reply.
+    let next = sender.next_changed(file, have)?
+    let head = begin_file_reply("", path)
+    head.push_u64_be(size)
+    head.push_byte(if is_exec { 1u8 } else { 0u8 })
+    send_encrypted_locked(fd, tx_lock, FT_FILE_GET_RESP, 0u16, stream_id, head)?
+    let end_res: Result<(), BsshError> = try {
+        while next is .Some(chunk) {
+            send_encrypted_locked(fd, tx_lock, FT_FILE_GET_DATA, chunk.0, stream_id, chunk.1)?
+            next = sender.next_changed(file, have)?
+        }
+    }
+    let end = begin_file_reply(match end_res { .Ok(_) => "", .Err(e) => error_text(e) }, path)
+    end.push_bytes(sender.hasher.finish())
+    send_encrypted_locked(fd, tx_lock, FT_FILE_GET_END, 0u16, stream_id, end)?
+}
+
+/// Serves one `FT_FILE_*` frame. Runs on the connection's reader, so `bssh cp` uses its own
+/// connection and at most one upload is open per connection.
+pub fn daemon_handle_file_frame(
+    fd: std.os.Fd,
+    tx_lock: view Mutex<CipherState>,
+    home_dir: str,
+    mut puts: Vec<FilePut>,
+    frame: Frame,
+) needs { std.sys.Net, std.sys.Fs } {
+    let sid = frame.stream_id
+    if frame.frame_type == FT_FILE_PUT_OPEN_REQ {
+        abandon_file_put(mut puts)
+        let reply = try { daemon_open_put(frame.payload, sid, home_dir, mut puts)? } catch { e => begin_file_reply(error_text(e), "") }
+        let _ = send_best_effort(fd, tx_lock, FT_FILE_PUT_OPEN_RESP, 0u16, sid, reply)
+    } else if frame.frame_type == FT_FILE_PUT_DATA {
+        if !puts.is_empty() && puts[0].stream_id == sid && puts[0].err.is_empty() {
+            let res: Result<(), BsshError> = try { puts[0].rx.accept(frame.flags, frame.payload)? }
+            if res is .Err(e) {
+                puts[0].err = error_text(e)
+            }
+        }
+    } else if frame.frame_type == FT_FILE_PUT_COMMIT_REQ {
+        let res: Result<str, BsshError> = try {
+            if puts.is_empty() || puts[0].stream_id != sid {
+                fail BsshError.Proto { msg: "no upload in progress" }
+            }
+            if !puts[0].err.is_empty() {
+                fail BsshError.Sync { msg: puts[0].err.clone() }
+            }
+            puts[0].rx.commit(slice_to_32(frame.payload)?)?
+            puts[0].rx.final_path.clone()
+        }
+        let reply = match res {
+            .Ok(path) => {
+                puts.clear()
+                begin_file_reply("", path)
+            }
+            .Err(e) => {
+                abandon_file_put(mut puts)
+                begin_file_reply(error_text(e), "")
+            }
+        }
+        let _ = send_best_effort(fd, tx_lock, FT_FILE_PUT_COMMIT_RESP, 0u16, sid, reply)
+    } else if frame.frame_type == FT_FILE_GET_REQ {
+        let res: Result<(), BsshError> = try { daemon_send_file(fd, tx_lock, sid, frame.payload, home_dir)? }
+        if res is .Err(e) {
+            let _ = send_best_effort(fd, tx_lock, FT_FILE_GET_RESP, 0u16, sid, begin_file_reply(error_text(e), ""))
+        }
+    } else {
+        let _ = send_best_effort(fd, tx_lock, FT_ERROR, 0u16, sid, "unexpected file frame")
+    }
+}
+
+// --- Client Side ---
+
+pub struct FileCopy {
+    /// Resolved destination path.
+    pub dest: str,
+    pub bytes: u64,
+    pub sha256: str,
+    pub is_exec: bool,
+    pub chunks_total: u64,
+    pub chunks_sent: u64,
+    pub wire_bytes: u64,
+}
+
+/// Fails clearly for v1 daemons, which would drop the connection on an unknown frame.
+pub fn ClientConn.require_file_transfer(c: ClientConn) fails { BsshError } {
+    if (c.caps & CAP_FILE_TRANSFER) == 0u32 {
+        fail BsshError.Config { msg: "the remote daemon predates bssh 1.1 and cannot transfer files; run `bssh upgrade HOST --bin PATH` first" }
+    }
+}
+
+pub fn ClientConn.read_file_frame(mut c: ClientConn, sid: u32) -> Frame needs { std.sys.Net, PtyShim } fails { BsshError } {
+    c.check_deadline()?
+    let wait_ms = if c.deadline_ns == 0 {
+        FILE_SILENCE_MS
+    } else {
+        let now = std.perf.now_ns()
+        std.num.min(if c.deadline_ns > now { (c.deadline_ns - now) / 1_000_000u64 + 1 } else { 1u64 }, FILE_SILENCE_MS)
+    }
+    let f = match read_encrypted_frame_within(c.fd, mut c.rbuf, mut c.rx, wait_ms)? {
+        .Some(fr) => move fr,
+        .None => fail BsshError.Io { msg: "file transfer stalled for ${wait_ms}ms" },
+    }
+    if f.frame_type == FT_ERROR || f.stream_id != sid {
+        fail BsshError.Proto { msg: "unexpected frame ${f.frame_type} during file transfer" }
+    }
+    f
+}
+
+priv fn chunk_count(size: u64) -> u64 {
+    (size + FILE_CHUNK_BYTES - 1) / FILE_CHUNK_BYTES
+}
+
+/// Uploads `local_path` to `remote_path` (a directory keeps the file name).
+pub fn ClientConn.put_file(
+    mut c: ClientConn,
+    local_path: str,
+    remote_path: str,
+) -> FileCopy needs { std.sys.Net, std.sys.Fs, PtyShim } fails { BsshError } {
+    c.require_file_transfer()?
+    let (real, size, is_exec) = check_source_file(local_path)?
+    let file = try { std.sys.Fs.open(real, std.sys.OpenHow.Read)? } catch { e => fail io_err(e) }
+    defer std.sys.Fs.close_quiet(move file)
+
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    let req = std.bytes.Bytes.with_capacity(128)
+    push_lp_str(mut req, remote_path)
+    push_lp_str(mut req, basename_of(local_path))
+    req.push_u64_be(size)
+    req.push_byte(if is_exec { 1u8 } else { 0u8 })
+    write_encrypted_frame(c.fd, mut c.tx, FT_FILE_PUT_OPEN_REQ, 0u16, sid, req)?
+    let open = c.read_file_frame(sid)?
+    let pos: u64 = 0
+    let _ = read_file_reply(open.payload, mut pos)?
+    let have = read_chunk_hashes(open.payload, mut pos)?
+
+    let sender = ChunkSender.new(size)
+    while sender.next_changed(file, have)? is .Some(chunk) {
+        c.check_deadline()?
+        write_encrypted_frame(c.fd, mut c.tx, FT_FILE_PUT_DATA, chunk.0, sid, chunk.1)?
+    }
+    let digest = sender.hasher.finish()
+    write_encrypted_frame(c.fd, mut c.tx, FT_FILE_PUT_COMMIT_REQ, 0u16, sid, digest)?
+    let done = c.read_file_frame(sid)?
+    let dpos: u64 = 0
+    let dest = read_file_reply(done.payload, mut dpos)?
+    FileCopy {
+        dest,
+        bytes: size,
+        sha256: std.enc.hex_32(digest),
+        is_exec,
+        chunks_total: chunk_count(size),
+        chunks_sent: sender.chunks_sent,
+        wire_bytes: sender.wire_bytes,
+    }
+}
+
+/// Downloads `remote_path` to `local_path` (empty = current directory; a directory keeps the name).
+pub fn ClientConn.get_file(
+    mut c: ClientConn,
+    remote_path: str,
+    local_path: str,
+) -> FileCopy needs { std.sys.Net, std.sys.Fs, PtyShim } fails { BsshError } {
+    c.require_file_transfer()?
+    fence_transfer_name(remote_path)?
+    let dst = settle_destination(if local_path.is_empty() { "./" } else { local_path }, basename_of(remote_path))?
+
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    let req = std.bytes.Bytes.with_capacity(128)
+    push_lp_str(mut req, remote_path)
+    push_chunk_hashes(mut req, hash_existing_chunks(dst)?)
+    write_encrypted_frame(c.fd, mut c.tx, FT_FILE_GET_REQ, 0u16, sid, req)?
+    let open = c.read_file_frame(sid)?
+    let pos: u64 = 0
+    let _ = read_file_reply(open.payload, mut pos)?
+    let size = read_u64_at(open.payload, mut pos)?
+    let is_exec = read_u8_at(open.payload, mut pos)? != 0u8
+
+    let rx = ChunkReceiver.begin(dst, size, is_exec)?
+    let chunks: u64 = 0
+    let wire: u64 = 0
+    let res: Result<[u8; 32], BsshError> = try {
+        let digest: [u8; 32] = [0u8; 32]
+        while true {
+            let f = c.read_file_frame(sid)?
+            if f.frame_type == FT_FILE_GET_DATA {
+                chunks = chunks + 1
+                wire = wire + f.payload.len()
+                rx.accept(f.flags, f.payload)?
+            } else if f.frame_type == FT_FILE_GET_END {
+                let epos: u64 = 0
+                let _ = read_file_reply(f.payload, mut epos)?
+                digest = slice_to_32(f.payload[epos..f.payload.len()])?
+                break
+            } else {
+                fail BsshError.Proto { msg: "unexpected frame ${f.frame_type} during download" }
+            }
+        }
+        rx.commit(digest)?
+        digest
+    }
+    match res {
+        .Ok(digest) => FileCopy {
+            dest: dst,
+            bytes: size,
+            sha256: std.enc.hex_32(digest),
+            is_exec,
+            chunks_total: chunk_count(size),
+            chunks_sent: chunks,
+            wire_bytes: wire,
+        },
+        .Err(e) => {
+            rx.discard()
+            fail e
+        }
+    }
+}
+
+/// One `bssh cp` / `bssh pull`: exactly one of `src` and `dst` names a host.
+pub struct CopyRequest {
+    pub addr: str,
+    pub key_path: str,
+    pub host: str,
+    pub upload: bool,
+    pub local: str,
+    pub remote: str,
+}
+
+pub fn run_copy_command(
+    req: CopyRequest,
+) -> FileTransferReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } fails { BsshError } {
+    check_killswitch()?
+    let t0 = std.perf.now_ns()
+    let conn = dial_from_env(req.addr, req.key_path)?
+    let res: Result<FileCopy, BsshError> = if req.upload {
+        try { conn.put_file(req.local, req.remote)? }
+    } else {
+        try { conn.get_file(req.remote, req.local)? }
+    }
+    ClientConn.close(move conn)
+    let fc = match res {
+        .Ok(f) => f,
+        .Err(e) => fail e,
+    }
+    FileTransferReport {
+        ok: true,
+        direction: if req.upload { "upload" } else { "download" },
+        host: req.host.clone(),
+        local: if req.upload { req.local.clone() } else { fc.dest.clone() },
+        remote: if req.upload { fc.dest.clone() } else { req.remote.clone() },
+        bytes: fc.bytes,
+        sha256: fc.sha256,
+        verified: true,
+        executable: fc.is_exec,
+        chunks_total: fc.chunks_total,
+        chunks_sent: fc.chunks_sent,
+        wire_bytes: fc.wire_bytes,
+        elapsed_ms: (std.perf.now_ns() - t0) / 1_000_000u64,
+    }
+}

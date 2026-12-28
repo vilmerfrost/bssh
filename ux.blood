@@ -35,6 +35,8 @@ pub struct BsshHostConfig {
     pub ssh_port: u16,
     pub fallback_ssh: bool,
     pub source: str,
+    /// `user@host[:port]` whose ssh carries the connection; already folded into `addr`.
+    pub tunnel_ssh: str = "",
 }
 
 pub struct ResolvedTarget {
@@ -389,6 +391,8 @@ pub fn parse_hosts_toml(text: str, home_dir: str) -> Vec<BsshHostConfig> {
             let v = unquote_toml_str(line[(pos + 1)..line.len()].trim())
             if k == "addr" {
                 cur.addr = v
+            } else if k == "tunnel_ssh" || k == "ssh_jump" {
+                cur.tunnel_ssh = v
             } else if k == "key" || k == "identity_file" {
                 cur.key = expand_tilde_with_home(v, home_dir)
             } else if k == "user" {
@@ -412,6 +416,9 @@ pub fn parse_hosts_toml(text: str, home_dir: str) -> Vec<BsshHostConfig> {
     }
     if has_cur && !cur.alias.is_empty() {
         out.push(move cur)
+    }
+    for i in 0..out.len() {
+        out[i].addr = tunnel_addr_for(out[i].tunnel_ssh, out[i].addr)
     }
     out
 }
@@ -447,6 +454,7 @@ pub fn load_all_hosts(
                         ssh_port: h.ssh_port,
                         fallback_ssh: h.ssh_fallback,
                         source: "fleet.toml",
+                        tunnel_ssh: h.tunnel_ssh,
                     })
                 }
             }
@@ -514,7 +522,26 @@ pub fn list_all_host_aliases(
 }
 
 /// Resolves a CLI/MCP target (`""`, `"local"`, `ip:port`, `hosts.toml` alias, or `~/.ssh/config` alias).
+/// Resolves a CLI host argument, then routes it through `--via-ssh DEST` (`BSSH_VIA_SSH`) if set.
 pub fn resolve_target_host(
+    paths: BsshPaths,
+    target: str,
+    key_override: str,
+    ssh_config_override: str,
+) -> ResolvedTarget needs { std.sys.Env, std.sys.Fs } {
+    let r = resolve_target_base(paths, target, key_override, ssh_config_override)
+    let via = (std.sys.Env.var("BSSH_VIA_SSH") ?? "").trim()
+    if via.is_empty() || !r.matched {
+        return r
+    }
+    // ssh-only aliases carry no daemon address; the tunnel then ends at the default daemon port.
+    r.addr = tunnel_addr_for(via, if r.fallback_ssh || r.alias == "local" { "" } else { r.addr })
+    r.mux_sock = safe_mux_sock_for(paths.mux_dir, r.addr)
+    r.fallback_ssh = false
+    r
+}
+
+priv fn resolve_target_base(
     paths: BsshPaths,
     target: str,
     key_override: str,
@@ -672,9 +699,10 @@ pub fn ux_read_rss_kb(pid: i32) -> u64 needs { std.sys.Process } {
 pub fn ping_direct_once(
     addr_str: str,
     key_path: str,
-) -> u64 needs { std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    trust: HostTrust,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
     let kp = load_ed25519_keypair(key_path)?
-    let conn = ClientConn.connect(addr_str, kp)?
+    let conn = dial_host(addr_str, kp, trust)?
     let res: Result<u64, BsshError> = try { conn.ping_once()? }
     ClientConn.close(move conn)
     match res {
@@ -718,7 +746,7 @@ pub fn bootstrap_config_dir(
 /// and returns local + mobile URL details.
 pub fn run_up_command(
     opts: UpOptions,
-) -> UpResult needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } fails { BsshError } {
+) -> UpResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
     check_killswitch()?
     let paths = resolve_bssh_paths()
     let _ = bootstrap_config_dir(paths, !opts.no_web)?
@@ -727,7 +755,7 @@ pub fn run_up_command(
     if read_daemon_pid(paths) is .Some(existing_pid) && PtyShim.pid_alive(existing_pid) != 0 {
         let existing_addr = default_daemon_addr(paths)
         let ping_res: Result<u64, BsshError> = try {
-            ping_direct_once(existing_addr, paths.key_path)?
+            ping_direct_once(existing_addr, paths.key_path, HostTrust.from_env(""))?
         }
         if ping_res is .Ok(rtt_us) {
             let st_opt = read_daemon_state(paths)
@@ -826,7 +854,7 @@ pub fn run_up_command(
     let rtt_us: u64 = 0
     let ping_ok = for _ in 0..25 {
         let pr: Result<u64, BsshError> = try {
-            ping_direct_once(st.addr, paths.key_path)?
+            ping_direct_once(st.addr, paths.key_path, HostTrust.from_env(""))?
         }
         if pr is .Ok(us) {
             rtt_us = us
@@ -893,7 +921,7 @@ pub fn run_down_command() -> DownResult needs { std.sys.Env, std.sys.Fs, PtyShim
 }
 
 /// Checks live local daemon health, PID, RSS, ping RTT, active PTY session count, and web URL.
-pub fn run_status_command() -> StatusResult needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } {
+pub fn run_status_command() -> StatusResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } {
     let paths = resolve_bssh_paths()
     let st_opt = read_daemon_state(paths)
     let pid = match read_daemon_pid(paths) {
@@ -921,7 +949,7 @@ pub fn run_status_command() -> StatusResult needs { std.sys.Env, std.sys.Net, st
 
     if fs_exists_quiet(paths.key_path) {
         let pr: Result<u64, BsshError> = try {
-            ping_direct_once(addr, paths.key_path)?
+            ping_direct_once(addr, paths.key_path, HostTrust.from_env(""))?
         }
         if pr is .Ok(us) {
             healthy = true
@@ -1096,6 +1124,11 @@ _bssh() {
     'run:Single-flight sync + exec + remote log filter'
     'ping:Measure encrypted RTT to daemon'
     'sync:Content-addressed delta file sync'
+    'offload:Sync this project, run a command elsewhere, pull artifacts back'
+    'cp:Copy one file to or from a host (SHA-256 verified)'
+    'pull:Fetch one file from a host'
+    'upgrade:Replace bssh on a host or @group'
+    'known-hosts:List or remove pinned daemon host keys'
     'qr:Show scannable iPhone pairing QR code'
     'hosts:List configured hosts from hosts.toml & ssh config'
     'fleet:Ping all configured hosts in parallel'
@@ -1107,7 +1140,7 @@ _bssh() {
     'mcp:Start stdio JSON-RPC 2.0 MCP server'
     'torture-check:Run loopback security & stress torture suite'
   )
-  flags=(--port --web-port --web-host --no-web --session --json --filter --sync --key --cwd --dry-run --out --fallback-ssh --all)
+  flags=(--port --web-port --web-host --no-web --session --json --filter --sync --key --cwd --dry-run --out --fallback-ssh --all --dir --lane --cmd --pull --os --arch --raw --bin --via-ssh --strict-host-key --accept-new-host-key)
   if (( CURRENT == 2 )); then
     _describe 'subcommand' subcmds
     _bssh_hosts
@@ -1120,6 +1153,9 @@ _bssh() {
       ;;
     completion)
       _values 'shell' zsh bash fish
+      ;;
+    known-hosts)
+      _values 'action' list remove --json
       ;;
     service)
       _values 'action' install uninstall status --dry-run --out --os --json
@@ -1140,8 +1176,8 @@ _bssh_completions() {
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  subcmds="up down status shell attach ls kill exec run ping sync qr hosts fleet doctor completion service daemon keygen mcp torture-check version help"
-  flags="--port --web-port --web-host --no-web --session --json --filter --sync --key --cwd --dry-run --out --fallback-ssh --all"
+  subcmds="up down status shell attach ls kill exec run ping sync offload cp pull upgrade known-hosts qr hosts fleet doctor completion service daemon keygen mcp torture-check version help"
+  flags="--port --web-port --web-host --no-web --session --json --filter --sync --key --cwd --dry-run --out --fallback-ssh --all --dir --lane --cmd --pull --os --arch --raw --bin --via-ssh --strict-host-key --accept-new-host-key"
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     hosts="local $(bssh hosts 2>/dev/null | awk '{print $1}')"
     COMPREPLY=( $(compgen -W "${subcmds} ${hosts}" -- "${cur}") )
@@ -1155,6 +1191,10 @@ _bssh_completions() {
       ;;
     completion)
       COMPREPLY=( $(compgen -W "zsh bash fish" -- "${cur}") )
+      return 0
+      ;;
+    known-hosts)
+      COMPREPLY=( $(compgen -W "list remove --json" -- "${cur}") )
       return 0
       ;;
     service)
@@ -1179,12 +1219,13 @@ complete -F _bssh_completions bssh
     }
     if sh == "fish" {
         return r##"# bssh fish completion — bssh completion fish | source
-set -l bssh_subcmds up down status shell attach ls kill exec run ping sync qr hosts fleet doctor completion service daemon keygen mcp torture-check version help
+set -l bssh_subcmds up down status shell attach ls kill exec run ping sync offload cp pull upgrade known-hosts qr hosts fleet doctor completion service daemon keygen mcp torture-check version help
 complete -c bssh -f
 complete -c bssh -n "not __fish_seen_subcommand_from $bssh_subcmds" -a "$bssh_subcmds" -d "bssh command"
 complete -c bssh -n "not __fish_seen_subcommand_from $bssh_subcmds" -a "(bssh hosts 2>/dev/null | awk '{print \$1}')" -d "configured host"
 complete -c bssh -n "__fish_seen_subcommand_from attach kill shell" -a "(bssh ls 2>/dev/null | awk '{print \$1}')" -d "live PTY session"
 complete -c bssh -n "__fish_seen_subcommand_from completion" -a "zsh bash fish" -d "shell"
+complete -c bssh -n "__fish_seen_subcommand_from known-hosts" -a "list remove" -d "pinned host keys"
 complete -c bssh -n "__fish_seen_subcommand_from service" -a "install uninstall status" -d "service action"
 complete -c bssh -l json -d "JSON output"
 complete -c bssh -l session -a "(bssh ls 2>/dev/null | awk '{print \$1}')" -d "PTY session name"
@@ -1419,7 +1460,7 @@ priv fn find_ssh_binary() -> Option<str> needs { std.sys.Fs } {
 }
 
 /// Runs fast diagnostics (`<50 ms`) covering keys, `0600` permissions, local daemon, mux dir, Tailscale, and `ssh`.
-pub fn run_doctor_for_config(config_dir_override: str) -> DoctorReport needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } {
+pub fn run_doctor_for_config(config_dir_override: str) -> DoctorReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } {
     let t0 = std.perf.now_ns()
     let paths = resolve_bssh_paths_for(config_dir_override)
     let checks: Vec<DoctorCheck> = Vec.with_capacity(7)
@@ -1503,7 +1544,7 @@ pub fn run_doctor_for_config(config_dir_override: str) -> DoctorReport needs { s
     let daemon_detail = "not running on $addr (run bssh up)"
     if key_exists {
         let pr: Result<u64, BsshError> = try {
-            ping_direct_once(addr, paths.key_path)?
+            ping_direct_once(addr, paths.key_path, HostTrust.from_env(config_dir_override))?
         }
         if pr is .Ok(us) {
             daemon_ok = true
@@ -1552,7 +1593,7 @@ pub fn run_doctor_for_config(config_dir_override: str) -> DoctorReport needs { s
     }
 }
 
-pub fn run_doctor_command() -> DoctorReport needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } {
+pub fn run_doctor_command() -> DoctorReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } {
     run_doctor_for_config("")
 }
 
@@ -1561,11 +1602,12 @@ pub fn run_doctor_command() -> DoctorReport needs { std.sys.Env, std.sys.Net, st
 priv fn probe_single_host(
     h: BsshHostConfig,
     default_key: str,
-) -> FleetHostStatus needs { std.sys.Net, std.sys.Random, std.sys.Fs } {
+    trust: HostTrust,
+) -> FleetHostStatus needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process } {
     if !h.addr.is_empty() && !h.fallback_ssh {
         let key = if !h.key.is_empty() { h.key.clone() } else { default_key.clone() }
         let pr: Result<u64, BsshError> = try {
-            ping_direct_once(h.addr, key)?
+            ping_direct_once(h.addr, key, trust)?
         }
         return match pr {
             .Ok(us) => FleetHostStatus {
@@ -1634,7 +1676,7 @@ priv fn probe_single_host(
 pub fn run_fleet_for_config(
     config_dir_override: str,
     ssh_config_override: str,
-) -> FleetReport needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+) -> FleetReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     let t0 = std.perf.now_ns()
     let paths = resolve_bssh_paths_for(config_dir_override)
     let targets: Vec<BsshHostConfig> = Vec.new()
@@ -1660,12 +1702,13 @@ pub fn run_fleet_for_config(
 
     let results: Vec<FleetHostStatus> = Vec.with_capacity(targets.len())
     let def_key = paths.key_path.clone()
+    let trust = HostTrust.from_env(config_dir_override)
     let tcount = targets.len()
     scope {
         let tasks: Vec<std.tasks.Task<FleetHostStatus, std.tasks.NoError>> = Vec.with_capacity(tcount)
         for idx in 0..tcount {
             let t = fork {
-                probe_single_host(targets[idx], def_key)
+                probe_single_host(targets[idx], def_key, trust)
             }
             tasks.push(move t)
         }
@@ -1693,6 +1736,6 @@ pub fn run_fleet_for_config(
 
 pub fn run_fleet_command(
     ssh_config_override: str,
-) -> FleetReport needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+) -> FleetReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     run_fleet_for_config("", ssh_config_override)
 }

@@ -134,10 +134,9 @@ pub fn ClientConn.clip_set(mut c: ClientConn, text: str, source_host: str) -> Cl
 pub fn run_clip_get_command(
     addr_str: str,
     key_path: str,
-) -> ClipResp needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+) -> ClipResp needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
     check_killswitch()?
-    let kp = load_ed25519_keypair(key_path)?
-    let conn = ClientConn.connect(addr_str, kp)?
+    let conn = dial_from_env(addr_str, key_path)?
     let res: Result<ClipResp, BsshError> = try { conn.clip_get()? }
     ClientConn.close(move conn)
     match res {
@@ -150,10 +149,9 @@ pub fn run_clip_set_command(
     addr_str: str,
     key_path: str,
     req: ClipSetReq,
-) -> ClipResp needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+) -> ClipResp needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
     check_killswitch()?
-    let kp = load_ed25519_keypair(key_path)?
-    let conn = ClientConn.connect(addr_str, kp)?
+    let conn = dial_from_env(addr_str, key_path)?
     let res: Result<ClipResp, BsshError> = try { conn.clip_set(req.text, req.source_host)? }
     ClientConn.close(move conn)
     match res {
@@ -447,6 +445,7 @@ pub struct PortTunnelConfig {
     pub local_addr: str,
     pub remote_addr: str,
     pub allow_public: bool = false,
+    pub trust: HostTrust,
 }
 
 /// Fork-safe core encrypted TCP port forwarder (callers check `BSSH_OFF` beforehand).
@@ -455,13 +454,13 @@ pub fn run_port_tunnel_core(
     stop_flag: Atomic<bool>,
     ready: std.sync.WaitFlag,
     bound_port_out: Atomic<u64>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
     let local_sa = parse_listen_addr(cfg.local_addr, cfg.allow_public)?
     let _ = parse_remote_addr(cfg.remote_addr)?
 
     let kp = load_ed25519_keypair(cfg.key_path)?
-    let conn = ClientConn.connect(cfg.daemon_addr, kp)?
-    let ClientConn { fd: upstream_fd, rbuf: up_rbuf, tx: up_tx, rx: up_rx, next_stream: _ } = move conn
+    let conn = dial_host(cfg.daemon_addr, kp, cfg.trust)?
+    let ClientConn { fd: upstream_fd, rbuf: up_rbuf, tx: up_tx, rx: up_rx, .. } = move conn
     defer std.sys.Net.close_quiet(move upstream_fd)
 
     let listener = try {
@@ -569,7 +568,7 @@ pub fn run_port_tunnel_signaled(
     stop_flag: Atomic<bool>,
     ready: std.sync.WaitFlag,
     bound_port_out: Atomic<u64>,
-) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
     check_killswitch()?
     run_port_tunnel_core(cfg, stop_flag, ready, bound_port_out)?
 }

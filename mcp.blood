@@ -178,11 +178,12 @@ priv fn mcp_tool_result(id_raw: str, payload_json: str, is_error: bool) -> str {
 }
 
 priv fn mcp_tools_list_json() -> str {
-    let b = std.bytes.Bytes.with_capacity(6144)
+    let b = std.bytes.Bytes.with_capacity(8192)
     b.push_str("{\"tools\":[")
     b.push_str("{\"name\":\"bssh_exec\",\"description\":\"Execute a command over an authenticated encrypted bssh session (addr/key optional; defaults to local daemon or host alias).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cmd\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"mux_sock\":{\"type\":\"string\"},\"ssh_config\":{\"type\":\"string\"},\"fallback_ssh\":{\"type\":\"boolean\"}}}},")
     b.push_str("{\"name\":\"bssh_sync\",\"description\":\"Content-addressed zstd delta sync from local_dir to remote_dir over encrypted bssh with secret fencing and optional workspace_lane isolation.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"local_dir\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"remote_dir\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"workspace_lane\":{\"type\":\"string\"},\"delete\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"local_dir\",\"remote_dir\"]}},")
     b.push_str("{\"name\":\"bssh_run\",\"description\":\"Single-flight agent super-command: optional auto_pick host placement + workspace_lane isolation + delta sync + remote exec + optional daemon-side lossless-error log filter.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"group\":{\"type\":\"string\"},\"auto_pick\":{\"type\":\"boolean\"},\"need_ram_mb\":{\"type\":\"integer\"},\"workspace_lane\":{\"type\":\"string\"},\"async\":{\"type\":\"boolean\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cmd\":{\"type\":\"string\"},\"sync_local\":{\"type\":\"string\"},\"sync_remote\":{\"type\":\"string\"},\"sync_delete\":{\"type\":\"boolean\"},\"filter\":{\"type\":\"boolean\"},\"cwd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"mux_sock\":{\"type\":\"string\"},\"ssh_config\":{\"type\":\"string\"},\"fallback_ssh\":{\"type\":\"boolean\"}}}},")
+    b.push_str("{\"name\":\"bssh_offload\",\"description\":\"Run a command on another machine from a local project directory: syncs sources (never .git, build output, platform binaries or secrets) into a persistent per-lane workspace, runs the command there, returns filtered output and pulls artifacts back SHA-256 verified. Give host, or group with optional os/arch to pick the least busy match.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"group\":{\"type\":\"string\"},\"auto_pick\":{\"type\":\"boolean\"},\"need_ram_mb\":{\"type\":\"integer\"},\"os\":{\"type\":\"string\",\"enum\":[\"linux\",\"macos\"]},\"arch\":{\"type\":\"string\",\"enum\":[\"x86_64\",\"arm64\"]},\"dir\":{\"type\":\"string\"},\"lane\":{\"type\":\"string\"},\"cmd\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"pull\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"remote_rel[:local]\"},\"timeout\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"raw\":{\"type\":\"boolean\"}},\"required\":[\"dir\"]}},")
     b.push_str("{\"name\":\"bssh_pick_host\",\"description\":\"Query live sub-millisecond daemon telemetry across a fleet group and pick the least-loaded, highest-headroom, lowest-RTT eligible host.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"group\":{\"type\":\"string\"},\"need_ram_mb\":{\"type\":\"integer\"},\"key\":{\"type\":\"string\"}}}},")
     b.push_str("{\"name\":\"bssh_jobs\",\"description\":\"List active/recent brokered jobs or fetch logs for a specific job_id on a host daemon.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"logs\"]},\"job_id\":{\"type\":\"string\"}}}},")
     b.push_str("{\"name\":\"bssh_cancel\",\"description\":\"Cancel a running brokered job by job_id with clean process-group SIGTERM->SIGKILL teardown (0 zombies).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"job_id\":{\"type\":\"string\"}},\"required\":[\"job_id\"]}},")
@@ -215,26 +216,73 @@ priv fn mcp_resolve_endpoint(
     (resolved.addr, resolved.key_path, resolved.fallback_ssh, eff_cfg)
 }
 
-priv fn parse_argv_from_args(args: std.json.Cursor) -> Vec<str> fails { BsshError } {
-    let argv: Vec<str> = Vec.new()
-    let arr_opt: Option<std.json.Cursor> = try { args.get_field("argv")? } catch { e => fail BsshError.Config { msg: "invalid argv json: ${e.format()}" } }
+priv fn get_opt_str_array(args: std.json.Cursor, key: str) -> Vec<str> fails { BsshError } {
+    let out: Vec<str> = Vec.new()
+    let arr_opt: Option<std.json.Cursor> = try { args.get_field(key)? } catch { e => fail BsshError.Config { msg: "invalid $key json: ${e.format()}" } }
     if arr_opt is .Some(arr_cur) {
         let cur = arr_cur
         while true {
-            let elem_opt = try { cur.next_elem()? } catch { e => fail BsshError.Config { msg: "invalid argv element: ${e.format()}" } }
+            let elem_opt = try { cur.next_elem()? } catch { e => fail BsshError.Config { msg: "invalid $key element: ${e.format()}" } }
             let .Some(el) = elem_opt else { break }
-            let s = try { el.as_str()? } catch { e => fail BsshError.Config { msg: "argv elements must be strings: ${e.format()}" } }
-            argv.push(s)
+            out.push(try { el.as_str()? } catch { e => fail BsshError.Config { msg: "$key elements must be strings: ${e.format()}" } })
         }
-        if !argv.is_empty() {
-            return argv
-        }
+    }
+    out
+}
+
+priv fn parse_argv_from_args(args: std.json.Cursor) -> Vec<str> fails { BsshError } {
+    let argv = get_opt_str_array(args, "argv")?
+    if !argv.is_empty() {
+        return argv
     }
     let cmd_opt: Option<str> = try { args.opt_str("cmd")? } catch { e => fail BsshError.Config { msg: "invalid cmd string: ${e.format()}" } }
     if cmd_opt is .Some(cmd_str) && !cmd_str.is_empty() {
         return ["/bin/sh", "-c", cmd_str]
     }
     fail BsshError.Config { msg: "missing required 'argv' (string array) or 'cmd' (string)" }
+}
+
+/// `bssh_offload`: the same call as `bssh offload --json`.
+priv fn mcp_offload(args: std.json.Cursor, cfg: McpConfig) -> OffloadReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let dir = get_opt_str_safe(args, "dir")?
+    if dir.is_empty() {
+        // The server's own working directory is rarely the project the agent means.
+        fail BsshError.Config { msg: "bssh_offload requires 'dir' (the local project directory)" }
+    }
+    let lane = get_opt_str_safe(args, "lane")?
+    let (os, arch) = normalize_platform(get_opt_str_safe(args, "os")?, get_opt_str_safe(args, "arch")?)
+    let opts = OffloadOptions {
+        dir,
+        lane: if lane.is_empty() { "main" } else { lane },
+        cmd: get_opt_str_safe(args, "cmd")?,
+        argv: get_opt_str_array(args, "argv")?,
+        pulls: get_opt_str_array(args, "pull")?,
+        timeout_ms: get_opt_timeout_ms_safe(args)?,
+        filter: !get_opt_bool_safe(args, "raw")?,
+        platform: Platform { os, arch },
+    }
+    let target = OffloadTarget {
+        host: get_opt_str_safe(args, "host")?,
+        group: get_opt_str_safe(args, "group")?,
+        key: get_opt_str_safe(args, "key")?,
+        need_ram_mb: get_opt_u64_safe(args, "need_ram_mb")?,
+        config_dir: cfg.config_dir.clone(),
+    }
+    let named = !target.host.is_empty() || !get_opt_str_safe(args, "addr")?.is_empty()
+    if named {
+        let (addr, key, host_fb, _) = mcp_resolve_endpoint(args, cfg)?
+        if host_fb {
+            fail BsshError.Config { msg: "host '${target.host}' has no bssh daemon configured (set addr or tunnel_ssh)" }
+        }
+        target.addr = addr
+        target.key = key
+    } else if target.group.is_empty() && !get_opt_bool_safe(args, "auto_pick")? {
+        fail BsshError.Config { msg: "bssh_offload needs 'host', or 'group' / 'auto_pick'" }
+    }
+    let r = run_offload_command(target, opts, false)?
+    r.stdout = redact_secrets_in_text(r.stdout)
+    r.stderr = redact_secrets_in_text(r.stderr)
+    r
 }
 
 priv fn get_opt_str_safe(c: std.json.Cursor, key: str) -> str fails { BsshError } {
@@ -492,9 +540,8 @@ priv fn handle_tool_call(
             if local_dir.is_empty() || remote_dir.is_empty() {
                 fail BsshError.Config { msg: "bssh_sync requires 'local_dir' and 'remote_dir'" }
             }
-            let target_spec = "${addr}:${remote_dir}"
             let (sr, _) = run_sync_command_lane(
-                SyncLaneRequest { local_dir, target_spec, key_path: key, workspace_lane },
+                SyncLaneRequest { local_dir, addr, remote_dir, key_path: key, workspace_lane },
                 SyncOptions { delete_extra, dry_run },
             )?
             std.json.encode(McpSyncOut {
@@ -514,6 +561,15 @@ priv fn handle_tool_call(
             .Ok(j) => mcp_tool_result(id_raw, j, false),
             .Err(BsshError.Bypassed { reason }) => mcp_tool_result(id_raw, std.json.encode(McpBypassOut { ok: false, bypassed: true, reason }), false),
             .Err(e) => mcp_tool_result(id_raw, std.json.encode(McpToolErrOut { ok: false, error: "$e" }), true),
+        }
+    }
+
+    if tool_name == "bssh_offload" {
+        let res: Result<OffloadReport, BsshError> = try { mcp_offload(args, cfg)? }
+        return match res {
+            .Ok(r) => mcp_tool_result(id_raw, std.json.encode(r), false),
+            .Err(BsshError.Bypassed { reason }) => mcp_tool_result(id_raw, std.json.encode(McpBypassOut { ok: false, bypassed: true, reason }), false),
+            .Err(e) => mcp_tool_result(id_raw, std.json.encode(McpToolErrOut { ok: false, error: error_text(e) }), true),
         }
     }
 
@@ -649,10 +705,8 @@ priv fn handle_tool_call(
                 let cols_u = get_opt_u64_safe(args, "cols")?
                 let rows = if rows_u == 0 { 24u16 } else { std.num.min(rows_u, 500u64).to_u16() }
                 let cols = if cols_u == 0 { 80u16 } else { std.num.min(cols_u, 500u64).to_u16() }
-                let kp = load_ed25519_keypair(key)?
-                let sess = PtyClientSession.open(
-                    addr,
-                    kp,
+                let sess = PtyClientSession.open_on(
+                    dial_from_env(addr, key)?,
                     PtyOpenReq {
                         name: sname,
                         shell,
@@ -740,7 +794,7 @@ pub fn mcp_handle_message(
     }
 
     if method == "initialize" {
-        let init_res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bssh\",\"version\":\"0.1.0\"}}"
+        let init_res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bssh\",\"version\":\"${BSSH_VERSION}\"}}"
         return .Some(mcp_jsonrpc_result_raw(id_raw, init_res))
     }
     if method == "ping" {

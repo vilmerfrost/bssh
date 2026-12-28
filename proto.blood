@@ -7,6 +7,19 @@ pub const MAX_FRAME_LEN: u32 = 4_194_304u32
 
 pub const FLAG_ENCRYPTED: u16 = 0x0001u16
 pub const FLAG_COMPRESSED: u16 = 0x0002u16
+/// Set by v1.1 clients on `CLIENT_HELLO`; v1 daemons ignore it and answer the 64-byte challenge.
+pub const FLAG_WANT_HOST_KEY: u16 = 0x0004u16
+
+/// `s_ephem_pub || s_challenge`, all a v1 daemon sends.
+pub const CHALLENGE_LEN_V1: u64 = 64
+/// v1 fields followed by `caps u32 || host_pubkey || host_sig` (sent only when the client asked).
+pub const CHALLENGE_LEN_HOST_KEY: u64 = 164
+
+/// Capability bits a v1.1 daemon signs into its challenge.
+pub const CAP_FILE_TRANSFER: u32 = 0x0001u32
+pub const CAP_NODE_CONTROL: u32 = 0x0002u32
+pub const CAP_PTY_RESUME: u32 = 0x0004u32
+pub const DAEMON_CAPS: u32 = 0x0007u32
 
 // Handshake frames (unencrypted, stream_id = 0)
 pub const FT_CLIENT_HELLO: u8 = 0x01u8
@@ -80,6 +93,23 @@ pub const FT_PORT_OPEN_REQ: u8 = 0x64u8
 pub const FT_PORT_OPEN_RESP: u8 = 0x65u8
 pub const FT_PORT_DATA: u8 = 0x66u8
 pub const FT_PORT_CLOSE: u8 = 0x67u8
+
+// Daemon identity, in-place reload (v1.1)
+pub const FT_NODE_INFO_REQ: u8 = 0x70u8
+pub const FT_NODE_INFO_RESP: u8 = 0x71u8
+pub const FT_NODE_RELOAD_REQ: u8 = 0x72u8
+pub const FT_NODE_RELOAD_RESP: u8 = 0x73u8
+
+// Chunked SHA-256-verified file transfer (v1.1)
+pub const FT_FILE_PUT_OPEN_REQ: u8 = 0x74u8
+pub const FT_FILE_PUT_OPEN_RESP: u8 = 0x75u8
+pub const FT_FILE_PUT_DATA: u8 = 0x76u8
+pub const FT_FILE_PUT_COMMIT_REQ: u8 = 0x77u8
+pub const FT_FILE_PUT_COMMIT_RESP: u8 = 0x78u8
+pub const FT_FILE_GET_REQ: u8 = 0x79u8
+pub const FT_FILE_GET_RESP: u8 = 0x7Au8
+pub const FT_FILE_GET_DATA: u8 = 0x7Bu8
+pub const FT_FILE_GET_END: u8 = 0x7Cu8
 
 pub const FT_ERROR: u8 = 0x7Fu8
 pub const FT_CLOSE: u8 = 0xFFu8
@@ -382,21 +412,177 @@ priv fn proto_set_nonblocking_quiet(fd: std.os.Fd, on: bool) -> bool needs { std
     }
 }
 
+/// Whether `rbuf` already holds one complete frame, so reading it cannot block.
+pub fn buffered_frame_ready(rbuf: std.bytes.Bytes) -> bool fails { BsshError } {
+    if rbuf.len() < HEADER_LEN {
+        return false
+    }
+    let header: [u8; 16] = [0u8; 16]
+    let hv = rbuf.view_range(0, HEADER_LEN)
+    for i in 0..16u64 {
+        header[i] = hv[i]
+    }
+    rbuf.len() >= HEADER_LEN + parse_header(header)?.length.to_u64()
+}
+
+/// Reads one encrypted frame, or returns `.None` once the peer stayed silent for `silence_ms`.
+/// Any arriving byte restarts the clock, and a partial frame stays buffered in `rbuf`.
+pub fn read_encrypted_frame_within(
+    fd: std.os.Fd,
+    mut rbuf: std.bytes.Bytes,
+    mut rx: CipherState,
+    silence_ms: u64,
+) -> Option<Frame> needs { std.sys.Net, PtyShim } fails { BsshError } {
+    let fds: [i32; 1] = [fd.borrow().raw_fd()]
+    let ready: [u8; 1] = [0u8]
+    let last_ns = std.perf.now_ns()
+    while !buffered_frame_ready(rbuf)? {
+        let quiet_ms = (std.perf.now_ns() - last_ns) / 1_000_000u64
+        if quiet_ms >= silence_ms {
+            return .None
+        }
+        if PtyShim.poll_many(fds, 1u32, (silence_ms - quiet_ms).to_i32(), mut ready) <= 0 {
+            continue
+        }
+        let got = try { std.sys.Net.recv(fd, mut rbuf)? } catch { e => fail io_err(e) }
+        if got == 0 {
+            fail BsshError.Proto { msg: "unexpected EOF from peer" }
+        }
+        last_ns = std.perf.now_ns()
+    }
+    .Some(read_encrypted_frame(fd, mut rbuf, mut rx)?)
+}
+
+/// What the client already knows about the server it is dialing.
+@derive(Copy)
+pub struct HostExpect {
+    pub pinned: Option<[u8; 32]>,
+    /// Refuse a server that offers no host key (strict mode).
+    pub require_host_key: bool = false,
+}
+
+pub fn HostExpect.anything() -> HostExpect {
+    HostExpect { pinned: .None }
+}
+
+/// Completed client handshake: directional ciphers plus the server identity it proved (if any).
+pub struct ClientHandshake {
+    pub tx: CipherState,
+    pub rx: CipherState,
+    pub host_key: Option<[u8; 32]>,
+    pub caps: u32,
+}
+
+priv struct ClientHello {
+    ephem_priv: [u8; 32],
+    ephem_pub: [u8; 32],
+    nonce: [u8; 32],
+}
+
+priv fn client_send_hello(fd: std.os.Fd) -> ClientHello needs { std.sys.Net, std.sys.Random } fails { BsshError } {
+    let ephem_priv = random_bytes_32()?
+    let ephem_pub = std.crypto.x25519_public(ephem_priv)
+    let nonce = random_bytes_32()?
+    let body = std.bytes.Bytes.with_capacity(64)
+    body.push_bytes(ephem_pub)
+    body.push_bytes(nonce)
+    write_plain_frame(fd, FT_CLIENT_HELLO, FLAG_WANT_HOST_KEY, 0u32, body)?
+    ClientHello { ephem_priv, ephem_pub, nonce }
+}
+
+/// Checks the server's signed identity against `expect`. Runs before `CLIENT_AUTH` is sent, so a
+/// refused server never sees the client's public key or signature.
+priv fn check_offered_host_key(
+    payload: [u8],
+    transcript: [u8; 32],
+    expect: HostExpect,
+) -> (Option<[u8; 32]>, u32) fails { BsshError } {
+    if payload.len() == CHALLENGE_LEN_V1 {
+        if expect.pinned is .Some(want) {
+            fail BsshError.HostKey {
+                msg: "server offered NO host key but ${key_fingerprint(want)} is pinned for it (possible downgrade / man-in-the-middle attack)"
+            }
+        }
+        if expect.require_host_key {
+            fail BsshError.HostKey { msg: "strict host key checking: server offered no host key (bssh v1 daemon?)" }
+        }
+        return (.None, 0u32)
+    }
+    let caps = std.bytes.load_u32_be(payload, 64)
+    let offered = slice_to_32(payload[68..100])?
+    let sig = slice_to_64(payload[100..164])?
+    if !verify_host_key(offered, transcript, caps, sig) {
+        fail BsshError.HostKey { msg: "server failed to prove its host key ${key_fingerprint(offered)} (possible man-in-the-middle attack)" }
+    }
+    if expect.pinned is .Some(want) && !std.crypto.ed_key_equal(want, offered) {
+        fail BsshError.HostKey {
+            msg: "REMOTE HOST IDENTIFICATION HAS CHANGED! pinned ${key_fingerprint(want)}, server offered ${key_fingerprint(offered)} (possible man-in-the-middle attack)"
+        }
+    }
+    (.Some(offered), caps)
+}
+
+/// Verifies `SERVER_CHALLENGE`, derives session keys, and sends encrypted `CLIENT_AUTH`.
+priv fn client_answer_challenge(
+    fd: std.os.Fd,
+    hello: ClientHello,
+    ph: ParsedHeader,
+    payload: [u8],
+    kp: Ed25519Keypair,
+    expect: HostExpect,
+) -> ClientHandshake needs { std.sys.Net } fails { BsshError } {
+    if ph.frame_type != FT_SERVER_CHALLENGE || ph.stream_id != 0u32 {
+        fail BsshError.Auth { msg: "expected SERVER_CHALLENGE, got frame type ${ph.frame_type}" }
+    }
+    if payload.len() != CHALLENGE_LEN_V1 && payload.len() != CHALLENGE_LEN_HOST_KEY {
+        fail BsshError.Auth { msg: "invalid SERVER_CHALLENGE payload length" }
+    }
+    let s_ephem_pub = slice_to_32(payload[0..32])?
+    let s_challenge = slice_to_32(payload[32..64])?
+    let keys = derive_session_keys(
+        hello.ephem_priv,
+        s_ephem_pub,
+        hello.ephem_pub,
+        hello.nonce,
+        s_ephem_pub,
+        s_challenge,
+    )?
+    let (host_key, caps) = check_offered_host_key(payload, keys.transcript, expect)?
+    let tx = CipherState.new(keys.c2s_key, keys.c2s_iv)
+    let rx = CipherState.new(keys.s2c_key, keys.s2c_iv)
+
+    let sig = sign_auth_challenge(kp, keys.transcript)
+    let auth_body = std.bytes.Bytes.with_capacity(128)
+    auth_body.push_bytes(kp.pubkey)
+    auth_body.push_bytes(s_challenge)
+    auth_body.push_bytes(sig)
+    write_encrypted_frame(fd, mut tx, FT_CLIENT_AUTH, 0u16, 0u32, auth_body)?
+    ClientHandshake { tx, rx, host_key, caps }
+}
+
+priv fn client_check_auth_reply(resp: Frame) fails { BsshError } {
+    if resp.frame_type == FT_AUTH_OK {
+        return
+    }
+    if resp.frame_type == FT_AUTH_ERR {
+        let msg = std.text.from_utf8_lossy(resp.payload)
+        fail BsshError.Auth { msg: "authentication rejected: $msg" }
+    }
+    fail BsshError.Auth { msg: "unexpected auth response frame ${resp.frame_type}" }
+}
+
 /// Deadline-bounded client handshake (`deadline_ns == 0` runs the blocking path).
 /// Returns `.None` if `deadline_ns` expires before the server completes authentication.
 pub fn client_handshake_deadline(
     fd: std.os.Fd,
     mut rbuf: std.bytes.Bytes,
     kp: Ed25519Keypair,
+    expect: HostExpect,
     deadline_ns: u64,
-) -> Option<(CipherState, CipherState)> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { BsshError } {
+) -> Option<ClientHandshake> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { BsshError } {
     if deadline_ns == 0 {
-        return .Some(client_handshake(fd, mut rbuf, kp)?)
+        return .Some(client_handshake(fd, mut rbuf, kp, expect)?)
     }
-    let c_ephem_priv = random_bytes_32()?
-    let c_ephem_pub = std.crypto.x25519_public(c_ephem_priv)
-    let c_nonce = random_bytes_32()?
-
     let poller = try { std.sys.Poll.open()? } catch { e => fail io_err(e) }
     defer { let _ = proto_close_poller_quiet(mut poller) }
     try {
@@ -406,67 +592,23 @@ pub fn client_handshake_deadline(
     }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
 
-    // 1. Send CLIENT_HELLO (64 bytes)
-    let hello = std.bytes.Bytes.with_capacity(64)
-    hello.push_bytes(c_ephem_pub)
-    hello.push_bytes(c_nonce)
-    write_plain_frame(fd, FT_CLIENT_HELLO, 0u16, 0u32, hello)?
-
-    // 2. Receive SERVER_CHALLENGE with deadline
+    let hello = client_send_hello(fd)?
     try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => fail io_err(e) }
     let chal_opt = read_raw_frame_deadline(fd, mut rbuf, deadline_ns, mut poller, mut events)?
     let .Some(chal) = chal_opt else {
         return .None
     }
-    let ph = chal.1
-    let chal_payload = move chal.2
-    if ph.frame_type != FT_SERVER_CHALLENGE || ph.stream_id != 0u32 {
-        let _ = proto_set_nonblocking_quiet(fd, false)
-        fail BsshError.Auth { msg: "expected SERVER_CHALLENGE, got frame type ${ph.frame_type}" }
-    }
-    if chal_payload.len() != 64 {
-        let _ = proto_set_nonblocking_quiet(fd, false)
-        fail BsshError.Auth { msg: "invalid SERVER_CHALLENGE payload length" }
-    }
-    let s_ephem_pub = slice_to_32(chal_payload[0..32])?
-    let s_challenge = slice_to_32(chal_payload[32..64])?
-
-    // 3. Derive directional ChaCha20-Poly1305 session keys & IVs
-    let keys = derive_session_keys(
-        c_ephem_priv,
-        s_ephem_pub,
-        c_ephem_pub,
-        c_nonce,
-        s_ephem_pub,
-        s_challenge,
-    )?
-    let tx = CipherState.new(keys.c2s_key, keys.c2s_iv)
-    let rx = CipherState.new(keys.s2c_key, keys.s2c_iv)
-
-    // 4. Send encrypted CLIENT_AUTH (128 bytes)
-    let sig = sign_auth_challenge(kp, keys.transcript)
-    let auth_body = std.bytes.Bytes.with_capacity(128)
-    auth_body.push_bytes(kp.pubkey)
-    auth_body.push_bytes(s_challenge)
-    auth_body.push_bytes(sig)
     let _ = proto_set_nonblocking_quiet(fd, false)
-    write_encrypted_frame(fd, mut tx, FT_CLIENT_AUTH, 0u16, 0u32, auth_body)?
+    let hs = client_answer_challenge(fd, hello, chal.1, chal.2, kp, expect)?
 
-    // 5. Receive encrypted AUTH_OK or AUTH_ERR with deadline
     try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => fail io_err(e) }
-    let resp_opt = read_encrypted_frame_deadline(fd, mut rbuf, mut rx, deadline_ns, mut poller, mut events)?
+    let resp_opt = read_encrypted_frame_deadline(fd, mut rbuf, mut hs.rx, deadline_ns, mut poller, mut events)?
     let .Some(resp) = resp_opt else {
         return .None
     }
     let _ = proto_set_nonblocking_quiet(fd, false)
-    if resp.frame_type == FT_AUTH_OK {
-        return .Some((tx, rx))
-    }
-    if resp.frame_type == FT_AUTH_ERR {
-        let msg = std.text.from_utf8_lossy(resp.payload)
-        fail BsshError.Auth { msg: "authentication rejected: $msg" }
-    }
-    fail BsshError.Auth { msg: "unexpected auth response frame ${resp.frame_type}" }
+    client_check_auth_reply(resp)?
+    .Some(hs)
 }
 
 pub fn read_raw_frame(fd: std.os.Fd, mut rbuf: std.bytes.Bytes) -> ([u8; 16], ParsedHeader, Vec<u8>) needs { std.sys.Net } fails { BsshError } {
@@ -531,62 +673,19 @@ pub fn read_encrypted_frame(
 }
 
 /// Client side of ephemeral X25519 + HKDF-SHA256 + Ed25519 challenge-response handshake.
+/// The server's host key arrives inside its existing challenge frame: 0 extra round trips.
 pub fn client_handshake(
     fd: std.os.Fd,
     mut rbuf: std.bytes.Bytes,
     kp: Ed25519Keypair,
-) -> (CipherState, CipherState) needs { std.sys.Net, std.sys.Random } fails { BsshError } {
-    let c_ephem_priv = random_bytes_32()?
-    let c_ephem_pub = std.crypto.x25519_public(c_ephem_priv)
-    let c_nonce = random_bytes_32()?
-
-    // 1. Send CLIENT_HELLO (64 bytes: c_ephem_pub || c_nonce)
-    let hello = std.bytes.Bytes.with_capacity(64)
-    hello.push_bytes(c_ephem_pub)
-    hello.push_bytes(c_nonce)
-    write_plain_frame(fd, FT_CLIENT_HELLO, 0u16, 0u32, hello)?
-
-    // 2. Receive SERVER_CHALLENGE (64 bytes: s_ephem_pub || s_challenge)
+    expect: HostExpect,
+) -> ClientHandshake needs { std.sys.Net, std.sys.Random } fails { BsshError } {
+    let hello = client_send_hello(fd)?
     let (_hdr, ph, chal_payload) = read_raw_frame(fd, mut rbuf)?
-    if ph.frame_type != FT_SERVER_CHALLENGE || ph.stream_id != 0u32 {
-        fail BsshError.Auth { msg: "expected SERVER_CHALLENGE, got frame type ${ph.frame_type}" }
-    }
-    if chal_payload.len() != 64 {
-        fail BsshError.Auth { msg: "invalid SERVER_CHALLENGE payload length" }
-    }
-    let s_ephem_pub = slice_to_32(chal_payload[0..32])?
-    let s_challenge = slice_to_32(chal_payload[32..64])?
-
-    // 3. Derive directional ChaCha20-Poly1305 session keys & IVs
-    let keys = derive_session_keys(
-        c_ephem_priv,
-        s_ephem_pub,
-        c_ephem_pub,
-        c_nonce,
-        s_ephem_pub,
-        s_challenge,
-    )?
-    let tx = CipherState.new(keys.c2s_key, keys.c2s_iv)
-    let rx = CipherState.new(keys.s2c_key, keys.s2c_iv)
-
-    // 4. Send encrypted CLIENT_AUTH (128 bytes: pubkey || s_challenge || ed25519_sig)
-    let sig = sign_auth_challenge(kp, keys.transcript)
-    let auth_body = std.bytes.Bytes.with_capacity(128)
-    auth_body.push_bytes(kp.pubkey)
-    auth_body.push_bytes(s_challenge)
-    auth_body.push_bytes(sig)
-    write_encrypted_frame(fd, mut tx, FT_CLIENT_AUTH, 0u16, 0u32, auth_body)?
-
-    // 5. Receive encrypted AUTH_OK or AUTH_ERR
-    let resp = read_encrypted_frame(fd, mut rbuf, mut rx)?
-    if resp.frame_type == FT_AUTH_OK {
-        return (tx, rx)
-    }
-    if resp.frame_type == FT_AUTH_ERR {
-        let msg = std.text.from_utf8_lossy(resp.payload)
-        fail BsshError.Auth { msg: "authentication rejected: $msg" }
-    }
-    fail BsshError.Auth { msg: "unexpected auth response frame ${resp.frame_type}" }
+    let hs = client_answer_challenge(fd, hello, ph, chal_payload, kp, expect)?
+    let resp = read_encrypted_frame(fd, mut rbuf, mut hs.rx)?
+    client_check_auth_reply(resp)?
+    hs
 }
 
 priv fn try_send_auth_err(fd: std.os.Fd, mut tx: CipherState, msg: str) -> bool needs { std.sys.Net } {
@@ -594,16 +693,19 @@ priv fn try_send_auth_err(fd: std.os.Fd, mut tx: CipherState, msg: str) -> bool 
         write_encrypted_frame(fd, mut tx, FT_AUTH_ERR, 0u16, 0u32, msg)?
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
     }
 }
 
 /// Server side of ephemeral X25519 + HKDF-SHA256 + Ed25519 challenge-response handshake.
+/// With a `host_key`, proves it to clients that set `FLAG_WANT_HOST_KEY`; without one (or for v1
+/// clients) the challenge stays byte-identical to v1.
 pub fn server_handshake(
     fd: std.os.Fd,
     mut rbuf: std.bytes.Bytes,
     auth_keys: [AuthorizedKey],
     replay: view Mutex<ReplayCache>,
+    host_key: Option<Ed25519Keypair>,
 ) -> (CipherState, CipherState) needs { std.sys.Net, std.sys.Random } fails { BsshError } {
     // 1. Must receive CLIENT_HELLO first; reject any command/other frame immediately!
     let (_hdr, ph, hello_payload) = read_raw_frame(fd, mut rbuf)?
@@ -622,7 +724,7 @@ pub fn server_handshake(
         fail BsshError.Auth { msg: "replayed client handshake nonce" }
     }
 
-    // 2. Generate ephemeral X25519 keypair + fresh server challenge, send SERVER_CHALLENGE
+    // 2. Generate ephemeral X25519 keypair + fresh server challenge
     let s_ephem_priv = random_bytes_32()?
     let s_ephem_pub = std.crypto.x25519_public(s_ephem_priv)
     let s_challenge = random_bytes_32()?
@@ -631,12 +733,7 @@ pub fn server_handshake(
         fail BsshError.Crypto { msg: "duplicate server challenge" }
     }
 
-    let chal_body = std.bytes.Bytes.with_capacity(64)
-    chal_body.push_bytes(s_ephem_pub)
-    chal_body.push_bytes(s_challenge)
-    write_plain_frame(fd, FT_SERVER_CHALLENGE, 0u16, 0u32, chal_body)?
-
-    // 3. Derive session keys
+    // 3. Derive session keys (needed first: the host key signature covers the transcript)
     let keys = derive_session_keys(
         s_ephem_priv,
         c_ephem_pub,
@@ -645,6 +742,15 @@ pub fn server_handshake(
         s_ephem_pub,
         s_challenge,
     )?
+    let chal_body = std.bytes.Bytes.with_capacity(CHALLENGE_LEN_HOST_KEY)
+    chal_body.push_bytes(s_ephem_pub)
+    chal_body.push_bytes(s_challenge)
+    if (ph.flags & FLAG_WANT_HOST_KEY) != 0u16 && host_key is .Some(hk) {
+        chal_body.push_u32_be(DAEMON_CAPS)
+        chal_body.push_bytes(hk.pubkey)
+        chal_body.push_bytes(sign_host_key(hk, keys.transcript, DAEMON_CAPS))
+    }
+    write_plain_frame(fd, FT_SERVER_CHALLENGE, 0u16, 0u32, chal_body)?
     let rx = CipherState.new(keys.c2s_key, keys.c2s_iv)
     let tx = CipherState.new(keys.s2c_key, keys.s2c_iv)
 

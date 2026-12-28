@@ -68,7 +68,7 @@ priv fn s4_run_daemon_quiet(
         serve_daemon_full(move fd, move wopt, web_token, auth_keys, 0, policy, stop, cnt)?
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
     }
 }
 
@@ -161,7 +161,7 @@ pub fn check_17_fleet_groups_and_live_telemetry(
             if members.len() != 3 {
                 fail BsshError.Proto { msg: "expected 3 hosts in @linux, got ${members.len()}" }
             }
-            let telems = probe_fleet_telemetry(members, key_path)
+            let telems = probe_fleet_telemetry(members, key_path, HostTrust.in_dir(cfg_dir))
             for t in telems {
                 if !t.reachable || t.cpu_cores == 0u32 || t.mem_total_mb == 0 {
                     fail BsshError.Proto { msg: "telemetry probe failed for ${t.name}: ${t.err_msg}" }
@@ -363,7 +363,7 @@ pub fn check_19_per_lane_isolated_workspaces(
     addr_str: str,
     kp: Ed25519Keypair,
     work_root: str,
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
     let src1 = std.path.join(work_root, "lane_src_1")
     let src2 = std.path.join(work_root, "lane_src_2")
     let remote_base = std.path.join(work_root, "lane_remote_base")
@@ -865,7 +865,8 @@ priv fn run_local_echo_server(
 pub fn check_22_encrypted_port_tunnel_roundtrip(
     daemon_addr: str,
     key_path: str,
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    trust: HostTrust,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
     let (echo_fd, echo_port) = bind_loopback_ephemeral()?
     let remote_target = "127.0.0.1:$echo_port"
 
@@ -894,6 +895,7 @@ pub fn check_22_encrypted_port_tunnel_roundtrip(
                         local_addr: "127.0.0.1:0",
                         remote_addr: remote_target.clone(),
                         allow_public: false,
+                        trust: trust.clone(),
                     },
                     tun_stop,
                     ready,
@@ -901,7 +903,7 @@ pub fn check_22_encrypted_port_tunnel_roundtrip(
                 )?
                 true
             } catch {
-                BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+                BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
             }
         }
 
@@ -1010,7 +1012,7 @@ priv fn run_wedged_mock_server(
                     if !hang_in_handshake {
                         let rbuf = std.bytes.Bytes.with_capacity(1024)
                         let hs: Result<(CipherState, CipherState), BsshError> = try {
-                            server_handshake(cfd, mut rbuf, auth_keys, replay)?
+                            server_handshake(cfd, mut rbuf, auth_keys, replay, .None)?
                         }
                         if hs is .Ok(pair) {
                             let rx = pair.1
@@ -1019,7 +1021,7 @@ priv fn run_wedged_mock_server(
                                 let _ = read_encrypted_frame(cfd, mut rbuf, mut rx)?
                                 true
                             } catch {
-                                BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+                                BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
                             }
                         }
                     }

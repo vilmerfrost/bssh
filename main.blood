@@ -110,7 +110,7 @@ priv struct BypassJson {
 }
 
 priv fn usage_text() -> str {
-    "bssh 0.1.0 — Blood speed-of-light remote exec, persistent PTY, mobile PWA bridge, delta sync & MCP\n\n"
+    "bssh ${BSSH_VERSION} — Blood speed-of-light remote exec, persistent PTY, mobile PWA bridge, delta sync & MCP\n\n"
 }
 
 priv fn write_stdout(s: str) needs { std.sys.Stdio } fails { BsshError } {
@@ -127,8 +127,8 @@ priv fn write_help() needs { std.sys.Stdio } fails { BsshError } {
     write_stdout("  bssh up [--port 7722] [--web-port 7780] [--web-host AUTO|IP] [--no-web] [--json]\n")?
     write_stdout("  bssh down [--json]\n")?
     write_stdout("  bssh status [--json]\n")?
-    write_stdout("  bssh shell [ADDR] [--session NAME] [--key PATH] [--shell PATH] [--cwd PATH] [--rows N] [--cols N]\n")?
-    write_stdout("  bssh attach [ADDR|SESSION] [--session NAME] [--key PATH] [--rows N] [--cols N]\n")?
+    write_stdout("  bssh shell [ADDR] [--session NAME] [--key PATH] [--shell PATH] [--cwd PATH] [--rows N] [--cols N] [--no-auto-reconnect]\n")?
+    write_stdout("  bssh attach [ADDR|SESSION] [--session NAME] [--key PATH] [--rows N] [--cols N] [--no-auto-reconnect]\n")?
     write_stdout("  bssh ls [ADDR] [--key PATH] [--json]\n")?
     write_stdout("  bssh kill [ADDR|SESSION] [--session NAME] [--key PATH] [--json]\n")?
     write_stdout("  bssh qr [--url URL] [--web-addr IP:PORT] [--token PATH] [--json]\n")?
@@ -147,7 +147,12 @@ priv fn write_help() needs { std.sys.Stdio } fails { BsshError } {
     write_stdout("  bssh port <ADDR> --local 127.0.0.1:LPORT --remote 127.0.0.1:RPORT [--key PATH] [--allow-public]\n")?
     write_stdout("  bssh clip get|set [ADDR] [--text STR] [--key PATH] [--json]\n")?
     write_stdout("  bssh ping [ADDR] [--key PATH] [--count N] [--mux-sock PATH] [--json]\n")?
-    write_stdout("  bssh sync LOCAL_DIR ADDR:REMOTE_DIR [--workspace-lane LANE] [--key PATH] [--delete] [--dry-run] [--json]\n")?
+    write_stdout("  bssh sync LOCAL_DIR HOST:REMOTE_DIR [--workspace-lane LANE] [--key PATH] [--delete] [--dry-run] [--json]\n")?
+    write_stdout("  bssh offload HOST | --group NAME --auto-pick [--os linux|macos] [--arch x86_64|arm64] [--dir DIR] [--lane NAME] [--pull REMOTE_REL[:LOCAL]]... [--timeout DURATION] [--raw] [--need-ram-mb N] [--key PATH] [--json] (--cmd 'SCRIPT' | -- CMD [ARGS...])\n")?
+    write_stdout("  bssh cp SRC DST [--key PATH] [--json]   (one side is HOST:PATH; SHA-256 verified, keeps the exec bit, refuses secrets)\n")?
+    write_stdout("  bssh pull HOST:REMOTE_PATH [LOCAL_PATH] [--key PATH] [--json]\n")?
+    write_stdout("  bssh upgrade HOST|@GROUP --bin PATH [--dry-run] [--force] [--restart-busy] [--key PATH] [--json]\n")?
+    write_stdout("  bssh known-hosts list | remove HOST [--json]\n")?
     write_stdout("  bssh hosts [--ssh-config PATH] [--alias NAME] [--json]\n")?
     write_stdout("  bssh fleet [--ssh-config PATH] [--json]\n")?
     write_stdout("  bssh doctor [--json]\n")?
@@ -157,7 +162,11 @@ priv fn write_help() needs { std.sys.Stdio } fails { BsshError } {
     write_stdout("  bssh keygen --out PATH [--comment TEXT] [--json]\n")?
     write_stdout("  bssh daemon --listen 127.0.0.1:PORT --authorized-keys PATH [--web-listen IP:PORT] [--web-token PATH | --web-token-env VAR] [--host-name NAME] [--max-jobs N] [--allow-sudo] [--config-dir DIR] [--pid-file PATH] [--state-file PATH] [--idle-timeout-s N] [--allow-public]\n")?
     write_stdout("  bssh mux --addr ADDR --key PATH --sock PATH [--idle-timeout-s N]\n")?
-    write_stdout("  bssh torture-check [--all] [--json]\n")?
+    write_stdout("  bssh torture-check [--all] [--json]\n\n")?
+    write_stdout("Connection flags for every command (before any --):\n")?
+    write_stdout("  --strict-host-key       refuse hosts without a pinned key (BSSH_STRICT_HOST_KEY=1); default: pin on first use\n")?
+    write_stdout("  --accept-new-host-key   replace the pinned key of this host once (BSSH_ACCEPT_NEW_HOST_KEY=1)\n")?
+    write_stdout("  --via-ssh USER@HOST     reach one host's daemon through an ssh tunnel (BSSH_VIA_SSH; per host: tunnel_ssh in fleet.toml)\n")?
 }
 
 priv fn need_val(args: [str], mut i: u64, flag: str) -> str fails { BsshError } {
@@ -207,7 +216,7 @@ priv fn resolve_cli_endpoint(
 
 // --- Slice 3 Everyday Commands: up, down, status, qr, completion, service, doctor, fleet ---
 
-priv fn cmd_up(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, PtyShim } fails { BsshError } {
+priv fn cmd_up(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, PtyShim } fails { BsshError } {
     let port = DEFAULT_DAEMON_PORT
     let web_port = DEFAULT_WEB_PORT
     let web_host = "AUTO"
@@ -282,7 +291,7 @@ priv fn cmd_down(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Std
     if r.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, PtyShim } fails { BsshError } {
+priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, PtyShim } fails { BsshError } {
     let as_json = false
     let i: u64 = 1
     while i < args.len() {
@@ -412,7 +421,7 @@ priv fn cmd_service(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     0u8
 }
 
-priv fn cmd_doctor(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, PtyShim } fails { BsshError } {
+priv fn cmd_doctor(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, PtyShim } fails { BsshError } {
     let as_json = false
     let i: u64 = 1
     while i < args.len() {
@@ -437,7 +446,7 @@ priv fn cmd_doctor(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.
     if rep.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_fleet(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+priv fn cmd_fleet(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
     let ssh_config = ""
     let as_json = false
     let i: u64 = 1
@@ -658,7 +667,7 @@ priv fn cmd_hub(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
     0u8
 }
 
-priv fn cmd_pick_host(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+priv fn cmd_pick_host(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
     let group = ""
     let need_ram_mb: u64 = 0
     let key_override = ""
@@ -690,7 +699,7 @@ priv fn cmd_pick_host(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.s
     if res.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_jobs(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { BsshError } {
+priv fn cmd_jobs(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { BsshError } {
     let raw_addr = ""
     let raw_key = ""
     let as_json = false
@@ -723,7 +732,7 @@ priv fn cmd_jobs(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Ra
     0u8
 }
 
-priv fn cmd_job_logs(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { BsshError } {
+priv fn cmd_job_logs(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { BsshError } {
     let job_id = ""
     let raw_addr = ""
     let raw_key = ""
@@ -765,7 +774,7 @@ priv fn cmd_job_logs(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sy
     if rep.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_cancel(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { BsshError } {
+priv fn cmd_cancel(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { BsshError } {
     let job_id = ""
     let raw_addr = ""
     let raw_key = ""
@@ -805,7 +814,7 @@ priv fn cmd_cancel(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.
     if rep.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_sudo(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { BsshError } {
+priv fn cmd_sudo(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { BsshError } {
     let raw_addr = ""
     let raw_key = ""
     let role = std.sys.Env.var("BSSH_ROLE") ?? "root"
@@ -882,7 +891,7 @@ priv fn cmd_sudo(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Ra
     rep.exit_code
 }
 
-priv fn cmd_update(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+priv fn cmd_update(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
     let group_spec = ""
     let dry_run = false
     let key_override = ""
@@ -910,7 +919,7 @@ priv fn cmd_update(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.
     print_group_exec_report(rep, as_json)?
 }
 
-priv fn cmd_port(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+priv fn cmd_port(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
     let raw_addr = ""
     let raw_key = ""
     let local_addr = ""
@@ -950,6 +959,7 @@ priv fn cmd_port(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
             local_addr,
             remote_addr,
             allow_public,
+            trust: HostTrust.from_env(""),
         },
         stop_flag,
         ready,
@@ -958,7 +968,7 @@ priv fn cmd_port(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
     0u8
 }
 
-priv fn cmd_clip(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { BsshError } {
+priv fn cmd_clip(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { BsshError } {
     let action = ""
     let raw_addr = ""
     let raw_key = ""
@@ -1022,7 +1032,7 @@ priv fn cmd_clip(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Ra
     fail BsshError.Config { msg: "unknown clip action: $action (expected get or set)" }
 }
 
-priv fn cmd_mux(args: [str]) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+priv fn cmd_mux(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
     let addr = ""
     let key_path = ""
     let sock_path = ""
@@ -1048,7 +1058,7 @@ priv fn cmd_mux(args: [str]) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Po
         fail BsshError.Config { msg: "mux requires --addr, --key, and --sock" }
     }
     let stop_flag = Atomic.new(false)
-    run_mux_agent(addr, key_path, sock_path, idle_timeout_s, stop_flag)?
+    run_mux_agent(addr, key_path, sock_path, idle_timeout_s, HostTrust.from_env(""), stop_flag)?
     0u8
 }
 
@@ -1246,7 +1256,7 @@ priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
     }
 }
 
-priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
     let raw_addr = ""
     let raw_key = ""
     let sync_spec = ""
@@ -1460,7 +1470,7 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
     }
 }
 
-priv fn cmd_shell_or_attach(args: [str], attach_only: bool) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn cmd_shell_or_attach(args: [str], attach_only: bool) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, PtyShim } fails { BsshError } {
     let raw_pos = ""
     let raw_key = ""
     let session = ""
@@ -1468,6 +1478,8 @@ priv fn cmd_shell_or_attach(args: [str], attach_only: bool) -> u8 needs { std.sy
     let cwd = ""
     let rows: u16 = 0u16
     let cols: u16 = 0u16
+    // Scripts that pipe into `bssh shell` get a clear failure instead of an endless retry.
+    let auto_reconnect = std.sys.Stdio.is_tty(0)
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
@@ -1475,6 +1487,10 @@ priv fn cmd_shell_or_attach(args: [str], attach_only: bool) -> u8 needs { std.sy
             raw_key = need_val(args, mut i, "--key")?
         } else if a == "--session" {
             session = need_val(args, mut i, "--session")?
+        } else if a == "--auto-reconnect" {
+            auto_reconnect = true
+        } else if a == "--no-auto-reconnect" {
+            auto_reconnect = false
         } else if a == "--shell" {
             shell = need_val(args, mut i, "--shell")?
         } else if a == "--cwd" {
@@ -1516,7 +1532,17 @@ priv fn cmd_shell_or_attach(args: [str], attach_only: bool) -> u8 needs { std.sy
     let eff_session = if session.is_empty() { "main" } else { session }
 
     let res: Result<u8, BsshError> = try {
-        run_pty_interactive(resolved.addr, resolved.key_path, eff_session, attach_only, shell, cwd, rows, cols)?
+        run_pty_interactive(ShellOptions {
+            addr: resolved.addr.clone(),
+            key_path: resolved.key_path.clone(),
+            session: eff_session.clone(),
+            attach_only,
+            shell,
+            cwd,
+            rows,
+            cols,
+            auto_reconnect,
+        })?
     }
     match res {
         .Err(BsshError.Bypassed { reason }) => {
@@ -1541,7 +1567,7 @@ priv fn cmd_shell_or_attach(args: [str], attach_only: bool) -> u8 needs { std.sy
     }
 }
 
-priv fn cmd_ls(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { BsshError } {
+priv fn cmd_ls(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { BsshError } {
     let raw_addr = ""
     let raw_key = ""
     let as_json = false
@@ -1594,7 +1620,7 @@ priv fn cmd_ls(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Rand
     }
 }
 
-priv fn cmd_kill(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { BsshError } {
+priv fn cmd_kill(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { BsshError } {
     let raw_pos = ""
     let raw_key = ""
     let session = ""
@@ -1751,7 +1777,7 @@ priv fn cmd_mcp(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
     0u8
 }
 
-priv fn cmd_ping(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+priv fn cmd_ping(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
     let raw_addr = ""
     let raw_key = ""
     let mux_sock = ""
@@ -1817,7 +1843,7 @@ priv fn cmd_ping(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Un
     }
 }
 
-priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
     let local_dir = ""
     let target_spec = ""
     let key_path = ""
@@ -1851,16 +1877,18 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Ra
         }
         i = i + 1
     }
-    if key_path.is_empty() {
-        key_path = resolve_bssh_paths().key_path
-    }
     if local_dir.is_empty() || target_spec.is_empty() {
-        fail BsshError.Config { msg: "sync requires LOCAL_DIR ADDR:REMOTE_DIR [--key PATH]" }
+        fail BsshError.Config { msg: "sync requires LOCAL_DIR HOST:REMOTE_DIR [--key PATH]" }
     }
+    let spec = parse_copy_spec(target_spec)?
+    if spec.host.is_empty() {
+        fail BsshError.Config { msg: "invalid sync target (expected HOST:/remote/dir): $target_spec" }
+    }
+    let resolved = resolve_cli_endpoint(spec.host, key_path, "")?
 
     let res: Result<(SyncReport, str), BsshError> = try {
         run_sync_command_lane(
-            SyncLaneRequest { local_dir, target_spec, key_path, workspace_lane },
+            SyncLaneRequest { local_dir, addr: resolved.addr, remote_dir: spec.path, key_path: resolved.key_path, workspace_lane },
             SyncOptions { delete_extra: delete_flag, dry_run },
         )?
     }
@@ -1954,7 +1982,13 @@ priv fn cmd_host_shorthand(
         if fallback_ssh {
             fail BsshError.Config { msg: "host '${resolved.alias}' has no bssh daemon configured (pass `-- CMD` for ssh fallback or add addr in hosts.toml)" }
         }
-        return run_pty_interactive(resolved.addr, resolved.key_path, session, false, "", cwd, 0u16, 0u16)?
+        return run_pty_interactive(ShellOptions {
+            addr: resolved.addr.clone(),
+            key_path: resolved.key_path.clone(),
+            session,
+            cwd,
+            auto_reconnect: std.sys.Stdio.is_tty(0),
+        })?
     }
 
     // Try bssh daemon first (with persistent local mux socket reuse) unless SSH fallback requested
@@ -1994,6 +2028,10 @@ priv fn cmd_host_shorthand(
                 std.sys.Stdio.eprintln("bssh: bypassed ($reason)")
             }
             return 78u8
+        }
+        // An untrusted daemon must stop here, not fall through to another transport.
+        if exec_res is .Err(BsshError.HostKey { msg }) {
+            fail BsshError.HostKey { msg: msg.clone() }
         }
         if resolved.alias == "local" {
             match exec_res {
@@ -2071,104 +2109,119 @@ priv fn cmd_torture(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys
     if rep.ok { 0u8 } else { 1u8 }
 }
 
+priv fn dispatch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    if args.is_empty() {
+        write_help()?
+        return 0u8
+    }
+    let sub = args[0]
+    if sub == "--help" || sub == "-h" || sub == "help" {
+        write_help()?
+        0u8
+    } else if sub == "version" || sub == "--version" || sub == "-V" {
+        write_stdout("bssh ${BSSH_VERSION}\n")?
+        0u8
+    } else if sub == "up" {
+        cmd_up(args)?
+    } else if sub == "down" {
+        cmd_down(args)?
+    } else if sub == "status" {
+        cmd_status(args)?
+    } else if sub == "qr" {
+        cmd_qr(args)?
+    } else if sub == "completion" {
+        cmd_completion(args)?
+    } else if sub == "service" {
+        cmd_service(args)?
+    } else if sub == "doctor" {
+        cmd_doctor(args)?
+    } else if sub == "fleet" {
+        cmd_fleet(args)?
+    } else if sub == "hub" {
+        cmd_hub(args)?
+    } else if sub == "pick-host" {
+        cmd_pick_host(args)?
+    } else if sub == "jobs" {
+        cmd_jobs(args)?
+    } else if sub == "job-logs" {
+        cmd_job_logs(args)?
+    } else if sub == "cancel" {
+        cmd_cancel(args)?
+    } else if sub == "sudo" {
+        cmd_sudo(args)?
+    } else if sub == "update" {
+        cmd_update(args)?
+    } else if sub == "port" {
+        cmd_port(args)?
+    } else if sub == "clip" {
+        cmd_clip(args)?
+    } else if sub == "keygen" {
+        cmd_keygen(args)?
+    } else if sub == "daemon" {
+        cmd_daemon(args)?
+    } else if sub == "mux" {
+        cmd_mux(args)?
+    } else if sub == "exec" {
+        cmd_exec(args)?
+    } else if sub == "run" {
+        cmd_run(args)?
+    } else if sub == "shell" {
+        cmd_shell_or_attach(args, false)?
+    } else if sub == "attach" {
+        cmd_shell_or_attach(args, true)?
+    } else if sub == "ls" {
+        cmd_ls(args)?
+    } else if sub == "kill" {
+        cmd_kill(args)?
+    } else if sub == "ping" {
+        cmd_ping(args)?
+    } else if sub == "sync" {
+        cmd_sync(args)?
+    } else if sub == "cp" {
+        cmd_copy(args, false)?
+    } else if sub == "pull" {
+        cmd_copy(args, true)?
+    } else if sub == "offload" {
+        cmd_offload(args)?
+    } else if sub == "upgrade" {
+        cmd_upgrade(args)?
+    } else if sub == "known-hosts" {
+        cmd_known_hosts(args)?
+    } else if sub == "hosts" {
+        cmd_hosts(args)?
+    } else if sub == "mcp" {
+        cmd_mcp(args)?
+    } else if sub == "torture-check" {
+        cmd_torture(args)?
+    } else {
+        // Check if `sub` is a configured host alias (drop-in ssh shorthand)
+        let paths = resolve_bssh_paths()
+        let probe = resolve_target_host(paths, sub, "", "")
+        if probe.matched {
+            cmd_host_shorthand(probe, args)?
+        } else {
+            // Smart "Did you mean?" across subcommands AND configured host aliases!
+            let sub_sug = suggest_subcommand(sub)
+            let host_sug: Option<str> = if !probe.suggestion.is_empty() { .Some(probe.suggestion) } else { .None }
+            let suggestion = match sub_sug {
+                .Some(s) => " Did you mean: bssh $s?",
+                .None => match host_sug {
+                    .Some(h) => " Did you mean: bssh $h?",
+                    .None => "",
+                },
+            }
+            fail BsshError.Config { msg: "unknown subcommand: $sub.$suggestion (run bssh --help)" }
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
         std.sys.Process.ignore_sigpipe()
-        let args = std.os.args()
         let res: Result<u8, BsshError> = try {
-            if args.is_empty() {
-                write_help()?
-                0u8
-            } else {
-                let sub = args[0]
-                if sub == "--help" || sub == "-h" || sub == "help" {
-                    write_help()?
-                    0u8
-                } else if sub == "version" || sub == "--version" || sub == "-V" {
-                    write_stdout("bssh 0.1.0\n")?
-                    0u8
-                } else if sub == "up" {
-                    cmd_up(args)?
-                } else if sub == "down" {
-                    cmd_down(args)?
-                } else if sub == "status" {
-                    cmd_status(args)?
-                } else if sub == "qr" {
-                    cmd_qr(args)?
-                } else if sub == "completion" {
-                    cmd_completion(args)?
-                } else if sub == "service" {
-                    cmd_service(args)?
-                } else if sub == "doctor" {
-                    cmd_doctor(args)?
-                } else if sub == "fleet" {
-                    cmd_fleet(args)?
-                } else if sub == "hub" {
-                    cmd_hub(args)?
-                } else if sub == "pick-host" {
-                    cmd_pick_host(args)?
-                } else if sub == "jobs" {
-                    cmd_jobs(args)?
-                } else if sub == "job-logs" {
-                    cmd_job_logs(args)?
-                } else if sub == "cancel" {
-                    cmd_cancel(args)?
-                } else if sub == "sudo" {
-                    cmd_sudo(args)?
-                } else if sub == "update" {
-                    cmd_update(args)?
-                } else if sub == "port" {
-                    cmd_port(args)?
-                } else if sub == "clip" {
-                    cmd_clip(args)?
-                } else if sub == "keygen" {
-                    cmd_keygen(args)?
-                } else if sub == "daemon" {
-                    cmd_daemon(args)?
-                } else if sub == "mux" {
-                    cmd_mux(args)?
-                } else if sub == "exec" {
-                    cmd_exec(args)?
-                } else if sub == "run" {
-                    cmd_run(args)?
-                } else if sub == "shell" {
-                    cmd_shell_or_attach(args, false)?
-                } else if sub == "attach" {
-                    cmd_shell_or_attach(args, true)?
-                } else if sub == "ls" {
-                    cmd_ls(args)?
-                } else if sub == "kill" {
-                    cmd_kill(args)?
-                } else if sub == "ping" {
-                    cmd_ping(args)?
-                } else if sub == "sync" {
-                    cmd_sync(args)?
-                } else if sub == "hosts" {
-                    cmd_hosts(args)?
-                } else if sub == "mcp" {
-                    cmd_mcp(args)?
-                } else if sub == "torture-check" {
-                    cmd_torture(args)?
-                } else {
-                    // Check if `sub` is a configured host alias (drop-in ssh shorthand)
-                    let paths = resolve_bssh_paths()
-                    let probe = resolve_target_host(paths, sub, "", "")
-                    if probe.matched {
-                        cmd_host_shorthand(probe, args)?
-                    } else {
-                        // Smart "Did you mean?" across subcommands AND configured host aliases!
-                        let sub_sug = suggest_subcommand(sub)
-                        let host_sug: Option<str> = if !probe.suggestion.is_empty() { .Some(probe.suggestion) } else { .None }
-                        let suggestion = match sub_sug {
-                            .Some(s) => " Did you mean: bssh $s?",
-                            .None => match host_sug {
-                                .Some(h) => " Did you mean: bssh $h?",
-                                .None => "",
-                            },
-                        }
-                        fail BsshError.Config { msg: "unknown subcommand: $sub.$suggestion (run bssh --help)" }
-                    }
-                }
+            let (flags, args) = split_trust_flags(std.os.args())?
+            provide { TrustFlagEnv(flags) } {
+                dispatch(args)?
             }
         }
         match res {
@@ -2178,7 +2231,7 @@ pub fn main() -> u8 {
                 2u8
             }
             .Err(e) => {
-                std.sys.Stdio.eprintln("bssh: error: $e")
+                std.sys.Stdio.eprintln("bssh: error: ${error_text(e)}")
                 1u8
             }
         }

@@ -1,0 +1,492 @@
+namespace bssh
+
+// --- `bssh offload`: Run Any Command on Another Machine From This Directory ---
+//
+// One call syncs the working tree (sources only, never this OS's build output) into a persistent
+// workspace on the target, runs the command there, and brings artifacts back verified. Files the
+// remote build creates stay in the workspace, so the next run starts with warm caches.
+
+pub struct OffloadOptions {
+    pub dir: str = ".",
+    pub lane: str = "main",
+    /// Shell script (`--cmd`); wins over `argv`.
+    pub cmd: str = "",
+    pub argv: Vec<str> = Vec.new(),
+    /// `remote_rel[:local]`
+    pub pulls: Vec<str> = Vec.new(),
+    /// Limit for the whole call: connect, sync, command and pulls (`0` = none).
+    pub timeout_ms: u64 = 0,
+    pub filter: bool = true,
+    /// Required platform (`--os` / `--arch`).
+    pub platform: Platform = Platform {},
+    /// Remote directory holding all workspaces (empty = `~/.bssh/offload`).
+    pub remote_root: str = "",
+}
+
+@derive(std.Json)
+pub struct PulledArtifact {
+    pub remote: str,
+    pub local: str,
+    pub bytes: u64,
+    pub sha256: str,
+    pub verified: bool,
+    pub error: str,
+}
+
+@derive(std.Json)
+pub struct OffloadReport {
+    pub ok: bool,
+    pub host: str,
+    pub os: str,
+    pub arch: str,
+    pub lane: str,
+    pub workspace_dir: str,
+    /// Files in the synced tree / files that had to be sent / wire bytes for them.
+    pub sync_files: u64,
+    pub sync_sent: u64,
+    pub sync_bytes: u64,
+    pub ignored: u64,
+    pub secret_fenced: u64,
+    pub sync_ms: u64,
+    pub exec_ms: u64,
+    pub total_ms: u64,
+    pub exit_code: u8,
+    pub timed_out: bool,
+    pub filtered: bool,
+    pub raw_log_path: str,
+    pub pulled_artifacts: Vec<PulledArtifact>,
+    pub stdout: str,
+    pub stderr: str,
+    pub error: str,
+}
+
+/// Build output and caches that belong to one machine. A `.gitignore` rule such as `!lib/x.so`
+/// still re-includes a file; secrets stay fenced no matter what.
+pub fn offload_default_ignores() -> str {
+    "/.git/\n.venv/\nvenv/\nnode_modules/\ntarget/\n__pycache__/\n.pytest_cache/\n.mypy_cache/\n.ruff_cache/\n.btest/\n*.pyc\n*.o\n*.dylib\n*.so\n*.so.*\n*.dll\n*.exe\n.DS_Store\n.env\n.env.*\n*.pem\n*.key\n"
+}
+
+/// Scans a project the way `bssh offload` sends it.
+pub fn scan_for_offload(dir: str) -> LocalScanResult needs { std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    let rules = parse_gitignore(offload_default_ignores())
+    for r in load_gitignore(dir, "") {
+        rules.push(r.clone())
+    }
+    scan_with_rules(dir, rules, true)?
+}
+
+/// Splits `--pull remote_rel[:local]`. The remote side must stay inside the workspace; the local
+/// side defaults to the same relative path below the project directory.
+pub fn parse_pull_spec(spec: str, dir: str) -> (str, str) fails { BsshError } {
+    let cut_res: Result<u64, std.NotFound> = try { spec.find(":")? }
+    let (raw, local) = match cut_res {
+        .Ok(i) => (spec[0..i].clone(), spec[(i + 1)..spec.len()].clone()),
+        .Err(_) => (spec.clone(), ""),
+    }
+    let remote = if raw.starts_with("./") { raw[2..raw.len()].clone() } else { raw }
+    validate_rel_path(remote)?
+    (remote, if local.is_empty() { std.path.join(dir, remote) } else { local })
+}
+
+/// Maps `uname` output to the names used by `--os` / `--arch`.
+pub fn normalize_platform(os: str, arch: str) -> (str, str) {
+    let o = ascii_lower(os.trim())
+    let a = ascii_lower(arch.trim())
+    (
+        if o == "darwin" { "macos" } else { o },
+        if a == "aarch64" { "arm64" } else if a == "amd64" { "x86_64" } else { a },
+    )
+}
+
+/// Stable workspace name: readable project name plus a hash of its absolute path and this
+/// client's key, so two checkouts or two laptops never share a workspace.
+priv fn offload_project_id(abs_dir: str, kp: Ed25519Keypair) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(kp.pubkey)
+    h.update(abs_dir)
+    let b = std.bytes.Bytes.with_capacity(48)
+    let name = basename_of(abs_dir)
+    for i in 0..std.num.min(name.len(), 32u64) {
+        let c = name.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 95u8
+        b.push_byte(if ok { c } else { 95u8 })
+    }
+    "${std.text.from_utf8_lossy(b)}-${std.enc.hex_32(h.finish())[0..12]}"
+}
+
+/// Daemons started by launchd or systemd have a minimal PATH; add the usual tool directories.
+const OFFLOAD_PATH: str = "export PATH=\"$$HOME/.local/bin:$$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$$PATH\"; "
+
+priv fn offload_argv(opts: OffloadOptions) -> Vec<str> {
+    if !opts.cmd.is_empty() {
+        return ["/bin/sh", "-c", "${OFFLOAD_PATH}${opts.cmd}"]
+    }
+    let out: Vec<str> = ["/bin/sh", "-c", "${OFFLOAD_PATH}exec \"$$@\"", "bssh-offload"]
+    for a in opts.argv {
+        out.push(a.clone())
+    }
+    out
+}
+
+// --- Workspace Mirror ---
+
+/// Splits the NUL-separated path list kept beside each lane.
+priv fn parse_path_list(data: [u8]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let start: u64 = 0
+    for i in 0..data.len() {
+        if data[i] == 0u8 {
+            if i > start {
+                out.insert(std.text.from_utf8_lossy(data[start..i]))
+            }
+            start = i + 1
+        }
+    }
+    out
+}
+
+priv fn encode_path_list(paths: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(paths.len() * 32)
+    for p in paths {
+        b.push_str(p)
+        b.push_byte(0u8)
+    }
+    b.into_vec()
+}
+
+priv struct Workspace {
+    os: str,
+    arch: str,
+    /// Holds the lane directory and, beside it, the list of files earlier syncs put there.
+    root: str,
+    lane_dir: str,
+    synced: Set<str>,
+}
+
+pub fn ClientConn.remote_script(mut c: ClientConn, script: str, args: [str]) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, PtyShim } fails { BsshError } {
+    c.check_deadline()?
+    let argv: Vec<str> = ["/bin/sh", "-c", script.clone(), "bssh"]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let limit = if c.deadline_ns == 0 { std.perf.now_ns() + FILE_SILENCE_MS * 1_000_000u64 } else { c.deadline_ns }
+    let r = c.exec_direct_capture_deadline(ExecReq { cwd: "", timeout_ms: 0, argv }, limit)?
+    if r.exit_code != 0u8 || r.timed_out {
+        let why = std.text.from_utf8_lossy(r.stderr).trim()
+        fail BsshError.Sync { msg: if why.is_empty() { "remote step failed (exit ${r.exit_code}) ${r.err_msg}" } else { why } }
+    }
+    r.stdout
+}
+
+priv fn ClientConn.open_workspace(mut c: ClientConn, remote_root: str, project: str, lane: str) -> Workspace needs { std.sys.Net, std.sys.Poll, PtyShim } fails { BsshError } {
+    let out = c.remote_script(
+        "set -e; umask 077; d=\"$${3:-$$HOME/.bssh/offload}/$$1\"; mkdir -p \"$$d/$$2\"; cd \"$$d\"; uname -s; uname -m; pwd -P; if [ -f \"$$2.files\" ]; then cat \"$$2.files\"; fi",
+        [project.clone(), lane.clone(), remote_root.clone()],
+    )?
+    let lines: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < out.len() && lines.len() < 3 {
+        if out[i] == 10u8 {
+            lines.push(std.text.from_utf8_lossy(out[start..i]))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if lines.len() < 3 {
+        fail BsshError.Proto { msg: "unexpected workspace reply" }
+    }
+    let (os, arch) = normalize_platform(lines[0], lines[1])
+    Workspace {
+        os,
+        arch,
+        root: lines[2].clone(),
+        lane_dir: std.path.join(lines[2], lane),
+        synced: parse_path_list(out[start..out.len()]),
+    }
+}
+
+/// Directories that lose their last synced file when `stale` goes away, deepest first.
+priv fn emptied_dirs(stale: [str], current: Set<str>) -> Vec<str> {
+    let live: Set<str> = Set.new()
+    for p in current.items_view() {
+        for i in 0..p.len() {
+            if p.byte(i) == 47u8 {
+                live.insert(p[0..i].clone())
+            }
+        }
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = Vec.new()
+    for p in stale {
+        for i in 0..p.len() {
+            if p.byte(i) == 47u8 && !live.contains(p[0..i]) && !seen.contains(p[0..i]) {
+                seen.insert(p[0..i].clone())
+                out.push(p[0..i].clone())
+            }
+        }
+    }
+    out.sort_by { a, b => b.len().cmp(a.len()) }
+    out
+}
+
+/// Makes the lane hold exactly the scanned files, while leaving everything the remote side created
+/// (caches, build output) alone. The file list is widened before and narrowed after the change,
+/// so an interrupted run never forgets a file it put there.
+priv fn ClientConn.mirror_into_workspace(
+    mut c: ClientConn,
+    ws: Workspace,
+    lane: str,
+    dir: str,
+    move scan: LocalScanResult,
+) -> SyncReport needs { std.sys.Net, std.sys.Poll, std.sys.Fs, PtyShim } fails { BsshError } {
+    let current: Set<str> = Set.new()
+    let now_list: Vec<str> = Vec.with_capacity(scan.entries.len())
+    let added = false
+    for e in scan.entries {
+        current.insert(e.rel_path.clone())
+        now_list.push(e.rel_path.clone())
+        added = added || !ws.synced.contains(e.rel_path)
+    }
+    let stale: Vec<str> = Vec.new()
+    for p in ws.synced.items_view() {
+        if !current.contains(p) {
+            // The list came from the remote side: never let it name a path outside the lane.
+            validate_rel_path(p)?
+            stale.push(p.clone())
+        }
+    }
+    let list_name = "${lane}.files"
+    if added {
+        let union = now_list.clone()
+        for p in stale {
+            union.push(p.clone())
+        }
+        c.write_workspace_lists(ws.root, [SyncFileBlob { rel_path: list_name.clone(), is_exec: false, data: encode_path_list(union) }])?
+    }
+    if !stale.is_empty() {
+        let dirs = emptied_dirs(stale, current)
+        c.write_workspace_lists(
+            ws.root,
+            [
+                SyncFileBlob { rel_path: "${lane}.stale", is_exec: false, data: encode_path_list(stale) },
+                SyncFileBlob { rel_path: "${lane}.stale-dirs", is_exec: false, data: encode_path_list(dirs) },
+            ],
+        )?
+        let _ = c.remote_script(
+            "cd \"$$1/$$2\" || exit 1; xargs -0 rm -f -- < \"../$$2.stale\" || exit 1; [ ! -s \"../$$2.stale-dirs\" ] || xargs -0 rmdir -- < \"../$$2.stale-dirs\" 2>/dev/null; rm -f \"../$$2.stale\" \"../$$2.stale-dirs\"",
+            [ws.root.clone(), lane.clone()],
+        )?
+    }
+    let rep = c.sync_scanned(dir, move scan, ws.lane_dir, SyncOptions {})?
+    if !stale.is_empty() {
+        c.write_workspace_lists(ws.root, [SyncFileBlob { rel_path: list_name, is_exec: false, data: encode_path_list(now_list) }])?
+    }
+    rep
+}
+
+priv fn ClientConn.write_workspace_lists(mut c: ClientConn, root: str, move files: Vec<SyncFileBlob>) needs { std.sys.Net, PtyShim } fails { BsshError } {
+    let _ = c.send_sync_bundle(root, move files)?
+}
+
+// --- The Call ---
+
+priv fn empty_offload_report(host: str, opts: OffloadOptions) -> OffloadReport {
+    OffloadReport {
+        ok: false,
+        host: host.clone(),
+        os: "",
+        arch: "",
+        lane: opts.lane.clone(),
+        workspace_dir: "",
+        sync_files: 0,
+        sync_sent: 0,
+        sync_bytes: 0,
+        ignored: 0,
+        secret_fenced: 0,
+        sync_ms: 0,
+        exec_ms: 0,
+        total_ms: 0,
+        exit_code: 1u8,
+        timed_out: false,
+        filtered: opts.filter,
+        raw_log_path: "",
+        pulled_artifacts: Vec.new(),
+        stdout: "",
+        stderr: "",
+        error: "",
+    }
+}
+
+priv fn ClientConn.offload_steps(
+    mut c: ClientConn,
+    kp: Ed25519Keypair,
+    opts: OffloadOptions,
+    stream_to_stdio: bool,
+    mut rep: OffloadReport,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let abs_dir = try { std.sys.Fs.resolve(opts.dir)? } catch { e => fail io_err(e) }
+    let pulls: Vec<(str, str)> = Vec.with_capacity(opts.pulls.len())
+    for p in opts.pulls {
+        pulls.push(parse_pull_spec(p, opts.dir)?)
+    }
+    if !pulls.is_empty() {
+        c.require_file_transfer()?
+    }
+
+    let t_sync = std.perf.now_ns()
+    let ws = c.open_workspace(opts.remote_root, offload_project_id(abs_dir, kp), opts.lane)?
+    rep.os = ws.os.clone()
+    rep.arch = ws.arch.clone()
+    rep.workspace_dir = ws.lane_dir.clone()
+    if platform_mismatch(Platform { os: ws.os.clone(), arch: ws.arch.clone() }, opts.platform) is .Some(why) {
+        fail BsshError.Config { msg: "${rep.host}: $why" }
+    }
+    let scan = scan_for_offload(abs_dir)?
+    rep.ignored = scan.ignored
+    let srep = c.mirror_into_workspace(ws, opts.lane, abs_dir, move scan)?
+    rep.sync_files = srep.files_scanned
+    rep.sync_sent = srep.files_transferred
+    rep.sync_bytes = srep.bytes_transferred
+    rep.secret_fenced = srep.secret_fenced
+    rep.sync_ms = (std.perf.now_ns() - t_sync) / 1_000_000u64
+
+    // The daemon kills the whole process group when the time left runs out; the client waits
+    // slightly longer for that verdict before it gives up on its own.
+    c.check_deadline()?
+    let t_exec = std.perf.now_ns()
+    let left_ms: u64 = if c.deadline_ns == 0 { 0 } else { std.num.max((c.deadline_ns - std.num.min(t_exec, c.deadline_ns)) / 1_000_000u64, 1u64) }
+    let hard_ns: u64 = if left_ms == 0 { 0 } else { t_exec + timeout_ms_to_ns(left_ms + client_timeout_grace_ms(left_ms)) }
+    let argv = offload_argv(opts)
+    if opts.filter {
+        let (out_v, err_v, ex) = c.exec_filtered_direct_deadline(
+            FilteredExecReq { cwd: ws.lane_dir.clone(), timeout_ms: left_ms, save_raw_log: true, argv },
+            stream_to_stdio,
+            hard_ns,
+        )?
+        rep.exit_code = ex.code
+        rep.timed_out = ex.timed_out
+        rep.raw_log_path = ex.raw_log_path
+        rep.error = ex.err_msg
+        rep.stdout = std.text.from_utf8_lossy(out_v)
+        rep.stderr = std.text.from_utf8_lossy(err_v)
+    } else {
+        let er = c.exec_direct_deadline(ExecReq { cwd: ws.lane_dir.clone(), timeout_ms: left_ms, argv }, stream_to_stdio, hard_ns)?
+        rep.exit_code = er.exit_code
+        rep.timed_out = er.timed_out
+        rep.error = er.err_msg
+        rep.stdout = std.text.from_utf8_lossy(er.stdout)
+        rep.stderr = std.text.from_utf8_lossy(er.stderr)
+    }
+    rep.exec_ms = (std.perf.now_ns() - t_exec) / 1_000_000u64
+    if rep.timed_out {
+        return
+    }
+
+    // Failed commands still deliver their artifacts: test reports matter most then.
+    for p in pulls {
+        let res: Result<FileCopy, BsshError> = try { c.get_file(std.path.join(ws.lane_dir, p.0), p.1)? }
+        rep.pulled_artifacts.push(match res {
+            .Ok(fc) => PulledArtifact { remote: p.0.clone(), local: fc.dest, bytes: fc.bytes, sha256: fc.sha256, verified: true, error: "" },
+            .Err(e) => PulledArtifact { remote: p.0.clone(), local: p.1.clone(), bytes: 0, sha256: "", verified: false, error: error_text(e) },
+        })
+        c.check_deadline()?
+    }
+}
+
+/// Runs one offload against a resolved daemon address. Command failures and timeouts are data in
+/// the report; only errors before the command could run fail.
+pub fn run_offload(
+    host: str,
+    addr: str,
+    key_path: str,
+    opts: OffloadOptions,
+    trust: HostTrust,
+    stream_to_stdio: bool,
+) -> OffloadReport needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    validate_lane_name(opts.lane)?
+    if opts.cmd.is_empty() && opts.argv.is_empty() {
+        fail BsshError.Config { msg: "offload needs a command: --cmd 'SCRIPT' or -- CMD [ARGS...]" }
+    }
+    let t0 = std.perf.now_ns()
+    let deadline_ns: u64 = if opts.timeout_ms == 0 { 0 } else { t0 + timeout_ms_to_ns(opts.timeout_ms) }
+    let kp = load_ed25519_keypair(key_path)?
+    let rep = empty_offload_report(host, opts)
+    let conn_opt = dial_host_deadline(addr, kp, trust, deadline_ns)?
+    let failure: Option<BsshError> = match move conn_opt {
+        .None => .Some(BsshError.Io { msg: "connect timed out" }),
+        .Some(conn) => {
+            conn.deadline_ns = deadline_ns
+            let res: Result<(), BsshError> = try { conn.offload_steps(kp, opts, stream_to_stdio, mut rep)? }
+            ClientConn.close(move conn)
+            match res {
+                .Ok(_) => .None,
+                .Err(e) => .Some(e),
+            }
+        }
+    }
+    if failure is .Some(e) {
+        // Past the deadline every error is a symptom of the timeout.
+        if deadline_ns == 0 || std.perf.now_ns() < deadline_ns {
+            fail e.clone()
+        }
+        rep.timed_out = true
+        rep.error = "offload timed out after ${opts.timeout_ms}ms"
+    }
+    if rep.timed_out {
+        rep.exit_code = 124u8
+    }
+    let missing: u64 = 0
+    for a in rep.pulled_artifacts {
+        if !a.verified {
+            missing = missing + 1
+        }
+    }
+    if missing > 0 && rep.exit_code == 0u8 {
+        rep.exit_code = 1u8
+        rep.error = "$missing artifact(s) could not be pulled"
+    }
+    rep.ok = rep.exit_code == 0u8 && !rep.timed_out
+    rep.total_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    rep
+}
+
+/// Where an offload goes: a named host, or the best host of a group.
+pub struct OffloadTarget {
+    pub host: str = "",
+    /// Already resolved address of `host` (empty = look `host` up); needs `key`.
+    pub addr: str = "",
+    pub config_dir: str = "",
+    pub group: str = "",
+    pub key: str = "",
+    pub need_ram_mb: u64 = 0,
+}
+
+/// Resolves the target (picking the least busy matching host for a group) and runs the offload.
+pub fn run_offload_command(
+    target: OffloadTarget,
+    opts: OffloadOptions,
+    stream_to_stdio: bool,
+) -> OffloadReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    check_killswitch()?
+    let trust = HostTrust.from_env(target.config_dir)
+    if !target.addr.is_empty() {
+        return run_offload(if target.host.is_empty() { target.addr } else { target.host }, target.addr, target.key, opts, trust, stream_to_stdio)?
+    }
+    if target.host.is_empty() {
+        let pick = pick_best_host_on(target.config_dir, target.group, target.need_ram_mb, target.key, opts.platform)?
+        if !pick.ok {
+            let why = pick.reason.clone()
+            for c in pick.candidates {
+                why = "$why; ${c.name}: ${c.reject_reason}"
+            }
+            fail BsshError.Config { msg: why }
+        }
+        return run_offload(pick.chosen_host, pick.addr, pick.key_path, opts, trust, stream_to_stdio)?
+    }
+    let r = resolve_cli_endpoint(target.host, target.key, "")?
+    if r.fallback_ssh {
+        fail BsshError.Config { msg: "host '${r.alias}' has no bssh daemon configured (set addr or tunnel_ssh)" }
+    }
+    run_offload(r.alias, r.addr, r.key_path, opts, trust, stream_to_stdio)?
+}

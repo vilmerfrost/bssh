@@ -268,7 +268,8 @@ pub fn hub_pool_checkout(
     host: str,
     addr: str,
     key_path: str,
-) -> ClientConn needs { std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    trust: HostTrust,
+) -> ClientConn needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
     let cached_opt: Option<ClientConn> = pool.with { mut p =>
         for i in 0..p.channels.len() {
             if p.channels[i].host == host && p.channels[i].addr == addr {
@@ -285,7 +286,7 @@ pub fn hub_pool_checkout(
         .None => (),
     }
     let kp = load_ed25519_keypair(key_path)?
-    ClientConn.connect(addr, kp)?
+    dial_host(addr, kp, trust)?
 }
 
 pub fn hub_pool_checkin(
@@ -352,15 +353,25 @@ priv fn hub_is_local_host(host: str, policy_host: str) -> bool {
     t.is_empty() || t == "local" || t == "localhost" || t == policy_host
 }
 
-priv fn hub_default_key_path(policy: DaemonPolicy) -> str {
-    let dir = if !policy.config_dir.is_empty() {
+priv fn hub_config_dir(policy: DaemonPolicy) -> str {
+    if !policy.config_dir.is_empty() {
         policy.config_dir.clone()
     } else if !policy.home_dir.is_empty() {
         std.path.join(policy.home_dir, ".config/bssh")
     } else {
         "/tmp/bssh-config"
     }
-    std.path.join(dir, "id_ed25519")
+}
+
+priv fn hub_default_key_path(policy: DaemonPolicy) -> str {
+    std.path.join(hub_config_dir(policy), "id_ed25519")
+}
+
+/// The hub pins the machines it proxies to exactly like the CLI on the same config directory.
+priv fn hub_trust(policy: DaemonPolicy) -> HostTrust {
+    let t = HostTrust.in_dir(hub_config_dir(policy))
+    t.strict = policy.strict_host_key
+    t
 }
 
 priv fn hub_resolve_remote_host(
@@ -379,7 +390,8 @@ priv fn hub_probe_remote_pooled(
     pool: view Mutex<HubClientPool>,
     h: FleetHostConfig,
     default_key: str,
-) -> FleetNodeTelemetry needs { std.sys.Net, std.sys.Random, std.sys.Fs } {
+    trust: HostTrust,
+) -> FleetNodeTelemetry needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } {
     let eff_key = if !h.key.is_empty() { h.key.clone() } else { default_key.clone() }
     if h.addr.is_empty() || h.ssh_fallback {
         return FleetNodeTelemetry {
@@ -408,11 +420,11 @@ priv fn hub_probe_remote_pooled(
     // Try warm pooled tunnel first; if stale, retry once with a fresh encrypted connection!
     for attempt in 0..2u64 {
         let conn_res: Result<ClientConn, BsshError> = if attempt == 0 {
-            try { hub_pool_checkout(pool, h.name, h.addr, eff_key)? }
+            try { hub_pool_checkout(pool, h.name, h.addr, eff_key, trust)? }
         } else {
             try {
                 let kp = load_ed25519_keypair(eff_key)?
-                ClientConn.connect(h.addr, kp)?
+                dial_host(h.addr, kp, trust)?
             }
         }
         match move conn_res {
@@ -1390,7 +1402,7 @@ priv fn handle_ws_pty_remote(
     web_token: str,
     policy: DaemonPolicy,
     last_activity_ns: Atomic<u64>,
-) needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     // 1. Strict Origin check (CSWSH prevention -> 403!)
     if req.header("origin") is .Some(origin_hdr) {
         let host_hdr = req.header("host") ?? ""
@@ -1430,7 +1442,7 @@ priv fn handle_ws_pty_remote(
         let _ = write_json_resp(fd, 502u16, "Bad Gateway", "", std.json.encode(WebErrJson { ok: false, error: "failed to load key for $host_name" }))
         return
     }
-    let conn_res: Result<ClientConn, BsshError> = try { ClientConn.connect(target_pair.0, kp)? }
+    let conn_res: Result<ClientConn, BsshError> = try { dial_host(target_pair.0, kp, hub_trust(policy))? }
     let .Ok(conn) = conn_res else {
         let _ = write_json_resp(fd, 502u16, "Bad Gateway", "", std.json.encode(WebErrJson { ok: false, error: "failed to connect to fleet host $host_name" }))
         return
@@ -1659,7 +1671,7 @@ priv fn handle_federated_hosts_api(
             return true
         }
         let res: Result<Vec<PtySessionInfo>, BsshError> = try {
-            let conn = hub_pool_checkout(hub_pool, host_name, tp.0, tp.1)?
+            let conn = hub_pool_checkout(hub_pool, host_name, tp.0, tp.1, hub_trust(policy))?
             let sid = conn.next_stream
             conn.next_stream = conn.next_stream + 1u32
             let lres: Result<Vec<PtySessionInfo>, BsshError> = try {
@@ -1733,9 +1745,8 @@ priv fn handle_federated_hosts_api(
         }
         let res: Result<PtyOpenResp, BsshError> = try {
             let kp = load_ed25519_keypair(tp.1)?
-            let sess = PtyClientSession.open(
-                tp.0,
-                kp,
+            let sess = PtyClientSession.open_on(
+                dial_host(tp.0, kp, hub_trust(policy))?,
                 PtyOpenReq { name: creq.name, shell: creq.shell, cwd: creq.cwd, rows: creq.rows, cols: creq.cols, attach_if_exists: false },
             )?
             let out = PtyOpenResp {
@@ -1779,7 +1790,7 @@ priv fn handle_federated_hosts_api(
             return true
         }
         let res: Result<PtyKillResp, BsshError> = try {
-            let conn = hub_pool_checkout(hub_pool, host_name, tp.0, tp.1)?
+            let conn = hub_pool_checkout(hub_pool, host_name, tp.0, tp.1, hub_trust(policy))?
             let sid = conn.next_stream
             conn.next_stream = conn.next_stream + 1u32
             let kres: Result<PtyKillResp, BsshError> = try {
@@ -1880,7 +1891,7 @@ priv fn handle_federated_hosts_api(
             return true
         }
         let res: Result<ExecResult, BsshError> = try {
-            let conn = hub_pool_checkout(hub_pool, host_name, tp.0, tp.1)?
+            let conn = hub_pool_checkout(hub_pool, host_name, tp.0, tp.1, hub_trust(policy))?
             let er_res: Result<ExecResult, BsshError> = try {
                 conn.exec_direct_capture(ExecReq { cwd: ereq.cwd, timeout_ms: ereq.timeout_ms, argv })?
             }
@@ -1926,6 +1937,86 @@ priv fn handle_federated_hosts_api(
     }
 
     false
+}
+
+/// Answers `GET /api/fleet`: live telemetry of this daemon and, in parallel, every configured host.
+priv fn send_fleet_pulse(
+    fd: std.os.Fd,
+    pty_mgr: view Mutex<PtyManager>,
+    job_mgr: view Mutex<JobManager>,
+    hub_pool: view Mutex<HubClientPool>,
+    policy: DaemonPolicy,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks, PtyShim } {
+    let def_key = hub_default_key_path(policy)
+    let trust = hub_trust(policy)
+    let ptys_cnt = pty_mgr_list(pty_mgr).len().to_u32()
+    let (act_jobs, max_j) = job_mgr_active_count(job_mgr)
+    let local_info = collect_local_sysinfo(
+        policy.host_name,
+        ptys_cnt,
+        act_jobs,
+        max_j,
+        policy.allow_sudo,
+        policy.started_ns,
+    )
+    let local_node = FleetNodeTelemetry {
+        name: "local",
+        addr: "local",
+        tags: ["local", local_info.os.clone()],
+        reachable: true,
+        rtt_us: 100u64,
+        os: local_info.os,
+        arch: local_info.arch,
+        cpu_cores: local_info.cpu_cores,
+        cpu_pct_x10: local_info.cpu_pct_x10,
+        load1_x100: local_info.load1_x100,
+        mem_total_mb: local_info.mem_total_mb,
+        mem_free_mb: local_info.mem_free_mb,
+        disk_free_gb: local_info.disk_free_gb,
+        active_ptys: local_info.active_ptys,
+        active_jobs: local_info.active_jobs,
+        max_jobs: local_info.max_jobs,
+        uptime_s: local_info.uptime_s,
+        allow_sudo: local_info.allow_sudo,
+        err_msg: "",
+    }
+    let fleet = load_fleet_config_with_home(policy.config_dir, policy.home_dir)
+    let remotes: Vec<FleetHostConfig> = Vec.new()
+    for h in move fleet.hosts {
+        if !hub_is_local_host(h.name, policy.host_name) {
+            remotes.push(move h)
+        }
+    }
+    let all_nodes: Vec<FleetNodeTelemetry> = Vec.with_capacity(remotes.len() + 1)
+    all_nodes.push(move local_node)
+    let rn = remotes.len()
+    if rn > 0 {
+        scope {
+            let tasks: Vec<std.tasks.Task<FleetNodeTelemetry, std.tasks.NoError>> = Vec.with_capacity(rn)
+            for idx in 0..rn {
+                let t = fork {
+                    hub_probe_remote_pooled(hub_pool, remotes[idx], def_key, trust)
+                }
+                tasks.push(move t)
+            }
+            for t in move tasks {
+                all_nodes.push(std.tasks.Task.join_ok(move t))
+            }
+        }
+    }
+    let cnt = all_nodes.len()
+    let _ = write_json_resp(
+        fd,
+        200u16,
+        "OK",
+        "",
+        std.json.encode(WebFleetRespJson {
+            ok: true,
+            local_host: policy.host_name.clone(),
+            count: cnt,
+            hosts: move all_nodes,
+        }),
+    )
 }
 
 /// Handles one incoming TCP connection on the daemon's `--web-listen` port (local + Federated Hub).
@@ -2132,75 +2223,7 @@ pub fn handle_web_connection(
         if !check_web_origin_and_auth(fd, req, web_token, false) {
             return
         }
-        let def_key = hub_default_key_path(policy)
-        let ptys_cnt = pty_mgr_list(pty_mgr).len().to_u32()
-        let (act_jobs, max_j) = job_mgr_active_count(job_mgr)
-        let local_info = collect_local_sysinfo(
-            policy.host_name,
-            ptys_cnt,
-            act_jobs,
-            max_j,
-            policy.allow_sudo,
-            policy.started_ns,
-        )
-        let local_node = FleetNodeTelemetry {
-            name: "local",
-            addr: "local",
-            tags: ["local", local_info.os.clone()],
-            reachable: true,
-            rtt_us: 100u64,
-            os: local_info.os,
-            arch: local_info.arch,
-            cpu_cores: local_info.cpu_cores,
-            cpu_pct_x10: local_info.cpu_pct_x10,
-            load1_x100: local_info.load1_x100,
-            mem_total_mb: local_info.mem_total_mb,
-            mem_free_mb: local_info.mem_free_mb,
-            disk_free_gb: local_info.disk_free_gb,
-            active_ptys: local_info.active_ptys,
-            active_jobs: local_info.active_jobs,
-            max_jobs: local_info.max_jobs,
-            uptime_s: local_info.uptime_s,
-            allow_sudo: local_info.allow_sudo,
-            err_msg: "",
-        }
-        let fleet = load_fleet_config_with_home(policy.config_dir, policy.home_dir)
-        let remotes: Vec<FleetHostConfig> = Vec.new()
-        for h in move fleet.hosts {
-            if !hub_is_local_host(h.name, policy.host_name) {
-                remotes.push(move h)
-            }
-        }
-        let all_nodes: Vec<FleetNodeTelemetry> = Vec.with_capacity(remotes.len() + 1)
-        all_nodes.push(move local_node)
-        let rn = remotes.len()
-        if rn > 0 {
-            scope {
-                let tasks: Vec<std.tasks.Task<FleetNodeTelemetry, std.tasks.NoError>> = Vec.with_capacity(rn)
-                for idx in 0..rn {
-                    let t = fork {
-                        hub_probe_remote_pooled(hub_pool, remotes[idx], def_key)
-                    }
-                    tasks.push(move t)
-                }
-                for t in move tasks {
-                    all_nodes.push(std.tasks.Task.join_ok(move t))
-                }
-            }
-        }
-        let cnt = all_nodes.len()
-        let _ = write_json_resp(
-            fd,
-            200u16,
-            "OK",
-            "",
-            std.json.encode(WebFleetRespJson {
-                ok: true,
-                local_host: policy.host_name.clone(),
-                count: cnt,
-                hosts: move all_nodes,
-            }),
-        )
+        send_fleet_pulse(fd, pty_mgr, job_mgr, hub_pool, policy)
         return
     }
 
@@ -2222,7 +2245,7 @@ pub fn handle_web_connection(
                 return
             }
             let cres: Result<ClipResp, BsshError> = try {
-                let conn = hub_pool_checkout(hub_pool, target_host, tp.0, tp.1)?
+                let conn = hub_pool_checkout(hub_pool, target_host, tp.0, tp.1, hub_trust(policy))?
                 let gr: Result<ClipResp, BsshError> = try { conn.clip_get()? }
                 match gr {
                     .Ok(r) => { hub_pool_checkin(hub_pool, target_host, tp.0, move conn); r }
@@ -2250,7 +2273,7 @@ pub fn handle_web_connection(
             if !preq.host.is_empty() && !hub_is_local_host(preq.host, policy.host_name) {
                 if hub_resolve_remote_host(policy, preq.host) is .Some(tp) {
                     let _ = try {
-                        let conn = hub_pool_checkout(hub_pool, preq.host, tp.0, tp.1)?
+                        let conn = hub_pool_checkout(hub_pool, preq.host, tp.0, tp.1, hub_trust(policy))?
                         let sr: Result<ClipResp, BsshError> = try { conn.clip_set(preq.text, policy.host_name)? }
                         match sr {
                             .Ok(_) => hub_pool_checkin(hub_pool, preq.host, tp.0, move conn),
@@ -2258,7 +2281,7 @@ pub fn handle_web_connection(
                         }
                         true
                     } catch {
-                        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+                        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
                     }
                 }
             }
@@ -2740,7 +2763,7 @@ pub fn WsClientConn.close(move c: WsClientConn) needs { std.sys.Net, std.sys.Ran
         try { std.sys.Net.send(fd, wire)? } catch { e => fail io_err(e) }
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
     }
     std.sys.Net.close_quiet(move fd)
 }

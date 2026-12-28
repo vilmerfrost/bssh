@@ -321,19 +321,19 @@ test "live_loopback_mux_agent_reuses_single_encrypted_connection" {
             let dtask = fork {
                 if (try { lch.recv()? }) is .Ok(lfd) {
                     let _ = try {
-                        serve_daemon_listener(move lfd, auth_keys, 0, daemon_stop, conn_count)?
+                        serve_daemon_with_web(move lfd, .None, "", auth_keys, 0, daemon_stop, conn_count)?
                         true
                     } catch {
-                        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+                        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
                     }
                 }
             }
             let mtask = fork {
                 let _ = try {
-                    run_mux_agent_signaled(addr_str, key_path, mux_sock, 0, mux_stop, ready_flag)?
+                    run_mux_agent_signaled(addr_str, key_path, mux_sock, 0, HostTrust.in_dir(root), mux_stop, ready_flag)?
                     true
                 } catch {
-                    BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+                    BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
                 }
             }
 
@@ -409,21 +409,21 @@ test "scrollback_ring_buffer_bounded_wraparound" {
     let ring = ScrollbackRing.new(10)
     ring.push("abcd")
     assert ring.len() == 4
-    assert std.bytes.eq(ring.snapshot(), "abcd")
+    assert std.bytes.eq(ring.snapshot_from(0).1, "abcd")
 
     ring.push("efghij")
     assert ring.len() == 10
-    assert std.bytes.eq(ring.snapshot(), "abcdefghij")
+    assert std.bytes.eq(ring.snapshot_from(0).1, "abcdefghij")
 
     // Overflow wraps around keeping exact last 10 bytes
     ring.push("1234")
     assert ring.len() == 10
-    assert std.bytes.eq(ring.snapshot(), "efghij1234")
+    assert std.bytes.eq(ring.snapshot_from(0).1, "efghij1234")
 
     // Push larger than capacity keeps exact tail
     ring.push("0123456789XYZ")
     assert ring.len() == 10
-    assert std.bytes.eq(ring.snapshot(), "3456789XYZ")
+    assert std.bytes.eq(ring.snapshot_from(0).1, "3456789XYZ")
 }
 
 test "pty_wire_codecs_roundtrip" {
@@ -877,10 +877,10 @@ test "loopback_remote_and_client_timeout_enforcement" {
             let dtask = fork {
                 if (try { lch.recv()? }) is .Ok(lfd) {
                     let _ = try {
-                        serve_daemon_listener(move lfd, auth_keys, 0, stop_flag, conn_count)?
+                        serve_daemon_with_web(move lfd, .None, "", auth_keys, 0, stop_flag, conn_count)?
                         true
                     } catch {
-                        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+                        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
                     }
                 }
             }
@@ -1038,7 +1038,7 @@ test "full_torture_suite_passes_100_percent" {
     provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
         let rep = run_torture_suite()?
         assert rep.ok
-        assert rep.passed == 23
-        assert rep.total == 23
+        assert rep.passed == 27
+        assert rep.total == 27
     }
 }

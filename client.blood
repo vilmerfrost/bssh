@@ -84,64 +84,53 @@ pub linear struct ClientConn {
     pub tx: CipherState,
     pub rx: CipherState,
     pub next_stream: u32,
+    /// Verified server host key (`.None` for v1 daemons, which have none).
+    pub host_key: Option<[u8; 32]> = .None,
+    /// Signed v1.1 capability bits (`0` for v1 daemons).
+    pub caps: u32 = 0u32,
+    /// Monotonic limit for transfers on this connection (`0` = none).
+    pub deadline_ns: u64 = 0u64,
 }
 
+/// Connects WITHOUT any host-key policy. Only the loopback test harness may use this: production
+/// callers go through `dial_host`, which pins and verifies the server.
 pub fn ClientConn.connect(
     addr_str: str,
     kp: Ed25519Keypair,
-) -> ClientConn needs { std.sys.Net, std.sys.Random } fails { BsshError } {
-    let addr = parse_remote_addr(addr_str)?
-    let fd = try {
-        std.sys.Net.connect(addr, .None)?
-    } catch {
-        e => fail io_err(e)
-    }
-    let rbuf = std.bytes.Bytes.with_capacity(4096)
-    let hs: Result<(CipherState, CipherState), BsshError> = try {
-        client_handshake(fd, mut rbuf, kp)?
-    }
-    match hs {
-        .Ok(pair) => ClientConn {
-            fd: move fd,
-            rbuf: move rbuf,
-            tx: pair.0,
-            rx: pair.1,
-            next_stream: 1u32,
-        },
-        .Err(e) => {
-            std.sys.Net.close_quiet(move fd)
-            fail e
-        }
+) -> ClientConn needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { BsshError } {
+    match ClientConn.connect_expecting(addr_str, kp, HostExpect.anything(), 0u64)? {
+        .Some(c) => move c,
+        .None => fail BsshError.Io { msg: "connection to $addr_str timed out" },
     }
 }
 
-/// Connects and completes the X25519+Ed25519 handshake bounded by monotonic `deadline_ns` (`0` = no deadline).
-/// Returns `.None` if `deadline_ns` expires during TCP connect or handshake.
-pub fn ClientConn.connect_deadline(
+/// Connects and completes the X25519+Ed25519 handshake against `expect`, bounded by monotonic
+/// `deadline_ns` (`0` = no deadline). Returns `.None` if it expires during TCP connect or handshake.
+pub fn ClientConn.connect_expecting(
     addr_str: str,
     kp: Ed25519Keypair,
+    expect: HostExpect,
     deadline_ns: u64,
 ) -> Option<ClientConn> needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { BsshError } {
-    if deadline_ns == 0 {
-        return .Some(ClientConn.connect(addr_str, kp)?)
-    }
     let addr = parse_remote_addr(addr_str)?
-    let now = std.perf.now_ns()
-    if now >= deadline_ns {
-        return .None
+    let limit: Option<std.os.Timespec> = if deadline_ns == 0 {
+        .None
+    } else {
+        let now = std.perf.now_ns()
+        if now >= deadline_ns {
+            return .None
+        }
+        let rem_ns = deadline_ns - now
+        .Some(std.os.Timespec {
+            sec: (rem_ns / 1_000_000_000u64).to_i64(),
+            nsec: (rem_ns % 1_000_000_000u64).to_i64(),
+        })
     }
-    let rem_ns = deadline_ns - now
-    let ts = std.os.Timespec {
-        sec: (rem_ns / 1_000_000_000u64).to_i64(),
-        nsec: (rem_ns % 1_000_000_000u64).to_i64(),
-    }
-    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
-        std.sys.Net.connect(addr, .Some(ts))?
-    }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.connect(addr, limit)? }
     let fd = match move fd_res {
         .Ok(f) => move f,
         .Err(ioe) => {
-            if ioe.kind is .TimedOut {
+            if deadline_ns > 0 && ioe.kind is .TimedOut {
                 return .None
             }
             fail io_err(ioe)
@@ -149,7 +138,7 @@ pub fn ClientConn.connect_deadline(
     }
     let rbuf = std.bytes.Bytes.with_capacity(4096)
     let hs_opt = try {
-        client_handshake_deadline(fd, mut rbuf, kp, deadline_ns)?
+        client_handshake_deadline(fd, mut rbuf, kp, expect, deadline_ns)?
     } catch {
         e => {
             std.sys.Net.close_quiet(move fd)
@@ -157,12 +146,14 @@ pub fn ClientConn.connect_deadline(
         }
     }
     match hs_opt {
-        .Some(pair) => .Some(ClientConn {
+        .Some(hs) => .Some(ClientConn {
             fd: move fd,
             rbuf: move rbuf,
-            tx: pair.0,
-            rx: pair.1,
+            tx: hs.tx,
+            rx: hs.rx,
             next_stream: 1u32,
+            host_key: hs.host_key,
+            caps: hs.caps,
         }),
         .None => {
             std.sys.Net.close_quiet(move fd)
@@ -185,7 +176,7 @@ priv fn try_send_close(fd: std.os.Fd, mut tx: CipherState) -> bool needs { std.s
         write_encrypted_frame(fd, mut tx, FT_CLOSE, 0u16, 0u32, "")?
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
     }
 }
 
@@ -230,12 +221,12 @@ priv fn try_send_locked_close(fd: std.os.Fd, tx_lock: view Mutex<CipherState>) -
         send_encrypted_locked(fd, tx_lock, FT_CLOSE, 0u16, 0u32, "")?
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
     }
 }
 
 pub fn ClientConn.close(move c: ClientConn) needs { std.sys.Net } {
-    let ClientConn { fd, rbuf: _, tx, rx: _, next_stream: _ } = move c
+    let ClientConn { fd, tx, .. } = move c
     let _ = try_send_close(fd, mut tx)
     std.sys.Net.close_quiet(move fd)
 }
@@ -503,15 +494,62 @@ pub fn ClientConn.exec_direct(
     c.exec_direct_deadline(req, stream_to_stdio, 0u64)?
 }
 
+/// Bounds the next blocking sends and receives by the connection deadline, or fails once it passed.
+pub fn ClientConn.check_deadline(c: ClientConn) needs { PtyShim } fails { BsshError } {
+    if c.deadline_ns == 0 {
+        return
+    }
+    let now = std.perf.now_ns()
+    if now >= c.deadline_ns {
+        fail BsshError.Io { msg: "deadline expired" }
+    }
+    let left_ms = std.num.min((c.deadline_ns - now) / 1_000_000u64 + 1, 86_400_000u64)
+    let _ = PtyShim.socket_limit(c.fd.borrow().raw_fd(), left_ms.to_u32())
+}
+
 pub fn ClientConn.sync_dir(
     mut c: ClientConn,
     local_dir: str,
     remote_dir: str,
     opts: SyncOptions,
-) -> SyncReport needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) -> SyncReport needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    c.sync_scanned(local_dir, scan_local_dir(local_dir)?, remote_dir, opts)?
+}
+
+/// Writes one batch of files below `remote_dir`; returns `(files written, wire bytes)`.
+pub fn ClientConn.send_sync_bundle(
+    mut c: ClientConn,
+    remote_dir: str,
+    move files: Vec<SyncFileBlob>,
+) -> (u64, u64) needs { std.sys.Net, PtyShim } fails { BsshError } {
+    c.check_deadline()?
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    let (flags, payload) = encode_sync_bundle_req(SyncBundleReq { remote_dir: remote_dir.clone(), files: move files })
+    let wire_len = payload.len()
+    write_encrypted_frame(c.fd, mut c.tx, FT_SYNC_BUNDLE_REQ, flags, sid, payload)?
+    let frame = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+    if frame.frame_type != FT_SYNC_BUNDLE_RESP {
+        fail BsshError.Sync { msg: "unexpected sync bundle response frame" }
+    }
+    let resp = decode_sync_bundle_resp(frame.payload)?
+    if !resp.err_msg.is_empty() {
+        fail BsshError.Sync { msg: "remote write error: ${resp.err_msg}" }
+    }
+    (resp.files_written, wire_len)
+}
+
+/// Sends the files of a finished `scan` of `local_dir` that `remote_dir` lacks or has differently.
+pub fn ClientConn.sync_scanned(
+    mut c: ClientConn,
+    local_dir: str,
+    move scan: LocalScanResult,
+    remote_dir: str,
+    opts: SyncOptions,
+) -> SyncReport needs { std.sys.Net, std.sys.Fs, PtyShim } fails { BsshError } {
     let t0 = std.perf.now_ns()
-    let scan = scan_local_dir(local_dir)?
     let files_scanned = scan.entries.len()
+    let secret_fenced = scan.secret_fenced
     let total_raw_bytes: u64 = 0
     let entry_map: Map<str, bool> = Map.new()
     for ent in scan.entries {
@@ -520,6 +558,7 @@ pub fn ClientConn.sync_dir(
     }
 
     // 1. Send compact content-addressed manifest
+    c.check_deadline()?
     let sid = c.next_stream
     c.next_stream = c.next_stream + 1u32
     let (mflags, mpayload) = encode_sync_manifest_req(SyncManifestReq {
@@ -549,52 +588,28 @@ pub fn ClientConn.sync_dir(
         for rel in mresp.needed_paths {
             let full = std.path.join(local_dir, rel)
             let data = try { std.sys.Fs.read(full)? } catch { e => fail io_err(e) }
-            let is_exec = entry_map.lookup(rel) ?? false
             let dlen = data.len()
+            // One bundle must fit in one frame; larger files stream chunk by chunk.
+            if dlen > SYNC_STREAM_FILE_RAW && (c.caps & CAP_FILE_TRANSFER) != 0u32 {
+                let sent = c.put_file(full, std.path.join(remote_dir, rel))?
+                files_transferred = files_transferred + 1
+                bytes_transferred = bytes_transferred + sent.wire_bytes
+                continue
+            }
             if !batch.is_empty() && batch_raw + dlen > SYNC_BATCH_TARGET_RAW {
-                let bsid = c.next_stream
-                c.next_stream = c.next_stream + 1u32
-                let (bflags, bpayload) = encode_sync_bundle_req(SyncBundleReq {
-                    remote_dir: remote_dir.clone(),
-                    files: move batch,
-                })
-                let wire_len = bpayload.len()
-                write_encrypted_frame(c.fd, mut c.tx, FT_SYNC_BUNDLE_REQ, bflags, bsid, bpayload)?
-                let bresp_frame = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
-                if bresp_frame.frame_type != FT_SYNC_BUNDLE_RESP {
-                    fail BsshError.Sync { msg: "unexpected sync bundle response frame" }
-                }
-                let bresp = decode_sync_bundle_resp(bresp_frame.payload)?
-                if !bresp.err_msg.is_empty() {
-                    fail BsshError.Sync { msg: "remote write error: ${bresp.err_msg}" }
-                }
-                files_transferred = files_transferred + bresp.files_written
-                bytes_transferred = bytes_transferred + wire_len
+                let (n, wire) = c.send_sync_bundle(remote_dir, move batch)?
+                files_transferred = files_transferred + n
+                bytes_transferred = bytes_transferred + wire
                 batch = Vec.new()
                 batch_raw = 0
             }
             batch_raw = batch_raw + dlen
-            batch.push(SyncFileBlob { rel_path: rel.clone(), is_exec, data: move data })
+            batch.push(SyncFileBlob { rel_path: rel.clone(), is_exec: entry_map.lookup(rel) ?? false, data: move data })
         }
         if !batch.is_empty() {
-            let bsid = c.next_stream
-            c.next_stream = c.next_stream + 1u32
-            let (bflags, bpayload) = encode_sync_bundle_req(SyncBundleReq {
-                remote_dir: remote_dir.clone(),
-                files: move batch,
-            })
-            let wire_len = bpayload.len()
-            write_encrypted_frame(c.fd, mut c.tx, FT_SYNC_BUNDLE_REQ, bflags, bsid, bpayload)?
-            let bresp_frame = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
-            if bresp_frame.frame_type != FT_SYNC_BUNDLE_RESP {
-                fail BsshError.Sync { msg: "unexpected sync bundle response frame" }
-            }
-            let bresp = decode_sync_bundle_resp(bresp_frame.payload)?
-            if !bresp.err_msg.is_empty() {
-                fail BsshError.Sync { msg: "remote write error: ${bresp.err_msg}" }
-            }
-            files_transferred = files_transferred + bresp.files_written
-            bytes_transferred = bytes_transferred + wire_len
+            let (n, wire) = c.send_sync_bundle(remote_dir, move batch)?
+            files_transferred = files_transferred + n
+            bytes_transferred = bytes_transferred + wire
         }
     }
 
@@ -604,7 +619,7 @@ pub fn ClientConn.sync_dir(
         files_transferred,
         files_skipped,
         files_deleted: mresp.files_deleted,
-        secret_fenced: scan.secret_fenced,
+        secret_fenced,
         bytes_raw: total_raw_bytes,
         bytes_transferred,
         bytes_saved: mresp.bytes_saved,
@@ -751,12 +766,13 @@ pub fn run_mux_agent_signaled(
     key_path: str,
     sock_path: str,
     idle_timeout_s: u64,
+    trust: HostTrust,
     stop_flag: Atomic<bool>,
     ready: std.sync.WaitFlag,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
     let kp = load_ed25519_keypair(key_path)?
-    let conn = ClientConn.connect(addr_str, kp)?
-    let ClientConn { fd: upstream_fd, rbuf: up_rbuf, tx: up_tx, rx: up_rx, next_stream: _ } = move conn
+    let conn = dial_host(addr_str, kp, trust)?
+    let ClientConn { fd: upstream_fd, rbuf: up_rbuf, tx: up_tx, rx: up_rx, .. } = move conn
     defer std.sys.Net.close_quiet(move upstream_fd)
 
     // Remove stale socket file if present and bind atomically with mode 0600
@@ -885,11 +901,12 @@ pub fn run_mux_agent(
     key_path: str,
     sock_path: str,
     idle_timeout_s: u64,
+    trust: HostTrust,
     stop_flag: Atomic<bool>,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
     let ready = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move ready)
-    run_mux_agent_signaled(addr_str, key_path, sock_path, idle_timeout_s, stop_flag, ready)?
+    run_mux_agent_signaled(addr_str, key_path, sock_path, idle_timeout_s, trust, stop_flag, ready)?
 }
 
 /// Connects to an existing local mux socket, auto-spawning a detached `bssh mux` agent if needed.
@@ -897,7 +914,12 @@ pub fn connect_or_spawn_mux(
     addr_str: str,
     key_path: str,
     mux_sock: str,
+    trust: HostTrust,
 ) -> Option<std.os.Fd> needs { std.sys.Unix, std.sys.Process, std.tasks.Tasks } {
+    // Key rotation is a one-time decision: never hand it to an agent that outlives this command.
+    if trust.accept_new {
+        return .None
+    }
     // Fast path: already running mux agent (<50us Unix connect!)
     if (try { std.sys.Unix.connect(mux_sock)? }) is .Ok(fd) {
         return .Some(move fd)
@@ -913,6 +935,9 @@ pub fn connect_or_spawn_mux(
         "--sock", mux_sock.clone(),
         "--idle-timeout-s", "300",
     ]
+    if trust.strict {
+        args.push("--strict-host-key")
+    }
     let cmd = std.sys.Command {
         program: self_bin,
         args: move args,
@@ -1086,7 +1111,7 @@ pub fn run_exec_command(
     check_killswitch()?
     let t0 = std.perf.now_ns()
     if !mux_sock.is_empty() {
-        if connect_or_spawn_mux(addr_str, key_path, mux_sock) is .Some(mfd) {
+        if connect_or_spawn_mux(addr_str, key_path, mux_sock, HostTrust.from_env("")) is .Some(mfd) {
             return exec_via_mux_fd(move mfd, req, stream_to_stdio)?
         }
     }
@@ -1097,7 +1122,7 @@ pub fn run_exec_command(
     } else {
         0u64
     }
-    let conn_opt = ClientConn.connect_deadline(addr_str, kp, conn_deadline_ns)?
+    let conn_opt = dial_host_deadline(addr_str, kp, HostTrust.from_env(""), conn_deadline_ns)?
     let .Some(conn) = conn_opt else {
         return ExecResult {
             exit_code: 124u8,
@@ -1125,14 +1150,14 @@ pub fn run_ping_command(
     key_path: str,
     mux_sock: str,
     count: u64,
-) -> PingStats needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { BsshError } {
+) -> PingStats needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
     check_killswitch()?
     let n = if count == 0 { 1u64 } else { count }
     let samples: Vec<u64> = Vec.with_capacity(n)
 
     if !mux_sock.is_empty() {
         for _ in 0..n {
-            if connect_or_spawn_mux(addr_str, key_path, mux_sock) is .Some(mfd) {
+            if connect_or_spawn_mux(addr_str, key_path, mux_sock, HostTrust.from_env("")) is .Some(mfd) {
                 let t0 = std.perf.now_ns()
                 let payload = std.bytes.Bytes.with_capacity(8)
                 payload.push_u64_be(t0)
@@ -1155,8 +1180,7 @@ pub fn run_ping_command(
             }
         }
     } else {
-        let kp = load_ed25519_keypair(key_path)?
-        let conn = ClientConn.connect(addr_str, kp)?
+        let conn = dial_from_env(addr_str, key_path)?
         let err_opt: Option<BsshError> = .None
         for _ in 0..n {
             let r: Result<u64, BsshError> = try { conn.ping_once()? }
@@ -1191,7 +1215,8 @@ pub fn run_ping_command(
 
 pub struct SyncLaneRequest {
     pub local_dir: str,
-    pub target_spec: str,
+    pub addr: str,
+    pub remote_dir: str,
     pub key_path: str,
     pub workspace_lane: str = "",
 }
@@ -1200,11 +1225,10 @@ pub struct SyncLaneRequest {
 pub fn run_sync_command_lane(
     req: SyncLaneRequest,
     opts: SyncOptions,
-) -> (SyncReport, str) needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) -> (SyncReport, str) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
     check_killswitch()?
-    let (addr_str, remote_dir) = parse_sync_target(req.target_spec)?
-    let kp = load_ed25519_keypair(req.key_path)?
-    let conn = ClientConn.connect(addr_str, kp)?
+    let remote_dir = req.remote_dir.clone()
+    let conn = dial_from_env(req.addr, req.key_path)?
     let res: Result<(SyncReport, str), BsshError> = try {
         let target_dir = if !req.workspace_lane.is_empty() {
             let prep = conn.prepare_workspace_lane(remote_dir, req.workspace_lane)?
@@ -1228,11 +1252,13 @@ pub fn run_sync_command(
     target_spec: str,
     key_path: str,
     opts: SyncOptions,
-) -> SyncReport needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) -> SyncReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
+    let (addr, remote_dir) = parse_sync_target(target_spec)?
     let (rep, _) = run_sync_command_lane(
         SyncLaneRequest {
             local_dir: local_dir.clone(),
-            target_spec: target_spec.clone(),
+            addr,
+            remote_dir,
             key_path: key_path.clone(),
             workspace_lane: "",
         },

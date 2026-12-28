@@ -1,4 +1,4 @@
-# bssh — Master Execution Plan (Slice 0 -> Slice 2)
+# bssh — Master Execution Plan (Slice 0 -> Slice 2, v1.1)
 
 > **Purpose:** Self-contained, agent-executable build plan for `bssh` so any fresh session can pick up the next slice immediately.
 >
@@ -55,3 +55,9 @@
 
 ## Slice 2 — Mobile PWA WebTerminal Bridge (iPhone -> Live Desktop/Fleet Sessions)
 - Optional VPN/localhost-bound HTTPS/WebSocket bridge inside `bssh daemon` (strictly token/passkey authenticated, never public by default) serving a zero-dependency mobile-first WebTerminal PWA (`Ctrl`/`Esc`/`Tab`/arrow bar, live attach/handoff to persistent desktop PTY sessions, instant 5G <-> Wi-Fi reconnect).
+
+---
+
+## v1.1 — Transport Reliability, Offload & Self-Upgrade
+- **v1.1 Slice 1 (done):** host-key pinning, byte-exact PTY resume with auto-reconnect, ssh tunnels, `bssh offload` + `bssh_offload`, `bssh cp` / `bssh pull`, `bssh upgrade`. Results: [STATUS.md](STATUS.md).
+- **v1.1 Slice 2 (next):** PWA updates, predictive echo, reverse relay, mission control.

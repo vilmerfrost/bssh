@@ -1,0 +1,196 @@
+namespace bssh
+
+// Unit tests for bssh 1.1: pins, tunnel addresses, copy operands, ignore rules, transfers, upgrades.
+
+test "known_hosts_roundtrip_replace_and_fail_closed_on_garbage" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh_kh_")?
+        defer { let _ = close_tmp_best_effort(move tmp) }
+        let path = std.path.join(tmp.path(), "sub/known_hosts")
+        let a = generate_ed25519_keypair()?.pubkey
+        let b = generate_ed25519_keypair()?.pubkey
+        pin_known_host(path, "127.0.0.1:1", a, false)?
+        pin_known_host(path, "127.0.0.1:1", a, false)?
+        pin_known_host(path, "127.0.0.1:2", b, false)?
+        assert load_known_hosts(path)?.len() == 2
+        assert (try { pin_known_host(path, "127.0.0.1:1", b, false)? }) is .Err(BsshError.HostKey { .. })
+        pin_known_host(path, "127.0.0.1:1", b, true)?
+        assert find_pinned_key(load_known_hosts(path)?, "127.0.0.1:1") == .Some(b)
+        assert remove_known_host(path, ["127.0.0.1:1"])?
+        assert !remove_known_host(path, ["127.0.0.1:1"])?
+        assert find_pinned_key(load_known_hosts(path)?, "127.0.0.1:1").is_none()
+
+        // Skipping a damaged line would turn a pinned host back into an unknown one.
+        assert (try { parse_known_hosts("127.0.0.1:1 ssh-ed25519 broken\n")? }) is .Err(BsshError.HostKey { .. })
+        assert (try { parse_known_hosts("only-a-host\n")? }) is .Err(BsshError.HostKey { .. })
+        assert parse_known_hosts("# comment\n\n")?.is_empty()
+    }
+}
+
+test "daemon_host_key_is_created_once_with_private_mode" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh_hk_")?
+        defer { let _ = close_tmp_best_effort(move tmp) }
+        let k1 = load_or_create_host_key(tmp.path())?
+        let k2 = load_or_create_host_key(tmp.path())?
+        assert std.crypto.ed_key_equal(k1.pubkey, k2.pubkey)
+        let st = std.sys.Fs.lstat(std.path.join(tmp.path(), "host_ed25519"))?
+        assert (st.mode & 0o777u16) == 0o600u16
+        assert key_fingerprint(k1.pubkey).starts_with("SHA256:")
+    }
+}
+
+test "tunnel_addresses_parse_and_never_become_ssh_options" {
+    assert tunnel_addr_for("", "127.0.0.1:7722") == "127.0.0.1:7722"
+    let addr = tunnel_addr_for("me@box.example:2200", "")
+    assert addr == "ssh+me@box.example#2200/127.0.0.1:7722"
+    assert tunnel_addr_for("other@x", addr) == addr
+    let via = parse_tunnel_addr(addr)? ?? TunnelAddr { dest: "", ssh_port: 0u16, remote: "" }
+    assert via.dest == "me@box.example"
+    assert via.ssh_port == 2200u16
+    let args = build_tunnel_ssh_args(via, 5000u16, "/tmp/log")
+    assert args[args.len() - 2] == "me@box.example"
+    assert (for a in args { if a == "127.0.0.1:5000:127.0.0.1:7722" { break true } } else { false })
+    assert parse_tunnel_addr("127.0.0.1:7722")?.is_none()
+    let hostile: Vec<str> = ["ssh+-oProxyCommand=x/127.0.0.1:1", "ssh+a b/127.0.0.1:1", "ssh+a;b/127.0.0.1:1", "ssh+/127.0.0.1:1", "ssh+a#0/127.0.0.1:1", "ssh+a", "ssh+a/not-an-addr"]
+    for bad in hostile {
+        assert (try { parse_tunnel_addr(bad)? }) is .Err(BsshError.Config { .. })
+    }
+}
+
+test "tunnel_ssh_config_routes_hosts_in_any_key_order" {
+    let fleet = parse_fleet_toml("[[hosts]]\nname = \"a\"\ntunnel_ssh = \"u@h\"\naddr = \"127.0.0.1:9\"\n[[hosts]]\nname = \"b\"\nssh_jump = \"u@h:22\"\n", "")
+    assert fleet.hosts[0].addr == "ssh+u@h/127.0.0.1:9"
+    assert fleet.hosts[1].addr == "ssh+u@h#22/127.0.0.1:7722"
+    let hosts = parse_hosts_toml("[c]\ntunnel_ssh = \"u@h\"\n[d]\naddr = \"127.0.0.1:9\"\n", "")
+    assert hosts[0].addr == "ssh+u@h/127.0.0.1:7722"
+    assert hosts[1].addr == "127.0.0.1:9"
+}
+
+test "trust_flags_are_taken_only_before_the_command" {
+    let (f, rest) = split_trust_flags(["exec", "h", "--strict-host-key", "--via-ssh", "u@h", "--", "x", "--accept-new-host-key"])?
+    assert f.strict
+    assert !f.accept_new
+    assert f.via_ssh == "u@h"
+    assert rest.len() == 5
+    assert rest[4] == "--accept-new-host-key"
+    assert (try { split_trust_flags(["exec", "--via-ssh"])? }) is .Err(_)
+}
+
+test "copy_operands_tell_hosts_from_local_paths" {
+    let locals: Vec<str> = ["./a:b", "/tmp/a:b", "~/x", "plain.txt", "dir/a:b"]
+    for l in locals {
+        let s = parse_copy_spec(l)?
+        assert s.host.is_empty()
+        assert s.path == l
+    }
+    let a = parse_copy_spec("box:/srv/f")?
+    assert a.host == "box"
+    assert a.path == "/srv/f"
+    let b = parse_copy_spec("127.0.0.1:7722:rel/f")?
+    assert b.host == "127.0.0.1:7722"
+    assert b.path == "rel/f"
+    assert parse_copy_spec("box:")?.path == "~/"
+    assert (try { parse_copy_spec(":/x")? }) is .Err(_)
+    assert expand_remote_path("~/x", "/h") == "/h/x"
+    assert expand_remote_path("x", "/h") == "/h/x"
+    assert expand_remote_path("/x", "/h") == "/x"
+}
+
+test "gitignore_patterns_follow_path_segments_classes_and_nesting" {
+    assert gitignore_match("docs/*.txt", 0, "docs/a.txt", 0)
+    assert !gitignore_match("docs/*.txt", 0, "docs/sub/a.txt", 0)
+    assert gitignore_match("docs/**/a.txt", 0, "docs/a.txt", 0)
+    assert gitignore_match("docs/**/a.txt", 0, "docs/x/y/a.txt", 0)
+    assert gitignore_match("*.py[cod]", 0, "m.pyc", 0)
+    assert !gitignore_match("*.py[cod]", 0, "m.py", 0)
+    assert gitignore_match("[!a-c]x", 0, "dx", 0)
+    assert !gitignore_match("[!a-c]x", 0, "bx", 0)
+    let nested = parse_gitignore("/gen\n")
+    nested[0].base = "sub"
+    assert is_ignored(nested, "sub/gen", "gen", true)
+    assert !is_ignored(nested, "gen", "gen", true)
+    assert !is_ignored(nested, "sub/x/gen", "gen", true)
+}
+
+test "offload_scan_skips_foreign_builds_and_honors_reincludes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh_scan_")?
+        defer { let _ = close_tmp_best_effort(move tmp) }
+        let root = tmp.path().clone()
+        let files: Vec<str> = ["src/m.c", "vendor/keep.so", "vendor/drop.so", ".venv/x", "a/node_modules/y", "lib.so.1", "k.pem"]
+        for f in files {
+            write_test_file(std.path.join(root, f), "x", 0o644u32)?
+        }
+        write_test_file(std.path.join(root, ".gitignore"), "!vendor/keep.so\n", 0o644u32)?
+        let scan = scan_for_offload(root)?
+        let names: Vec<str> = Vec.new()
+        for e in scan.entries {
+            names.push(e.rel_path.clone())
+        }
+        names.sort()
+        assert names == [".gitignore", "src/m.c", "vendor/keep.so"]
+        assert scan.secret_fenced == 1
+    }
+}
+
+test "pull_specs_stay_inside_the_workspace" {
+    let (r, l) = parse_pull_spec("out/a.bin", "/p")?
+    assert r == "out/a.bin"
+    assert l == "/p/out/a.bin"
+    assert parse_pull_spec("./out/a:/tmp/b", "/p")?.1 == "/tmp/b"
+    let bad: Vec<str> = ["../x", "/etc/hosts", "a/../../x", "", ".env"]
+    for b in bad {
+        assert (try { parse_pull_spec(b, "/p")? }) is .Err(_)
+    }
+}
+
+test "chunk_receiver_rejects_corruption_and_keeps_the_old_file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh_rx_")?
+        defer { let _ = close_tmp_best_effort(move tmp) }
+        let dst = std.path.join(tmp.path(), "f")
+        write_test_file(dst, "old content", 0o644u32)?
+        let rx = ChunkReceiver.begin(dst, 3, true)?
+        rx.accept(0u16, [0u8, 0u8, 0u8, 0u8, 97u8, 98u8, 99u8])?
+        assert (try { rx.commit(std.crypto.sha256("abd"))? }) is .Err(BsshError.Sync { .. })
+        rx.discard()
+        assert std.sys.Fs.read_text(dst)? == "old content"
+        assert std.sys.Fs.list(tmp.path())?.len() == 1
+
+        let ok = ChunkReceiver.begin(dst, 3, true)?
+        assert (try { ok.accept(0u16, [0u8, 0u8, 0u8, 9u8, 97u8])? }) is .Err(BsshError.Proto { .. })
+        ok.accept(0u16, [0u8, 0u8, 0u8, 0u8, 97u8, 98u8, 99u8])?
+        ok.commit(std.crypto.sha256("abc"))?
+        assert std.sys.Fs.read_text(dst)? == "abc"
+        assert (std.sys.Fs.lstat(dst)?.mode & 0o777u16) == 0o755u16
+    }
+}
+
+test "scrollback_offsets_resume_after_wraparound" {
+    let r = ScrollbackRing.new(8)
+    r.push("abcdef")
+    assert r.snapshot_from(4) == (4u64, std.bytes.of_str("ef"))
+    r.push("ghijkl")
+    assert r.snapshot_from(10) == (10u64, std.bytes.of_str("kl"))
+    assert r.snapshot_from(12).1.is_empty()
+    // Overwritten or impossible offsets fall back to everything still retained.
+    assert r.snapshot_from(1) == (4u64, std.bytes.of_str("efghijkl"))
+    assert r.snapshot_from(99).0 == 4
+}
+
+test "binary_headers_guard_upgrades" {
+    let elf: Vec<u8> = [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8, 2u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 183u8, 0u8]
+    let (f, os, archs) = detect_binary_platform(elf)
+    assert f == "elf"
+    assert os == "linux"
+    assert archs[0] == "arm64"
+    let info = BinaryInfo { size: 20, sha256: "", format: f, os, archs }
+    assert upgrade_refusal(info, "linux", "arm64").is_none()
+    assert upgrade_refusal(info, "linux", "x86_64") is .Some(_)
+    assert upgrade_refusal(info, "macos", "arm64") is .Some(_)
+    assert detect_binary_platform([0xCFu8, 0xFAu8, 0xEDu8, 0xFEu8, 7u8, 0u8, 0u8, 1u8]).2[0] == "x86_64"
+    // A Java class file shares the universal-binary magic.
+    assert detect_binary_platform([0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8, 0u8, 0u8, 0u8, 65u8]).0 == "unknown"
+    assert detect_binary_platform("#!/bin/sh\n").0 == "unknown"
+}

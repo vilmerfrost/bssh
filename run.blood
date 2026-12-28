@@ -426,7 +426,7 @@ priv fn save_remote_redacted_log(raw_stdout: [u8], raw_stderr: [u8]) -> str need
         write_file_atomic_mode(path, redacted, 0o600u32)?
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
     }
     if wr_ok { path } else { "" }
 }
@@ -1055,7 +1055,7 @@ pub fn run_single_flight(
     opts: RunOptions,
     argv: Vec<str>,
     stream_to_stdio: bool,
-) -> RunResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+) -> RunResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
     check_killswitch()?
     let total_t0 = std.perf.now_ns()
 
@@ -1118,7 +1118,7 @@ pub fn run_single_flight(
 
     // Fast path: no sync + no lane + mux socket specified -> reuse local mux agent directly
     if !do_sync && !has_lane && !opts.mux_sock.is_empty() {
-        if connect_or_spawn_mux(addr_str, key_path, opts.mux_sock) is .Some(mfd) {
+        if connect_or_spawn_mux(addr_str, key_path, opts.mux_sock, HostTrust.from_env("")) is .Some(mfd) {
             let exec_t0 = std.perf.now_ns()
             if opts.filter {
                 let (out_v, err_v, ex) = exec_filtered_via_mux_fd(
@@ -1188,7 +1188,7 @@ pub fn run_single_flight(
     // Single-flight authenticated encrypted session (lane prep + sync + exec + remote-filter over ONE TCP connection!)
     let kp = load_ed25519_keypair(key_path)?
     let conn_deadline_ns: u64 = if opts.timeout_ms > 0 { total_t0 + timeout_ms_to_ns(opts.timeout_ms) } else { 0u64 }
-    let conn_opt = ClientConn.connect_deadline(addr_str, kp, conn_deadline_ns)?
+    let conn_opt = dial_host_deadline(addr_str, kp, HostTrust.from_env(""), conn_deadline_ns)?
     let .Some(conn) = conn_opt else {
         let total_ms = (std.perf.now_ns() - total_t0) / 1_000_000u64
         return RunResult {

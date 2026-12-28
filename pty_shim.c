@@ -7,14 +7,18 @@
 #define _DARWIN_C_SOURCE
 #endif
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -23,6 +27,7 @@
 
 #ifdef __APPLE__
 #include <util.h>
+#include <libproc.h>
 #include <sys/sysctl.h>
 #include <sys/clonefile.h>
 #include <mach/mach.h>
@@ -695,5 +700,100 @@ int32_t bssh_pty_spawn_exec(
     *out_pid = (int32_t)pid;
     *out_stdout_fd = (int32_t)out_pipe[0];
     *out_stderr_fd = (int32_t)err_pipe[0];
+    return 0;
+}
+
+// Fills `out` with this process's direct children and returns how many were stored.
+static uint32_t bssh_list_children(pid_t *out, uint32_t cap) {
+    uint32_t n = 0;
+#ifdef __APPLE__
+    int got = proc_listchildpids(getpid(), out, (int)(cap * sizeof(pid_t)));
+    n = got > 0 ? (uint32_t)got : 0;
+    if (n > cap) n = cap;
+#elif defined(__linux__)
+    DIR *d = opendir("/proc");
+    if (!d) return 0;
+    struct dirent *ent;
+    pid_t self = getpid();
+    while (n < cap && (ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+        char path[64];
+        char buf[512];
+        (void)snprintf(path, sizeof(path), "/proc/%.20s/stat", ent->d_name);
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t r = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (r <= 0) continue;
+        buf[r] = 0;
+        // The command name may itself contain ')' or spaces: parse after the last ')'.
+        char *p = strrchr(buf, ')');
+        char state = 0;
+        int ppid = 0;
+        if (p && sscanf(p + 1, " %c %d", &state, &ppid) == 2 && ppid == (int)self && state != 'Z') {
+            out[n++] = (pid_t)atoi(ent->d_name);
+        }
+    }
+    closedir(d);
+#endif
+    return n;
+}
+
+// Number of running direct children (shells, jobs and foreground commands).
+int32_t bssh_pty_child_count(void) {
+    pid_t kids[256];
+    return (int32_t)bssh_list_children(kids, 256);
+}
+
+// Replaces this process image with `path`, keeping the PID so a supervisor sees no exit.
+// Kills remaining children first and leaks no descriptor except stdio. Returns only on failure.
+int32_t bssh_pty_reexec(const char *path, const uint8_t *argv_nul, uint32_t argv_nul_len, uint32_t argc) {
+    char *argv_ptrs[513];
+    uint32_t off = 0;
+    if (!path || !argv_nul || argc == 0 || argc > 512) {
+        return -EINVAL;
+    }
+    for (uint32_t i = 0; i < argc; i++) {
+        argv_ptrs[i] = (char *)(argv_nul + off);
+        while (off < argv_nul_len && argv_nul[off] != 0) off++;
+        if (off >= argv_nul_len) return -EINVAL;
+        off++;
+    }
+    argv_ptrs[argc] = NULL;
+    if (access(path, X_OK) != 0) {
+        return -errno;
+    }
+
+    pid_t kids[256];
+    uint32_t n = bssh_list_children(kids, 256);
+    for (uint32_t i = 0; i < n; i++) {
+        if (kids[i] <= 1) continue;
+        if (getpgid(kids[i]) == kids[i]) {
+            (void)kill(-kids[i], SIGKILL);
+        }
+        (void)kill(kids[i], SIGKILL);
+        (void)waitpid(kids[i], NULL, 0);
+    }
+
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0 || max_fd > 65536) max_fd = 65536;
+    for (int fd = 3; fd < (int)max_fd; fd++) {
+        int fl = fcntl(fd, F_GETFD, 0);
+        if (fl >= 0) (void)fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    }
+    sigset_t none;
+    sigemptyset(&none);
+    (void)sigprocmask(SIG_SETMASK, &none, NULL);
+    execv(path, argv_ptrs);
+    return -errno;
+}
+
+// Bounds every later blocking send/recv on a socket (0 = no limit).
+int32_t bssh_pty_socket_limit(int32_t fd, uint32_t limit_ms) {
+    struct timeval tv;
+    tv.tv_sec = (time_t)(limit_ms / 1000);
+    tv.tv_usec = (suseconds_t)((limit_ms % 1000) * 1000);
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) return -errno;
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) return -errno;
     return 0;
 }

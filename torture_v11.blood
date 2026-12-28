@@ -1,0 +1,567 @@
+namespace bssh
+
+// --- Torture Checks 24-27 (bssh 1.1): Host Keys, PTY Resume, Offload + Copy, Self-Upgrade ---
+//
+// Everything runs on loopback below the suite's temp directory. Checks 24-26 use in-process
+// daemons, so they also run under `blood test` before a binary exists; the parts that need a real
+// process (CLI exit codes, re-exec) use the built binary and say so when there is none.
+
+priv fn expect(ok: bool, what: str) fails { BsshError } {
+    if !ok {
+        fail BsshError.Proto { msg: "expected $what" }
+    }
+}
+
+priv fn write_test_file(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { BsshError } {
+    let dir_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+    if dir_opt is .Some(dir) {
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_err(e) }
+    }
+    write_file_atomic_mode(path, data, mode)?
+}
+
+priv fn file_there(path: str) -> bool needs { std.sys.Fs } {
+    stat_followed(path) is .Some(_)
+}
+
+/// A bssh binary of exactly this version: this process itself, or `./bssh`.
+priv fn built_binary() -> Option<str> needs { std.sys.Process } {
+    let candidates: Vec<str> = Vec.new()
+    if (try { std.sys.Process.self_path()? }) is .Ok(own) {
+        candidates.push(own.clone())
+    }
+    candidates.push("./bssh")
+    for c in candidates {
+        // The test runner is no bssh: only ask files that carry the name.
+        if basename_of(c) != "bssh" {
+            continue
+        }
+        let r: Result<(u8, str, str), BsshError> = try { run_bssh_bin(c, "/nonexistent", ["--version"])? }
+        if r is .Ok(out) && out.1.trim() == "bssh $BSSH_VERSION" {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+priv fn listen_loopback(port: u16) -> (std.os.Fd, str) needs { std.sys.Net } fails { BsshError } {
+    let fd = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 })?
+    } catch {
+        e => fail io_err(e)
+    }
+    let p_res: Result<u16, std.sys.IoError> = try { std.sys.Net.local_port(fd)? }
+    match p_res {
+        .Ok(p) => (move fd, "127.0.0.1:$p"),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail io_err(e)
+        }
+    }
+}
+
+// Which body `with_v11_daemon` runs against its daemon.
+@derive(Copy)
+priv enum V11Body {
+    FirstContact,
+    Impostor,
+    KeylessDaemon,
+    OffloadAndCopy,
+}
+
+priv struct V11Ctx {
+    root: str,
+    key_path: str,
+    kp: Ed25519Keypair,
+    auth_keys: Vec<AuthorizedKey>,
+    trust: HostTrust,
+    bin: Option<str>,
+}
+
+/// Serves an in-process daemon with `host_key` on loopback `port` (0 = any) while `body` runs.
+/// Returns the address and the body's detail text.
+priv fn with_v11_daemon(
+    ctx: V11Ctx,
+    port: u16,
+    host_key: Option<Ed25519Keypair>,
+    body: V11Body,
+) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let (listener, addr) = listen_loopback(port)?
+    let lch = std.sync.Channel.new<std.os.Fd>(1)
+    push_fd_ch(lch, move listener)
+    let stop = Atomic.new(false)
+    let conns = Atomic.new(0u64)
+    let pol = DaemonPolicy { home_dir: ctx.root.clone(), started_ns: std.perf.now_ns(), host_key }
+    let res: Result<str, BsshError> = .Err(BsshError.Proto { msg: "uninit" })
+    scope {
+        let daemon = fork {
+            if (try { lch.recv()? }) is .Ok(lfd) {
+                let _ = try {
+                    serve_daemon_full(move lfd, .None, "", ctx.auth_keys, 0, pol, stop, conns)?
+                    true
+                } catch {
+                    BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
+                }
+            }
+        }
+        res = try {
+            match body {
+                .FirstContact => v11_first_contact(ctx, addr)?,
+                .Impostor => v11_impostor(ctx, addr)?,
+                .KeylessDaemon => v11_keyless(ctx, addr)?,
+                .OffloadAndCopy => v11_offload_and_copy(ctx, addr)?,
+            }
+        }
+        stop.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move daemon)
+    }
+    std.sync.Channel.close_drain(move lch) { move fd => std.sys.Net.close_quiet(move fd) }
+    match res {
+        .Ok(detail) => (addr, detail),
+        .Err(e) => fail e,
+    }
+}
+
+// --- Check 24: known_hosts ---
+
+/// Dials and reports the refusal text, or `.None` when the connection was accepted.
+priv fn dial_refusal(addr: str, kp: Ed25519Keypair, trust: HostTrust) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process } fails { BsshError } {
+    let r: Result<ClientConn, BsshError> = try { dial_host(addr, kp, trust)? }
+    match move r {
+        .Ok(c) => {
+            ClientConn.close(move c)
+            .None
+        }
+        .Err(BsshError.HostKey { msg }) => .Some(msg.clone()),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn v11_first_contact(ctx: V11Ctx, addr: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process } fails { BsshError } {
+    let strict = ctx.trust.clone()
+    strict.strict = true
+    expect(dial_refusal(addr, ctx.kp, strict)? is .Some(_), "strict mode to refuse an unknown host")?
+    expect(!file_there(ctx.trust.known_hosts_path), "a refused host to leave no pin")?
+
+    expect(dial_refusal(addr, ctx.kp, ctx.trust)? is .None, "first contact to be trusted and pinned")?
+    let st = try { std.sys.Fs.lstat(ctx.trust.known_hosts_path)? } catch { e => fail io_err(e) }
+    expect((st.mode & 0o777u16) == 0o600u16, "known_hosts to have mode 0600")?
+    expect(find_pinned_key(load_known_hosts(ctx.trust.known_hosts_path)?, addr) is .Some(_), "a pin for the dialed address")?
+    expect(dial_refusal(addr, ctx.kp, strict)? is .None, "strict mode to accept the pinned host")?
+    ""
+}
+
+priv fn v11_impostor(ctx: V11Ctx, addr: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process } fails { BsshError } {
+    let before = find_pinned_key(load_known_hosts(ctx.trust.known_hosts_path)?, addr)
+    let why = dial_refusal(addr, ctx.kp, ctx.trust)? ?? ""
+    expect(why.contains("man-in-the-middle"), "a changed host key to be refused with a MITM warning, got '$why'")?
+    expect(find_pinned_key(load_known_hosts(ctx.trust.known_hosts_path)?, addr) == before, "a refusal to keep the old pin")?
+
+    let cli = "API only, no built binary"
+    if ctx.bin is .Some(bin) {
+        let cfg = std.path.join(ctx.root, "v11_client")
+        let (code, out, err) = run_bssh_bin(bin, cfg, ["exec", addr.clone(), "--key", ctx.key_path.clone(), "--", "echo", "leaked"])?
+        expect(code != 0u8 && !out.contains("leaked") && err.contains("man-in-the-middle"), "CLI to refuse (exit=$code)")?
+        let (rc, _, rerr) = run_bssh_bin(bin, cfg, ["known-hosts", "remove", addr.clone()])?
+        expect(rc == 0u8, "known-hosts remove to succeed: $rerr")?
+        cli = "CLI exit=$code"
+    } else {
+        expect(remove_known_host(ctx.trust.known_hosts_path, [addr.clone()])?, "the pin to be removed")?
+    }
+    expect(dial_refusal(addr, ctx.kp, ctx.trust)? is .None, "the new key to be pinned after removal")?
+    expect(find_pinned_key(load_known_hosts(ctx.trust.known_hosts_path)?, addr) != before, "a new pin after rotation")?
+    cli
+}
+
+/// A daemon that offers no key at a pinned address could be an attacker imitating bssh 0.1.
+priv fn v11_keyless(ctx: V11Ctx, addr: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process } fails { BsshError } {
+    expect(dial_refusal(addr, ctx.kp, ctx.trust)? is .Some(_), "a pinned host without a host key to be refused")?
+    let accept = ctx.trust.clone()
+    accept.accept_new = true
+    expect(dial_refusal(addr, ctx.kp, accept)? is .None, "--accept-new-host-key to allow it once")?
+    ""
+}
+
+priv fn check_24_known_hosts(ctx: V11Ctx) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let (addr, _) = with_v11_daemon(ctx, 0u16, .Some(generate_ed25519_keypair()?), .FirstContact)?
+    let port = parse_remote_addr(addr)?.port()
+    let (_, cli) = with_v11_daemon(ctx, port, .Some(generate_ed25519_keypair()?), .Impostor)?
+    let _ = with_v11_daemon(ctx, port, .None, .KeylessDaemon)?
+    "TOFU pin (0600), strict refusal, changed key + key-less downgrade hard-refused with MITM warning ($cli), known-hosts remove re-pins"
+}
+
+// --- Check 25: byte-exact PTY resume ---
+
+/// Appends live output to `seen` until it holds `needle`; the session is closed on failure.
+priv fn collect_until(
+    move sess: PtyClientSession,
+    needle: str,
+    mut seen: std.bytes.Bytes,
+) -> PtyClientSession needs { std.sys.Net, PtyShim } fails { BsshError } {
+    if std.text.from_utf8_lossy(seen).contains(needle) {
+        return move sess
+    }
+    let r: Result<str, BsshError> = try { sess.read_until(needle, 10_000)? }
+    match r {
+        .Ok(text) => {
+            seen.push_str(text)
+            move sess
+        }
+        .Err(e) => {
+            PtyClientSession.drop_abruptly(move sess)
+            fail e.clone()
+        }
+    }
+}
+
+priv fn check_25_pty_offset_resume(ctx: V11Ctx, addr: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } fails { BsshError } {
+    let name = "v11_resume"
+    let seen = std.bytes.Bytes.new()
+    let sess = PtyClientSession.open(addr, ctx.kp, PtyOpenReq { name: name.clone(), shell: "/bin/sh", cwd: ctx.root.clone(), rows: 24u16, cols: 80u16, attach_if_exists: false })?
+    seen.push_bytes(sess.replay)
+    let started: Result<(), BsshError> = try {
+        sess.send_input("i=0; while [ $$i -lt 4000 ]; do i=$$((i+1)); echo \"row-$$i-end\"; done; echo ALL-\"\"DONE\n")?
+    }
+    if started is .Err(e) {
+        PtyClientSession.drop_abruptly(move sess)
+        fail e.clone()
+    }
+    // Drop the connection in the middle of the output again and again.
+    let slowest_us: u64 = 0
+    let exact_starts = true
+    let drops: u64 = 6
+    for k in 0..drops {
+        sess = collect_until(move sess, "row-${(k + 1) * 400}-end", mut seen)?
+        let cursor = PtyCursor { session: name.clone(), session_id: sess.session_id, seq_next: sess.seq_next, rows: 24u16, cols: 80u16 }
+        PtyClientSession.drop_abruptly(move sess)
+        let t0 = std.perf.now_ns()
+        sess = resume_pty_session(addr, ctx.kp, ctx.trust, cursor)?
+        slowest_us = std.num.max(slowest_us, (std.perf.now_ns() - t0) / 1000u64)
+        exact_starts = exact_starts && sess.seq_next - sess.replay.len() == cursor.seq_next
+        seen.push_bytes(sess.replay)
+    }
+    sess = collect_until(move sess, "ALL-DONE", mut seen)?
+    let seq_next = sess.seq_next
+    PtyClientSession.detach_and_close(move sess)
+    expect(exact_starts, "every replay to start at the exact next byte")?
+
+    // The daemon's ring still holds the whole session: what we collected must equal it byte for byte.
+    let full = PtyClientSession.attach(addr, ctx.kp, PtyAttachReq { name: name.clone(), rows: 24u16, cols: 80u16 })?
+    let truth = full.replay.clone()
+    let stale = PtyCursor { session: name.clone(), session_id: 1, seq_next, rows: 24u16, cols: 80u16 }
+    PtyClientSession.detach_and_close(move full)
+    let got = seen.into_vec()
+    let n = std.num.min(truth.len(), got.len())
+    expect(got.len() == seq_next && got[0..n] == truth[0..n], "zero missed and zero repeated bytes (${got.len()} collected, $seq_next streamed)")?
+
+    let other = resume_pty_session(addr, ctx.kp, ctx.trust, stale)?
+    let whole = other.replay.len() >= truth.len()
+    PtyClientSession.detach_and_close(move other)
+    expect(whole, "an offset of another session to replay the full ring")?
+    let _ = kill_pty_by_name(addr, ctx.kp, name)?
+    expect(slowest_us < 5_000_000u64, "resume within the 5000ms watchdog (${slowest_us}us)")?
+    "$drops drops mid-output: ${got.len()} bytes byte-identical to the session (0 missed, 0 repeated), slowest resume ${slowest_us}us"
+}
+
+priv fn kill_pty_by_name(addr: str, kp: Ed25519Keypair, name: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { BsshError } {
+    let conn = ClientConn.connect(addr, kp)?
+    let r: Result<PtyKillResp, BsshError> = try {
+        write_encrypted_frame(conn.fd, mut conn.tx, FT_PTY_KILL_REQ, 0u16, 1u32, encode_pty_kill_req(PtyKillReq { name: name.clone() }))?
+        decode_pty_kill_resp(read_encrypted_frame(conn.fd, mut conn.rbuf, mut conn.rx)?.payload)?
+    }
+    ClientConn.close(move conn)
+    match r {
+        .Ok(k) => k.ok,
+        .Err(e) => fail e,
+    }
+}
+
+// --- Check 26: offload + copy ---
+
+priv fn copy_refused(conn_addr: str, ctx: V11Ctx, upload: bool, local: str, remote: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } fails { BsshError } {
+    let c = dial_host(conn_addr, ctx.kp, ctx.trust)?
+    let r: Result<FileCopy, BsshError> = if upload { try { c.put_file(local, remote)? } } else { try { c.get_file(remote, local)? } }
+    ClientConn.close(move c)
+    r is .Err(BsshError.Sync { .. })
+}
+
+priv fn v11_offload_and_copy(ctx: V11Ctx, addr: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let proj = std.path.join(ctx.root, "v11_proj")
+    write_test_file(std.path.join(proj, "src/a.txt"), "alpha\n", 0o644u32)?
+    write_test_file(std.path.join(proj, "src/b.txt"), "beta\n", 0o644u32)?
+    write_test_file(std.path.join(proj, "run.sh"), "#!/bin/sh\ncat src/*.txt\n", 0o755u32)?
+    write_test_file(std.path.join(proj, "sub/.gitignore"), "gen/\n", 0o644u32)?
+    let unwanted: Vec<str> = [".venv/bin/python", "node_modules/m.js", "target/debug/x", "lib.dylib", "lib.so", ".env", ".env.local", "id.pem", "sub/gen/out.txt", "__pycache__/m.pyc"]
+    for u in unwanted {
+        write_test_file(std.path.join(proj, u), "must stay local\n", 0o644u32)?
+    }
+
+    let opts = OffloadOptions {
+        dir: proj.clone(),
+        lane: "t26",
+        remote_root: std.path.join(ctx.root, "v11_remote"),
+        cmd: "find . -type f | sort; mkdir -p cache out; echo run >> cache/runs; ./run.sh > out/result.txt; echo \"runs=$$(grep -c run cache/runs)\"",
+        pulls: ["out/result.txt:${std.path.join(ctx.root, "v11_pulled.txt")}"],
+        filter: false,
+        timeout_ms: 60_000,
+    }
+    let r1 = run_offload("loop", addr, ctx.key_path, opts, ctx.trust, false)?
+    expect(r1.ok && r1.stdout.contains("runs=1"), "first offload to succeed: ${r1.error} ${r1.stderr}")?
+    for u in unwanted {
+        expect(!r1.stdout.contains("./$u"), "$u to stay local")?
+    }
+    expect(r1.sync_files == 4 && r1.secret_fenced + r1.ignored >= unwanted.len(), "exactly 4 synced files, got ${r1.sync_files}")?
+    let art = r1.pulled_artifacts[0]
+    let pulled = try { std.sys.Fs.read(art.local)? } catch { e => fail io_err(e) }
+    expect(art.verified && art.sha256 == std.enc.hex_32(std.crypto.sha256(pulled)) && std.text.from_utf8_lossy(pulled) == "alpha\nbeta\n", "a verified artifact")?
+
+    // Second run: warm cache kept, deleted source gone, only the change travels, exit code kept.
+    try { std.sys.Fs.remove(std.path.join(proj, "src/b.txt"))? } catch { e => fail io_err(e) }
+    write_test_file(std.path.join(proj, "src/a.txt"), "ALPHA\n", 0o644u32)?
+    opts.cmd = "${opts.cmd}; exit 3"
+    let r2 = run_offload("loop", addr, ctx.key_path, opts, ctx.trust, false)?
+    expect(r2.exit_code == 3u8 && r2.stdout.contains("runs=2") && !r2.stdout.contains("src/b.txt"), "a warm workspace without the deleted file")?
+    let again = try { std.sys.Fs.read(art.local)? } catch { e => fail io_err(e) }
+    expect(r2.sync_sent == 1 && std.text.from_utf8_lossy(again) == "ALPHA\n", "one changed file sent and the new artifact pulled")?
+
+    // Timeout: exit 124 and no survivor, even one that left the foreground.
+    let pid_file = std.path.join(ctx.root, "v11_orphan.pid")
+    opts.cmd = "sleep 300 & echo $$! > '$pid_file'; wait"
+    opts.timeout_ms = 700
+    let r3 = run_offload("loop", addr, ctx.key_path, opts, ctx.trust, false)?
+    expect(r3.timed_out && r3.exit_code == 124u8, "exit 124 on timeout, got ${r3.exit_code}")?
+    let orphan = try { std.num.parse_u64(std.sys.Fs.read_text(pid_file)?.trim())? } catch { _ => fail BsshError.Proto { msg: "timeout probe did not start" } }
+    let dummy: [i32; 1] = [-1i32]
+    let rdy: [u8; 1] = [0u8]
+    let gone = for _ in 0..500 {
+        if PtyShim.pid_alive(orphan.to_i32()) == 0 {
+            break true
+        }
+        let _ = PtyShim.poll_many(dummy, 0u32, 10i32, mut rdy)
+    } else {
+        false
+    }
+    expect(gone, "no orphan after the timeout")?
+    let here = Platform { os: r1.os.clone(), arch: r1.arch.clone() }
+    let elsewhere = Platform { os: if r1.os == "linux" { "macos" } else { "linux" } }
+    expect(platform_mismatch(here, elsewhere) is .Some(_) && platform_mismatch(here, here) is .None, "platform filtering")?
+
+    // Copy both ways: parity, exec bit, delta, secret fence.
+    let blob = random_test_blob(2_500_000)?
+    let up = std.path.join(ctx.root, "v11_blob")
+    let there = std.path.join(ctx.root, "v11_there/blob")
+    let back = std.path.join(ctx.root, "v11_back")
+    write_test_file(up, blob, 0o755u32)?
+    let c = dial_host(addr, ctx.kp, ctx.trust)?
+    let copies: Result<(FileCopy, FileCopy, FileCopy), BsshError> = try {
+        let a = c.put_file(up, there)?
+        let b = c.get_file(there, back)?
+        blob[1_500_000] = blob[1_500_000] ^ 1u8
+        write_test_file(up, blob, 0o755u32)?
+        (a, b, c.put_file(up, there)?)
+    }
+    ClientConn.close(move c)
+    let (a, b, d) = match copies {
+        .Ok(t) => t,
+        .Err(e) => fail e,
+    }
+    expect(a.chunks_sent == 3 && a.sha256 == b.sha256 && sha256_file(back)? == a.sha256, "a byte-identical round trip")?
+    expect(b.is_exec && stat_followed(back) is .Some(st) && (st.mode & 0o777u16) == 0o755u16, "the exec bit to survive")?
+    expect(d.chunks_sent == 1 && sha256_file(there)? == d.sha256, "one changed chunk to travel, got ${d.chunks_sent}")?
+    let env_file = std.path.join(proj, ".env")
+    let key_copy = std.path.join(ctx.root, "v11_innocent_name")
+    write_test_file(key_copy, "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n", 0o600u32)?
+    let sink = std.path.join(ctx.root, "v11_leak")
+    expect(copy_refused(addr, ctx, true, env_file, sink)?, "upload of .env to be refused")?
+    expect(copy_refused(addr, ctx, false, sink, env_file)?, "download of .env to be refused")?
+    expect(copy_refused(addr, ctx, true, key_copy, sink)? && copy_refused(addr, ctx, false, sink, key_copy)?, "private key content to be refused")?
+    expect(!file_there(sink), "no leaked file")?
+    "0/${unwanted.len()} platform or secret files sent, warm lane (runs=2, 1 file resent), --pull SHA-256 ok, timeout=124 with 0 orphans, cp 2.5MB up+down identical (0755, delta 1/3 chunks), secrets fenced"
+}
+
+priv fn random_test_blob(n: u64) -> Vec<u8> needs { std.sys.Random } fails { BsshError } {
+    try { std.sys.Random.bytes(n)? } catch { std.os.Errno { .. } => fail BsshError.Crypto { msg: "no system randomness" } }
+}
+
+priv fn check_26_offload_and_copy(ctx: V11Ctx) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let (_, detail) = with_v11_daemon(ctx, 0u16, .Some(generate_ed25519_keypair()?), .OffloadAndCopy)?
+    detail
+}
+
+// --- Check 27: self-upgrade ---
+
+/// The smallest header that names a platform this host is not.
+priv fn foreign_binary_header() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64)
+    if std.os.target_os() == 1 {
+        b.push_bytes([0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8, 2u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 62u8, 0u8])
+    } else {
+        b.push_bytes([0xCFu8, 0xFAu8, 0xEDu8, 0xFEu8, 0x0Cu8, 0u8, 0u8, 1u8])
+    }
+    b.push_bytes([0u8; 40])
+    b.into_vec()
+}
+
+priv fn read_state_addr(path: str) -> Option<DaemonStateJson> needs { std.sys.Fs, PtyShim } {
+    let dummy: [i32; 1] = [-1i32]
+    let rdy: [u8; 1] = [0u8]
+    for _ in 0..500 {
+        let st: Option<DaemonStateJson> = try { .Some(std.json.decode<DaemonStateJson>(std.sys.Fs.read_text(path)?)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None }
+        if st is .Some(s) && s.port != 0u16 {
+            return .Some(s.clone())
+        }
+        let _ = PtyShim.poll_many(dummy, 0u32, 10i32, mut rdy)
+    }
+    .None
+}
+
+priv fn upgrade_scenario(ctx: V11Ctx, dir: str, installed: str, state: DaemonStateJson) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let target: Vec<UpgradeTarget> = [UpgradeTarget { name: "loop", addr: state.addr.clone(), key_path: ctx.key_path.clone() }]
+    let old_sha = sha256_file(installed)?
+
+    // A different, still runnable build: one more byte, signed again where the OS wants that.
+    let next = std.path.join(dir, "next_build")
+    let bytes = try { std.sys.Fs.read(installed)? } catch { e => fail io_err(e) }
+    bytes.push(0u8)
+    write_test_file(next, bytes, 0o644u32)?
+    if std.os.target_os() == 1 {
+        let sign = std.sys.Command {
+            program: "/usr/bin/codesign",
+            args: ["-s", "-", "-f", next.clone()],
+            cwd: "",
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            timeout_ns: 30_000_000_000u64,
+        }
+        let _ = try { std.sys.Process.run_status(sign)? } catch { e => fail io_err(e) }
+    }
+    let new_sha = sha256_file(next)?
+    let foreign = std.path.join(dir, "foreign")
+    write_test_file(foreign, foreign_binary_header(), 0o755u32)?
+
+    let bad = run_upgrade(target, ctx.trust, UpgradeOptions { bin_path: foreign.clone() })?
+    expect(!bad.ok && bad.hosts[0].status == "refused", "a ${bad.binary_format} binary to be refused, got ${bad.hosts[0].status}")?
+    let forced = run_upgrade(target, ctx.trust, UpgradeOptions { bin_path: foreign, force: true })?
+    expect(!forced.ok && sha256_file(installed)? == old_sha, "a forced binary that cannot run to change nothing")?
+    let plan = run_upgrade(target, ctx.trust, UpgradeOptions { bin_path: next.clone(), dry_run: true })?
+    let p = plan.hosts[0]
+    expect(plan.ok && p.status == "planned" && p.old_sha256 == old_sha && !p.os.is_empty() && !p.arch.is_empty() && p.old_version == BSSH_VERSION, "a complete dry-run plan: ${p.detail}")?
+    expect(sha256_file(installed)? == old_sha, "--dry-run to change nothing")?
+
+    // A live shell defers the restart; without it the daemon reloads in place.
+    let sess = PtyClientSession.open_on(dial_host(state.addr, ctx.kp, ctx.trust)?, PtyOpenReq { name: "busy", shell: "/bin/sh", cwd: "", rows: 24u16, cols: 80u16, attach_if_exists: false })?
+    PtyClientSession.detach_and_close(move sess)
+    let up1 = run_upgrade(target, ctx.trust, UpgradeOptions { bin_path: next.clone() })?
+    expect(up1.ok && up1.hosts[0].status == "installed" && !up1.hosts[0].restarted, "a busy daemon to keep running: ${up1.hosts[0].status} ${up1.hosts[0].detail}")?
+    expect(sha256_file(installed)? == new_sha && sha256_file("${installed}.prev")? == old_sha, "the new binary in place and the old one kept")?
+    expect(kill_pty_by_name(state.addr, ctx.kp, "busy")?, "the shell to have survived the install")?
+
+    let up2 = run_upgrade(target, ctx.trust, UpgradeOptions { bin_path: next.clone(), restart_busy: true })?
+    let h = up2.hosts[0]
+    expect(up2.ok && h.status == "upgraded" && h.restarted && h.remote_sha256 == new_sha, "a reload into the new binary: ${h.status} ${h.detail}")?
+    expect(PtyShim.pid_alive(state.pid) != 0, "the daemon to keep its PID")?
+    let up3 = run_upgrade(target, ctx.trust, UpgradeOptions { bin_path: next })?
+    expect(up3.ok && up3.hosts[0].status == "current", "a repeated upgrade to be a no-op, got ${up3.hosts[0].status}")?
+    let mode_ok = stat_followed(installed) is .Some(st) && (st.mode & 0o777u16) == 0o755u16
+    expect(mode_ok, "mode 0755")?
+    "${bad.binary_format} refused on ${p.os}/${p.arch}, unrunnable --force build kept out, dry-run changed nothing, busy daemon deferred, staged + SHA-verified + reloaded in ${h.elapsed_ms}ms with the same PID"
+}
+
+priv fn check_27_self_upgrade(ctx: V11Ctx) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let (fmt, os, _) = detect_binary_platform(foreign_binary_header())
+    expect(fmt != "unknown" && upgrade_refusal(BinaryInfo { size: 1, sha256: "", format: fmt, os: os.clone(), archs: ["arm64", "x86_64"] }, if os == "linux" { "macos" } else { "linux" }, "arm64") is .Some(_), "the platform guard to refuse")?
+    let .Some(bin) = ctx.bin else {
+        return "platform guard ok; live upgrade SKIPPED: build ./bssh and run `./bssh torture-check --all`"
+    }
+    let dir = std.path.join(ctx.root, "v11_upgrade")
+    let installed = std.path.join(dir, "bin/bssh")
+    write_test_file(installed, try { std.sys.Fs.read(bin)? } catch { e => fail io_err(e) }, 0o755u32)?
+    let auth = std.path.join(dir, "authorized_keys")
+    write_test_file(auth, encode_openssh_pubkey_line(ctx.kp.pubkey, "t"), 0o644u32)?
+    let state_path = std.path.join(dir, "state.json")
+    let cmd = std.sys.Command {
+        program: "/usr/bin/env",
+        args: [
+            "HOME=$dir",
+            installed.clone(),
+            "daemon",
+            "--listen", "127.0.0.1:${pick_free_port()?}",
+            "--authorized-keys", auth,
+            "--config-dir", std.path.join(dir, "cfg"),
+            "--state-file", state_path.clone(),
+        ],
+        cwd: "",
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+    let sopts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = try { std.sys.spawn_io(cmd, sopts)? } catch { e => fail io_err(e) }
+    let res: Result<str, BsshError> = try {
+        match read_state_addr(state_path) {
+            .Some(st) => upgrade_scenario(ctx, dir, try { std.sys.Fs.resolve(installed)? } catch { e => fail io_err(e) }, st)?,
+            .None => fail BsshError.Io { msg: "the test daemon did not start" },
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    match res {
+        .Ok(d) => d,
+        .Err(e) => fail e,
+    }
+}
+
+/// A reloaded daemon must come back on the same address, so its port cannot be 0.
+priv fn pick_free_port() -> u16 needs { std.sys.Net } fails { BsshError } {
+    free_loopback_port()?
+}
+
+// --- Runner ---
+
+priv fn record_check(name: str, t0: u64, res: Result<str, BsshError>, mut checks: Vec<TortureCheckItem>, mut passed: u64) {
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    match res {
+        .Ok(detail) => {
+            passed = passed + 1
+            checks.push(TortureCheckItem { name: name.clone(), passed: true, detail: detail.clone(), elapsed_ms })
+        }
+        .Err(e) => checks.push(TortureCheckItem { name: name.clone(), passed: false, detail: error_text(e), elapsed_ms }),
+    }
+}
+
+/// Runs checks 24-27; `addr` is the suite's shared daemon.
+pub fn run_v11_checks(
+    root: str,
+    addr: str,
+    key_path: str,
+    kp: Ed25519Keypair,
+    auth_keys: Vec<AuthorizedKey>,
+    mut checks: Vec<TortureCheckItem>,
+    mut passed: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
+    let ctx = V11Ctx {
+        root: root.clone(),
+        key_path: key_path.clone(),
+        kp,
+        auth_keys: auth_keys.clone(),
+        trust: HostTrust.in_dir(std.path.join(root, "v11_client")),
+        bin: built_binary(),
+    }
+    let t24 = std.perf.now_ns()
+    let r24: Result<str, BsshError> = try { check_24_known_hosts(ctx)? }
+    record_check("known_hosts_pin_mitm_and_rotation", t24, r24, mut checks, mut passed)
+    let t25 = std.perf.now_ns()
+    let r25: Result<str, BsshError> = try { check_25_pty_offset_resume(ctx, addr)? }
+    record_check("pty_byte_offset_resume", t25, r25, mut checks, mut passed)
+    let t26 = std.perf.now_ns()
+    let r26: Result<str, BsshError> = try { check_26_offload_and_copy(ctx)? }
+    record_check("offload_pull_and_cp_parity", t26, r26, mut checks, mut passed)
+    let t27 = std.perf.now_ns()
+    let r27: Result<str, BsshError> = try { check_27_self_upgrade(ctx)? }
+    record_check("self_upgrade_staged_and_guarded", t27, r27, mut checks, mut passed)
+}

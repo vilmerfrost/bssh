@@ -14,6 +14,8 @@ pub struct FleetHostConfig {
     pub user: str = "",
     pub hostname: str = "",
     pub ssh_port: u16 = 22u16,
+    /// `user@host[:port]` whose ssh carries the connection; already folded into `addr`.
+    pub tunnel_ssh: str = "",
 }
 
 @derive(std.Json)
@@ -216,6 +218,8 @@ pub fn parse_fleet_toml(text: str, home_dir: str) -> FleetConfig {
                 cur.name = fleet_unquote(vraw)
             } else if k == "addr" {
                 cur.addr = fleet_unquote(vraw)
+            } else if k == "tunnel_ssh" || k == "ssh_jump" {
+                cur.tunnel_ssh = fleet_unquote(vraw)
             } else if k == "key" || k == "identity_file" {
                 cur.key = expand_tilde_with_home(fleet_unquote(vraw), home_dir)
             } else if k == "tags" {
@@ -247,6 +251,9 @@ pub fn parse_fleet_toml(text: str, home_dir: str) -> FleetConfig {
 
     if has_host && !cur.name.is_empty() {
         hosts.push(move cur)
+    }
+    for i in 0..hosts.len() {
+        hosts[i].addr = tunnel_addr_for(hosts[i].tunnel_ssh, hosts[i].addr)
     }
     FleetConfig { hosts, groups }
 }
@@ -314,6 +321,7 @@ pub fn load_fleet_config_with_home(config_dir: str, home_dir: str) -> FleetConfi
                         user: h.user,
                         hostname: h.hostname,
                         ssh_port: h.ssh_port,
+                        tunnel_ssh: h.tunnel_ssh,
                     })
                 }
             }
@@ -570,9 +578,10 @@ pub fn ClientConn.query_sysinfo(mut c: ClientConn) -> (SysInfo, u64) needs { std
 pub fn query_host_sysinfo(
     addr_str: str,
     key_path: str,
-) -> (SysInfo, u64) needs { std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    trust: HostTrust,
+) -> (SysInfo, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
     let kp = load_ed25519_keypair(key_path)?
-    let conn = ClientConn.connect(addr_str, kp)?
+    let conn = dial_host(addr_str, kp, trust)?
     let res: Result<(SysInfo, u64), BsshError> = try { conn.query_sysinfo()? }
     ClientConn.close(move conn)
     match res {
@@ -584,7 +593,8 @@ pub fn query_host_sysinfo(
 priv fn probe_fleet_node_telemetry(
     h: FleetHostConfig,
     default_key: str,
-) -> FleetNodeTelemetry needs { std.sys.Net, std.sys.Random, std.sys.Fs } {
+    trust: HostTrust,
+) -> FleetNodeTelemetry needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } {
     let eff_key = if !h.key.is_empty() { h.key.clone() } else { default_key.clone() }
     if h.addr.is_empty() || h.ssh_fallback {
         return FleetNodeTelemetry {
@@ -610,7 +620,7 @@ priv fn probe_fleet_node_telemetry(
         }
     }
     let res: Result<(SysInfo, u64), BsshError> = try {
-        query_host_sysinfo(h.addr, eff_key)?
+        query_host_sysinfo(h.addr, eff_key, trust)?
     }
     match res {
         .Ok(pair) => {
@@ -674,7 +684,8 @@ priv fn probe_fleet_node_telemetry(
 pub fn probe_fleet_telemetry(
     hosts: [FleetHostConfig],
     default_key: str,
-) -> Vec<FleetNodeTelemetry> needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } {
+    trust: HostTrust,
+) -> Vec<FleetNodeTelemetry> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     let n = hosts.len()
     let out: Vec<FleetNodeTelemetry> = Vec.with_capacity(n)
     if n == 0 {
@@ -684,7 +695,7 @@ pub fn probe_fleet_telemetry(
         let tasks: Vec<std.tasks.Task<FleetNodeTelemetry, std.tasks.NoError>> = Vec.with_capacity(n)
         for idx in 0..n {
             let t = fork {
-                probe_fleet_node_telemetry(hosts[idx], default_key)
+                probe_fleet_node_telemetry(hosts[idx], default_key, trust)
             }
             tasks.push(move t)
         }
@@ -704,7 +715,8 @@ priv fn exec_on_one_group_host(
     cwd: str,
     timeout_ms: u64,
     filter: bool,
-) -> GroupHostExecResult needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs } {
+    trust: HostTrust,
+) -> GroupHostExecResult needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } {
     let t0 = std.perf.now_ns()
     let eff_key = if !h.key.is_empty() { h.key.clone() } else { default_key.clone() }
     if h.ssh_fallback || h.addr.is_empty() {
@@ -747,7 +759,7 @@ priv fn exec_on_one_group_host(
         }
     }
     let conn_deadline_ns: u64 = if timeout_ms > 0 { t0 + timeout_ms_to_ns(timeout_ms) } else { 0u64 }
-    let conn_res: Result<Option<ClientConn>, BsshError> = try { ClientConn.connect_deadline(h.addr, kp, conn_deadline_ns)? }
+    let conn_res: Result<Option<ClientConn>, BsshError> = try { dial_host_deadline(h.addr, kp, trust, conn_deadline_ns)? }
     let conn = match move conn_res {
         .Ok(.Some(c)) => move c,
         .Ok(.None) => {
@@ -870,7 +882,7 @@ pub fn run_group_exec(
     timeout_ms: u64,
     filter: bool,
     key_override: str,
-) -> GroupExecReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) -> GroupExecReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
     check_killswitch()?
     let t0 = std.perf.now_ns()
     let paths = resolve_bssh_paths_for(config_dir_override)
@@ -880,13 +892,14 @@ pub fn run_group_exec(
         fail BsshError.Config { msg: "no hosts found in fleet group '$group_spec' (check ${paths.config_dir}/fleet.toml)" }
     }
     let def_key = if !key_override.is_empty() { key_override } else { paths.key_path }
+    let trust = HostTrust.from_env(config_dir_override)
     let n = members.len()
     let results: Vec<GroupHostExecResult> = Vec.with_capacity(n)
     scope {
         let tasks: Vec<std.tasks.Task<GroupHostExecResult, std.tasks.NoError>> = Vec.with_capacity(n)
         for idx in 0..n {
             let t = fork {
-                exec_on_one_group_host(members[idx], def_key, argv, cwd, timeout_ms, filter)
+                exec_on_one_group_host(members[idx], def_key, argv, cwd, timeout_ms, filter, trust)
             }
             tasks.push(move t)
         }
@@ -921,7 +934,7 @@ pub fn run_group_update(
     group_spec: str,
     dry_run: bool,
     key_override: str,
-) -> GroupExecReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) -> GroupExecReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
     let sh_cmd = if dry_run {
         r#"os=$(uname -s); if [ "$os" = "Darwin" ]; then echo "[dry-run] macOS: brew update && brew outdated"; elif command -v apt-get >/dev/null 2>&1; then echo "[dry-run] Linux/apt: apt-get update && apt-get -s upgrade"; elif command -v dnf >/dev/null 2>&1; then echo "[dry-run] Linux/dnf: dnf check-update"; else echo "[dry-run] $os: no supported package manager detected"; fi"#
     } else {
