@@ -1,6 +1,6 @@
 namespace bssh
 
-// --- Torture Checks 28-31 (bssh 1.1 Slice 2): Stdin, Policy + `--back`, Mirror + Relay, Web ---
+// --- Torture Checks 28-32 (bssh 1.1 Slice 2): Stdin, Policy + `--back`, Mirror + Relay, Web, Policy Bypasses ---
 //
 // Each check runs its own hub (daemon plus web server) on loopback below the suite's temp
 // directory. Exit codes are checked through the built binary when there is one.
@@ -11,6 +11,7 @@ priv enum V12Body {
     Fence,
     MirrorRelay,
     Web,
+    Bypasses,
 }
 
 priv struct V12Hub {
@@ -68,6 +69,7 @@ priv fn with_v12_hub(ctx: V11Ctx, tag: str, body: V12Body) -> str needs { std.sy
                 .Fence => v12_fence(hub)?,
                 .MirrorRelay => v12_mirror_relay(hub)?,
                 .Web => v12_web(hub)?,
+                .Bypasses => v12_bypasses(hub)?,
             }
         }
         stop.store(true, std.sync.Ordering.Release)
@@ -578,9 +580,109 @@ priv fn v12_web(h: V12Hub) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Ran
     "page without external requests, live peek + KILL (401/403/404 guarded), passkey enrol + unlock, 6 forged sign-ins refused"
 }
 
+// --- Check 32: ways around the policy fence ---
+
+/// Runs every case with `--policy` and expects exit code 77.
+priv fn expect_denied(h: V12Hub, bin: str, policy: str, cases: [Vec<str>]) needs { std.sys.Process } fails { BsshError } {
+    for c in cases {
+        let args: Vec<str> = [c[0].clone(), "--policy=$policy"]
+        for a in c[1..] {
+            args.push(a.clone())
+        }
+        let (code, _, err) = run_bssh_bin(bin, h.cfg, args)?
+        expect(code == EXIT_POLICY_DENIED && err.contains("denied by policy"), "exit 77 for '${std.text.join(c, " ")}', got $code: $err")?
+    }
+}
+
+priv fn v12_mux_bypass(h: V12Hub, bin: str, policy: str) needs { std.sys.Process, std.sys.Fs } fails { BsshError } {
+    // A live socket that somebody opened without a policy, to a machine the policy may not know.
+    // The hub cannot stop while the agent holds its connection, so the agent leaves soon by itself.
+    let port = h.addr.split(":")
+    let sock = "/tmp/bssh_mux_p_${port[port.len() - 1]}.sock"
+    let key = std.path.join(h.cfg, "id_ed25519")
+    let far = "10.255.255.1:1"
+    let start = "\"$$1\" mux --addr \"$$2\" --key \"$$3\" --sock \"$$4\" --idle-timeout-s 3 >/dev/null 2>&1 & n=0; while [ ! -S \"$$4\" ] && [ $$n -lt 100 ]; do sleep 0.05; n=$$((n + 1)); done"
+    let _ = run_bssh_bin("/bin/sh", h.cfg, ["-c", start, "sh", bin.clone(), h.addr.clone(), key.clone(), sock.clone()])?
+    let (warm, wout, werr) = run_bssh_bin(bin, h.cfg, ["exec", h.addr.clone(), "-n", "--mux-sock", sock.clone(), "--", "echo", "via-mux"])?
+    expect(warm == 0u8 && wout.contains("via-mux"), "the mux socket to work without a policy: $werr")?
+    let fresh = "$sock.new"
+    let cases: Vec<Vec<str>> = [
+        ["mux", "--addr", far, "--key", key.clone(), "--sock", fresh.clone()],
+        ["mux", "--addr", "ssh+me@far.example/${h.addr}", "--key", key.clone(), "--sock", fresh.clone()],
+        ["exec", h.addr.clone(), "-n", "--mux-sock", sock.clone(), "--", "echo", "a"],
+        ["exec", h.addr.clone(), "-n", "--sudo", "--mux-sock", sock.clone(), "--", "echo", "a"],
+        ["exec", "@all", "-n", "--mux-sock", sock.clone(), "--", "echo", "a"],
+        ["run", h.addr.clone(), "-n", "--mux-sock", sock.clone(), "--", "echo", "a"],
+        ["run", h.addr.clone(), "-n", "--async", "--mux-sock", sock.clone(), "--", "echo", "a"],
+        ["ping", h.addr.clone(), "--count", "1", "--mux-sock", sock.clone()],
+    ]
+    expect_denied(h, bin, policy, cases)?
+    expect(!file_there(fresh), "a denied mux to open no socket")?
+    let calls = ""
+    for tool in ["bssh_exec", "bssh_run"] {
+        calls.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{\"addr\":\"${h.addr}\",\"mux_sock\":\"$sock\",\"argv\":[\"echo\",\"leaked\"]}}}\n")
+    }
+    let input = std.path.join(h.cfg, "mcp_calls")
+    write_test_file(input, calls, 0o600u32)?
+    let (_, mout, merr) = run_bssh_bin("/bin/sh", h.cfg, ["-c", "\"$$1\" mcp --policy \"$$2\" < \"$$3\"", "sh", bin.clone(), policy.clone(), input])?
+    expect(mout.split("(mux_sock)").len() == 3 && !mout.contains("leaked"), "both MCP tools to refuse mux_sock: $mout$merr")?
+    let (direct, dout, derr) = run_bssh_bin(bin, h.cfg, [h.addr.clone(), "--policy", policy.clone(), "-n", "--", "echo", "direct"])?
+    expect(direct == 0u8 && dout.contains("direct"), "the shorthand to work under a policy: $derr")?
+}
+
+priv fn v12_ssh_config_bypass(h: V12Hub, bin: str, policy: str) needs { std.sys.Process, std.sys.Fs } fails { BsshError } {
+    let conf = std.path.join(h.cfg, "ssh_config")
+    write_test_file(
+        conf,
+        "Host web-far\n  HostName 10.255.255.1\nHost web-denied\n  HostName 10.255.255.2\nHost web-chain\n  HostName web-far\nHost web-proxy\n  HostName 127.0.0.1\n  ProxyJump 10.255.255.1\nHost web-good\n  HostName 127.0.0.1\n  Port 1\n",
+        0o600u32,
+    )?
+    for name in ["web-far", "web-denied", "web-chain", "web-proxy"] {
+        let cases: Vec<Vec<str>> = [
+            ["exec", name.clone(), "-n", "--ssh-config", conf.clone(), "--", "echo", "a"],
+            ["exec", name.clone(), "-n", "--ssh-config", conf.clone(), "--fallback-ssh", "--", "echo", "a"],
+            ["run", name.clone(), "-n", "--ssh-config", conf.clone(), "--", "echo", "a"],
+        ]
+        expect_denied(h, bin, policy, cases)?
+    }
+    // Nothing listens on port 1: ssh itself fails, so the fence let the listed address through.
+    let (code, _, err) = run_bssh_bin(bin, h.cfg, ["exec", "web-good", "-n", "--policy", policy.clone(), "--ssh-config", conf.clone(), "--", "echo", "a"])?
+    expect(code == 255u8 && !err.contains("denied by policy"), "a listed address to reach ssh, got $code: $err")?
+}
+
+priv fn v12_bypasses(h: V12Hub) -> str needs { std.sys.Process, std.sys.Fs } fails { BsshError } {
+    let .Some(bin) = h.ctx.bin else {
+        return "covered by the policy unit tests, no built binary"
+    }
+    let hosts = std.path.join(h.cfg, "hosts_policy.toml")
+    write_test_file(hosts, "allowed_hosts = [\"127.0.0.1\", \"web-*\"]\ndenied_hosts = [\"10.255.255.2\"]\n", 0o600u32)?
+    v12_mux_bypass(h, bin, hosts)?
+    v12_ssh_config_bypass(h, bin, hosts)?
+
+    let work = std.path.join(h.ctx.root, "v12_work")
+    let outside = std.path.join(h.ctx.root, "v12_escape")
+    write_test_file(std.path.join(work, "in"), "x", 0o644u32)?
+    let dir_only = std.path.join(h.cfg, "dir_policy.toml")
+    write_test_file(dir_only, "allowed_cwd_prefixes = [\"$work\"]\n", 0o600u32)?
+    let with_cmds = std.path.join(h.cfg, "cmd_policy.toml")
+    write_test_file(with_cmds, "allowed_cwd_prefixes = [\"$work\"]\nallowed_cmd_prefixes = [\"echo\", \"sh\"]\n", 0o600u32)?
+    for policy in [dir_only.clone(), with_cmds] {
+        let cases: Vec<Vec<str>> = []
+        for op in [">", ">>", "1>", "2>", "&>", ">|", "<"] {
+            cases.push(["exec", h.addr.clone(), "-n", "--cwd", work.clone(), "--", "sh", "-c", "echo a $op $outside"])
+        }
+        cases.push(["run", h.addr.clone(), "-n", "--cwd", work.clone(), "--", "bash", "-c", "-e", "echo a>$outside"])
+        expect_denied(h, bin, policy, cases)?
+    }
+    expect(!file_there(outside), "no byte outside the allowed directory")?
+    let (ok, out, err) = run_bssh_bin(bin, h.cfg, ["exec", h.addr.clone(), "-n", "--policy", dir_only, "--cwd", work, "--", "sh", "-c", "echo merged 2>&1"])?
+    expect(ok == 0u8 && out.contains("merged"), "2>&1 to stay allowed: $err")?
+    "mux sockets refused in 8 commands and 2 MCP tools; 8 redirections refused under 2 policies with zero writes; 4 --ssh-config detours exit 77, a listed address passes"
+}
+
 // --- Runner ---
 
-/// Runs checks 28-31.
+/// Runs checks 28-32.
 pub fn run_v12_checks(
     root: str,
     key_path: str,
@@ -609,4 +711,7 @@ pub fn run_v12_checks(
     let t31 = std.perf.now_ns()
     let r31: Result<str, BsshError> = try { with_v12_hub(ctx, "web_hub", .Web)? }
     record_check("web_app_mission_control_and_passkeys", t31, r31, mut checks, mut passed)
+    let t32 = std.perf.now_ns()
+    let r32: Result<str, BsshError> = try { with_v12_hub(ctx, "bypass_hub", .Bypasses)? }
+    record_check("policy_bypass_mux_redirect_and_ssh_config", t32, r32, mut checks, mut passed)
 }

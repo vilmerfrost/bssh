@@ -17,7 +17,7 @@
 | **Slice 3:** Flagship daily-driver UX, iPhone 15 live terminal QOL, QR pairing, completions, service installer & zero-arg MCP | **Done** | `blood check` ok, `0` lint findings, `23/23` tests passing, `16/16` torture suite, `239 µs` dual CLI+WS live fan-out, `1 ms` `bssh doctor`, `0` external CDN URLs, `3.64 MB` idle daemon RSS |
 | **Slice 4:** Fleet Mesh Hub, 1-click multi-host iPhone switcher + auto-reconnect, `@groups` fan-out, live telemetry + `auto_pick` job broker, per-lane workspaces, safe sudo policy, port tunnels & clipboard | **Done** | `blood check` ok, `0` lint findings, **`25/25` tests passing**, **`22/22` torture suite**, **`76 µs` (`0.08 ms`) warm `SYSINFO` telemetry**, **`1.04 ms` (`1,040 µs`) federated hub WS host switch**, **`0` external CDN URLs**, **`3.91 MB` (`4,000 KB`) idle daemon RSS** |
 | **v1.1 Slice 1:** Host-key pinning, PTY byte-offset resume + auto-reconnect, ssh tunnels, `offload`, `cp`/`pull`, `upgrade` | **Done** | `blood check` ok, `0` lint findings, **`40/40` tests passing**, **`27/27` torture suite**, compatible with 0.1 clients and daemons |
-| **v1.1 Slice 2:** stdin forwarding, policy fence, `offload --back`, `mirror`, `agent-connect` relay, `pair-phone`, passkeys, web app with local echo and mission control | **Done** | `blood check` ok, `0` lint findings, **`54/54` tests passing**, **`31/31` torture suite**, compatible with v1.1 Slice 1 clients and daemons |
+| **v1.1 Slice 2:** stdin forwarding, policy fence, `offload --back`, `mirror`, `agent-connect` relay, `pair-phone`, passkeys, web app with local echo and mission control | **Done** | `blood check` ok, `0` lint findings, **`57/57` tests passing**, **`32/32` torture suite**, compatible with v1.1 Slice 1 clients and daemons |
 
 ## v1.1 Slice 2 Verification (Release Build, Loopback on One Mac)
 
@@ -27,6 +27,7 @@ New torture checks:
 - **29 `policy_fence_and_contained_back`:** denied hosts, directories, commands and timeouts exit `77` and leave no trace, also on an address where nothing listens; an unreadable policy refuses everything; `--back` refuses 6 unsafe names and local, nested and remote symlinks without writing a byte.
 - **30 `mirror_and_reverse_relay`:** passes send 3, 0 and 1 files and delete 1, ignored and secret files stay local, remote build output stays; a relayed machine shows up in `/api/fleet`, runs commands and returns 1.5 MB unchanged; another machine cannot take its name; it leaves the list when the link ends.
 - **31 `web_app_mission_control_and_passkeys`:** no external URL in the page; live output and KILL work and answer `401`, `403` and `404` where they must; a software passkey enrols and unlocks; 6 forged or replayed sign-ins are refused.
+- **32 `policy_bypass_mux_redirect_and_ssh_config`:** a denied `bssh mux`, a foreign mux socket in `exec`, `run`, `ping` and MCP, file redirections in scripts and four `--ssh-config` detours all exit `77` without a write; a listed address still reaches ssh.
 
 Checked by hand:
 

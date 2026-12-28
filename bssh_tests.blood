@@ -1038,7 +1038,7 @@ test "full_torture_suite_passes_100_percent" {
     provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
         let rep = run_torture_suite()?
         assert rep.ok
-        assert rep.passed == 31
-        assert rep.total == 31
+        assert rep.passed == 32
+        assert rep.total == 32
     }
 }

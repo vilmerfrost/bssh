@@ -384,6 +384,7 @@ priv fn handle_tool_call(
 
     if tool_name == "bssh_exec" {
         let res: Result<str, BsshError> = try {
+            Fence.from_env()?.refuse_mux_sock(get_opt_str_safe(args, "mux_sock")?)?
             let (addr, key, host_fb, eff_cfg) = mcp_resolve_endpoint(args, cfg)?
             let cwd = get_opt_str_safe(args, "cwd")?
             let timeout_ms = get_opt_timeout_ms_safe(args)?
@@ -577,6 +578,7 @@ priv fn handle_tool_call(
 
     if tool_name == "bssh_run" {
         let res: Result<str, BsshError> = try {
+            Fence.from_env()?.refuse_mux_sock(get_opt_str_safe(args, "mux_sock")?)?
             let group_arg = get_opt_str_safe(args, "group")?
             let auto_pick = get_opt_bool_safe(args, "auto_pick")?
             let need_ram_mb = get_opt_u64_safe(args, "need_ram_mb")?

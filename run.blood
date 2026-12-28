@@ -1093,6 +1093,7 @@ pub fn run_single_flight(
     stream_to_stdio: bool,
 ) -> RunResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
     let fence = enter_fenced()?
+    fence.refuse_mux_sock(opts.mux_sock)?
     fence.check_exec(effective_run_dir(opts), argv, opts.timeout_ms)?
     if !opts.sync_remote.is_empty() {
         fence.check_dir(opts.sync_remote)?

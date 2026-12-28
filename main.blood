@@ -1093,6 +1093,7 @@ priv fn cmd_mux(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
     if addr.is_empty() || key_path.is_empty() || sock_path.is_empty() {
         fail BsshError.Config { msg: "mux requires --addr, --key, and --sock" }
     }
+    Fence.from_env()?.check_mux(addr)?
     let stop_flag = Atomic.new(false)
     run_mux_agent(addr, key_path, sock_path, idle_timeout_s, HostTrust.from_env(""), stop_flag)?
     0u8
@@ -1159,6 +1160,8 @@ priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
     if argv.is_empty() {
         fail BsshError.Config { msg: "exec requires -- CMD [ARGS...]" }
     }
+    // Also for the branches below that would ignore the socket.
+    Fence.from_env()?.refuse_mux_sock(mux_sock)?
 
     let stdin_fd = cli_stdin_fd(no_stdin)
 
@@ -1367,6 +1370,8 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
     if argv.is_empty() {
         fail BsshError.Config { msg: "run requires -- CMD [ARGS...]" }
     }
+    // Also for the branches below that would ignore the socket.
+    Fence.from_env()?.refuse_mux_sock(mux_sock)?
 
     let stdin_fd = cli_stdin_fd(no_stdin)
 
@@ -2038,7 +2043,8 @@ priv fn cmd_host_shorthand(
             run_exec_command(
                 resolved.addr,
                 resolved.key_path,
-                resolved.mux_sock,
+                // Under a policy even our own socket is not reused: its host may have been re-pointed.
+                if fence.policies.is_empty() { resolved.mux_sock } else { "" },
                 ExecReq { cwd: cwd.clone(), timeout_ms, argv: argv.clone(), stdin_fd: cli_stdin_fd(no_stdin) },
                 !as_json,
             )?

@@ -90,7 +90,10 @@ BSSH_POLICY=agent.toml ./bssh exec build-1 --cwd /srv/work --timeout 5m -- make 
 
 - `allowed_cmd_prefixes` is the strong rule. Every command inside `sh -c '...'` must be listed, and `$(...)` is refused. Listing an interpreter such as `python3` allows everything it can run.
 - `denied_cmd_prefixes` looks through paths, `env`, `sudo` and shells, but it is a guard rail and can be tricked.
-- Shells and tunnels are checked as the commands `bssh shell` and `bssh port`.
+- With `allowed_cwd_prefixes` or `allowed_cmd_prefixes`, a script in `sh -c '...'` may not redirect to or from a file (`>`, `>>`, `<`, `2>`, `&>`, `>|`), also not inside quotes. `2>&1` is fine under `allowed_cwd_prefixes` alone.
+- `--mux-sock` and the MCP argument `mux_sock` are refused under every policy, because a socket does not prove which host answers.
+- A host from `--ssh-config` needs its name and its real address on `allowed_hosts`, and a proxy in that file is refused. In your own `~/.ssh/config` the name is enough. `denied_hosts` applies to the real address in both cases.
+- Shells, tunnels and mux agents are checked as the commands `bssh shell`, `bssh port` and `bssh mux`.
 - The check runs in the client. It stops mistakes and stray agents, not someone who holds your key and can change the environment.
 
 ## Copy Files
@@ -228,7 +231,7 @@ MCP exposes `bssh_offload` (same options and report as `bssh offload --json`), `
 
 ```sh
 blood check && blood lint && blood test
-./bssh torture-check --all                                         # 31/31 isolated multi-daemon loopback torture checks
+./bssh torture-check --all                                         # 32/32 isolated multi-daemon loopback torture checks
 ```
 
 [Design](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md)

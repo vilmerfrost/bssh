@@ -140,6 +140,59 @@ test "policy: the deny list looks through paths, wrappers and quotes" {
     assert !refused_command(p, ["git", "pull"]) && !refused_command(p, ["ls", "reboot"]) && !refused_script(p, "echo reboot")
 }
 
+test "policy: scripts may not redirect to files" {
+    for text in ["allowed_cwd_prefixes = [\"/srv\"]", "allowed_cmd_prefixes = [\"echo\", \"sh\", \"env\"]"] {
+        let p = parse_policy_toml(text, "t")?
+        for s in [
+            "echo a > /outside/file", "echo a>>/x", "cat < /x", "echo a 1>/x", "echo a 2> /x", "echo a &> /x", "echo a >| /x",
+            "echo a >& /x", "echo a >&1x", "echo a >&", "echo a 2>&1>/x", "eval 'echo a > /x'",
+        ] {
+            assert refused_script(p, s)
+        }
+        // More options may stand between `-c` and the script, and wrappers before the shell.
+        assert refused_command(p, ["/bin/bash", "-lc", "--", "echo a > /x"]) && refused_command(p, ["env", "A=1", "sh", "-c", "echo a > /x"])
+        assert !refused_script(p, "echo a") && !refused_command(p, ["echo", "a > b"])
+    }
+    let dirs = parse_policy_toml("allowed_cwd_prefixes = [\"/srv\"]", "t")?
+    assert !refused_script(dirs, "make 2>&1 | tail; exec 3>&-") && !refused_script(dirs, "make 2>&1")
+    let hosts = parse_policy_toml("allowed_hosts = [\"a\"]", "t")?
+    assert !refused_script(hosts, "echo a > /x")
+}
+
+test "policy: a mux socket and a raw mux address are refused" {
+    let none = Fence { policies: Vec.new() }
+    none.refuse_mux_sock("/tmp/s.sock")?
+    let one = Fence { policies: [parse_policy_toml("allowed_hosts = [\"127.0.0.1\"]\ndenied_hosts = [\"prod\"]", "t")?] }
+    one.refuse_mux_sock("")?
+    assert (try { one.refuse_mux_sock("/tmp/s.sock")? }) is .Err(BsshError.Policy { .. })
+    provide { std.sys.Host } {
+        one.check_mux("127.0.0.1:7722")?
+        for addr in ["10.0.0.9:7722", "ssh+me@far/127.0.0.1:7722"] {
+            assert (try { one.check_mux(addr)? }) is .Err(BsshError.Policy { .. })
+        }
+        let deny_only = Fence { policies: [parse_policy_toml("denied_hosts = [\"prod\"]", "t")?] }
+        assert (try { deny_only.check_host("box", "box", "ssh+me@prod/127.0.0.1:7722")? }) is .Err(BsshError.Policy { .. })
+        let cmds = Fence { policies: [parse_policy_toml("allowed_cmd_prefixes = [\"echo\"]", "t")?] }
+        assert (try { cmds.check_mux("127.0.0.1:7722")? }) is .Err(BsshError.Policy { .. })
+    }
+}
+
+priv fn refused_route(p: Policy, text: str, own_config: bool) -> bool {
+    let r: Result<(), BsshError> = try { p.check_ssh_route(parse_ssh_route("web-1", text), [], own_config)? }
+    r is .Err(BsshError.Policy { .. })
+}
+
+test "policy: the address behind an ssh name is checked too" {
+    let p = parse_policy_toml("allowed_hosts = [\"web-*\", \"10.0.0.5\", \"fd00::5\"]\ndenied_hosts = [\"10.0.0.9\"]", "t")?
+    assert !refused_route(p, "user me\nhostname 10.0.0.5\nport 2222\n", false) && !refused_route(p, "hostname fd00::5\nport 22\n", false)
+    assert refused_route(p, "hostname 10.0.0.6\nport 22\n", false) && refused_route(p, "hostname 10.0.0.9\nport 22\n", false)
+    assert refused_route(p, "hostname 10.0.0.5\nproxycommand nc 10.0.0.6 22\n", false) && refused_route(p, "hostname 10.0.0.5\nproxyjump far\n", false)
+    // The user's own ssh config: the listed name is enough, but a denied address stays denied.
+    assert !refused_route(p, "hostname 10.0.0.6\nproxyjump hop\n", true) && refused_route(p, "hostname 10.0.0.9\n", true)
+    let other = parse_policy_toml("max_timeout_ms = 5", "t")?
+    assert !refused_route(other, "hostname 10.0.0.6\nproxyjump hop\n", false)
+}
+
 test "back: names are split, cleaned and contained" {
     let ok = parse_back_specs(["dist/, ./a.txt", "dist"])?
     assert ok.len() == 2 && ok[0] == "dist" && ok[1] == "a.txt"

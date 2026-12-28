@@ -44,7 +44,7 @@
 
 7. **Stdin (`exec_stdin.blood`):** The client streams stdin in its own frames and keeps at most 1 MiB unacknowledged. The daemon acknowledges what the child has read, so a slow reader slows the client down. The frames need a capability bit; older daemons see the same exec request as before.
 
-8. **Policy fence (`policy.blood`):** A TOML file is read once per process and checked in every command before it dials. Everything fails closed. It runs in the client, so it guards against mistakes, not against a stolen key.
+8. **Policy fence (`policy.blood`):** A TOML file is read once per process and checked in every command before it dials. Everything fails closed. It runs in the client, so it guards against mistakes, not against a stolen key. What cannot be judged is refused: mux sockets, file redirections in scripts and proxies from `--ssh-config`. For ssh hosts, `ssh -G` says where a name leads, and the checked address is then pinned on the command line without ControlMaster reuse.
 
 9. **Contained `--back` (`back.blood`, `pty_shim.c`):** Files arrive in a private stage directory first. Each one is then moved into the project by walking the path with `openat` and `O_NOFOLLOW`, so a symlink planted locally or remotely cannot redirect a write.
 
