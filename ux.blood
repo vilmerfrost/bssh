@@ -479,6 +479,22 @@ pub fn load_all_hosts(
         }
     }
 
+    for alias in list_relayed_hosts(paths.config_dir) {
+        if !seen.contains(alias) {
+            seen.insert(alias.clone())
+            out.push(BsshHostConfig {
+                alias: alias.clone(),
+                addr: "${RELAY_ADDR_PREFIX}$alias",
+                key: "",
+                user: "",
+                hostname: "",
+                ssh_port: 22u16,
+                fallback_ssh: false,
+                source: "relay",
+            })
+        }
+    }
+
     // Only read ~/.ssh/config when explicitly provided OR not running in an isolated $BSSH_CONFIG_DIR
     if !ssh_config_override.is_empty() || !paths.isolated_env {
         let ssh_res: Result<SshConfig, BsshError> = try {
@@ -1124,6 +1140,7 @@ _bssh() {
     'run:Single-flight sync + exec + remote log filter'
     'ping:Measure encrypted RTT to daemon'
     'sync:Content-addressed delta file sync'
+    'mirror:Keep a remote directory equal to a local one while you edit'
     'offload:Sync this project, run a command elsewhere, pull artifacts back'
     'cp:Copy one file to or from a host (SHA-256 verified)'
     'pull:Fetch one file from a host'
@@ -1132,6 +1149,10 @@ _bssh() {
     'qr:Show scannable iPhone pairing QR code'
     'hosts:List configured hosts from hosts.toml & ssh config'
     'fleet:Ping all configured hosts in parallel'
+    'hub:Run the web hub that other machines and phones connect to'
+    'agent-connect:Connect this machine to a hub from behind NAT'
+    'pair-phone:Pair a phone through your own public address'
+    'passkeys:List or remove Face ID passkeys'
     'doctor:Run fast health diagnostics'
     'completion:Emit zsh/bash/fish tab-completion script'
     'service:Install/uninstall/inspect launchd or systemd service'
@@ -1140,7 +1161,7 @@ _bssh() {
     'mcp:Start stdio JSON-RPC 2.0 MCP server'
     'torture-check:Run loopback security & stress torture suite'
   )
-  flags=(--port --web-port --web-host --no-web --session --json --filter --sync --key --cwd --dry-run --out --fallback-ssh --all --dir --lane --cmd --pull --os --arch --raw --bin --via-ssh --strict-host-key --accept-new-host-key)
+  flags=(--port --web-port --web-host --no-web --session --json --filter --sync --key --cwd --dry-run --out --fallback-ssh --all --dir --lane --cmd --pull --back --policy --no-stdin --os --arch --raw --bin --via-ssh --strict-host-key --accept-new-host-key)
   if (( CURRENT == 2 )); then
     _describe 'subcommand' subcmds
     _bssh_hosts
@@ -1154,7 +1175,7 @@ _bssh() {
     completion)
       _values 'shell' zsh bash fish
       ;;
-    known-hosts)
+    known-hosts|passkeys)
       _values 'action' list remove --json
       ;;
     service)
@@ -1176,8 +1197,8 @@ _bssh_completions() {
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
-  subcmds="up down status shell attach ls kill exec run ping sync offload cp pull upgrade known-hosts qr hosts fleet doctor completion service daemon keygen mcp torture-check version help"
-  flags="--port --web-port --web-host --no-web --session --json --filter --sync --key --cwd --dry-run --out --fallback-ssh --all --dir --lane --cmd --pull --os --arch --raw --bin --via-ssh --strict-host-key --accept-new-host-key"
+  subcmds="up down status shell attach ls kill exec run ping sync mirror offload cp pull upgrade known-hosts qr hosts fleet hub agent-connect pair-phone passkeys doctor completion service daemon keygen mcp torture-check version help"
+  flags="--port --web-port --web-host --no-web --session --json --filter --sync --key --cwd --dry-run --out --fallback-ssh --all --dir --lane --cmd --pull --back --policy --no-stdin --os --arch --raw --bin --via-ssh --strict-host-key --accept-new-host-key"
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     hosts="local $(bssh hosts 2>/dev/null | awk '{print $1}')"
     COMPREPLY=( $(compgen -W "${subcmds} ${hosts}" -- "${cur}") )
@@ -1193,7 +1214,7 @@ _bssh_completions() {
       COMPREPLY=( $(compgen -W "zsh bash fish" -- "${cur}") )
       return 0
       ;;
-    known-hosts)
+    known-hosts|passkeys)
       COMPREPLY=( $(compgen -W "list remove --json" -- "${cur}") )
       return 0
       ;;
@@ -1219,13 +1240,13 @@ complete -F _bssh_completions bssh
     }
     if sh == "fish" {
         return r##"# bssh fish completion — bssh completion fish | source
-set -l bssh_subcmds up down status shell attach ls kill exec run ping sync offload cp pull upgrade known-hosts qr hosts fleet doctor completion service daemon keygen mcp torture-check version help
+set -l bssh_subcmds up down status shell attach ls kill exec run ping sync mirror offload cp pull upgrade known-hosts qr hosts fleet hub agent-connect pair-phone passkeys doctor completion service daemon keygen mcp torture-check version help
 complete -c bssh -f
 complete -c bssh -n "not __fish_seen_subcommand_from $bssh_subcmds" -a "$bssh_subcmds" -d "bssh command"
 complete -c bssh -n "not __fish_seen_subcommand_from $bssh_subcmds" -a "(bssh hosts 2>/dev/null | awk '{print \$1}')" -d "configured host"
 complete -c bssh -n "__fish_seen_subcommand_from attach kill shell" -a "(bssh ls 2>/dev/null | awk '{print \$1}')" -d "live PTY session"
 complete -c bssh -n "__fish_seen_subcommand_from completion" -a "zsh bash fish" -d "shell"
-complete -c bssh -n "__fish_seen_subcommand_from known-hosts" -a "list remove" -d "pinned host keys"
+complete -c bssh -n "__fish_seen_subcommand_from known-hosts passkeys" -a "list remove" -d "manage entries"
 complete -c bssh -n "__fish_seen_subcommand_from service" -a "install uninstall status" -d "service action"
 complete -c bssh -l json -d "JSON output"
 complete -c bssh -l session -a "(bssh ls 2>/dev/null | awk '{print \$1}')" -d "PTY session name"
@@ -1234,6 +1255,8 @@ complete -c bssh -l web-port -d "mobile web bridge port"
 complete -c bssh -l web-host -d "mobile web bind host or AUTO"
 complete -c bssh -l no-web -d "disable mobile web bridge"
 complete -c bssh -l filter -d "remote lossless-error log filter"
+complete -c bssh -l policy -r -F -d "policy file (TOML)"
+complete -c bssh -l back -d "file or directory to bring back"
 complete -c bssh -l dry-run -d "preview without writing"
 complete -c bssh -l out -d "custom output path"
 "##

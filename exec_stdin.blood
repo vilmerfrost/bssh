@@ -1,0 +1,337 @@
+namespace bssh
+
+// --- Stdin Forwarding for `bssh exec` / `bssh run` ---
+//
+// The client marks the exec request with `FLAG_EXEC_STDIN` and streams its stdin as
+// `FT_EXEC_STDIN` frames, closed by one `FT_EXEC_STDIN_EOF`. The daemon acknowledges every byte
+// the child accepted, and the client keeps at most `STDIN_WINDOW_BYTES` unacknowledged, so a slow
+// reader slows the client down instead of filling the daemon's memory.
+
+pub const STDIN_CHUNK_BYTES: u64 = 32_768
+pub const STDIN_WINDOW_BYTES: u64 = 1_048_576
+/// Acknowledgement that says "the child closed its stdin, stop sending".
+pub const STDIN_ACK_CLOSED: u32 = 0xFFFF_FFFFu32
+const STDIN_IDLE_MAX_NS: u64 = 10_000_000
+
+// --- Daemon Side ---
+
+/// How feeding a child ended. The regular output loops take over afterwards.
+@derive(Copy)
+pub struct StdinFeedEnd {
+    pub timed_out: bool = false,
+    /// The client went away or cannot be written to; the child must not see this as a clean EOF.
+    pub broken: bool = false,
+}
+
+priv struct ChildStdin {
+    open: bool,
+    pending: Vec<u8>,
+    off: u64,
+}
+
+/// Moves one step of client input into the child. Returns whether anything changed, or `.None`
+/// when the client disconnected before it sent EOF.
+priv fn feed_child_step(
+    mut child: std.sys.IoChild,
+    mut inp: ChildStdin,
+    stdin_ch: std.sync.Channel<Vec<u8>>,
+    ack: |u32| -> bool,
+) -> Option<bool> needs { std.sys.Process } {
+    if inp.off == inp.pending.len() {
+        let got = stdin_ch.try_recv()
+        if got is .Err(.Empty) {
+            return .Some(false)
+        }
+        let .Ok(chunk) = got else { return .None }
+        if chunk.is_empty() {
+            child.close_stdin()
+            inp.open = false
+            return .Some(true)
+        }
+        inp.pending = move chunk
+        inp.off = 0
+    }
+    let wrote: Result<u64, std.sys.IoError> = try { child.write_some(inp.pending[inp.off..inp.pending.len()])? }
+    match wrote {
+        .Ok(n) => {
+            inp.off = inp.off + n
+            if inp.off == inp.pending.len() && !ack(inp.pending.len().to_u32()) {
+                return .None
+            }
+            .Some(true)
+        }
+        .Err(ioe) => {
+            if ioe.kind is .WouldBlock {
+                return .Some(false)
+            }
+            // Like a shell pipe: a child that stops reading is no error (`yes | head -1`).
+            child.close_stdin()
+            inp.open = false
+            if ack(STDIN_ACK_CLOSED) { .Some(true) } else { .None }
+        }
+    }
+}
+
+/// Feeds `stdin_ch` to the child while passing on its output, until the child's stdin is closed or
+/// the child is done. `on_output(is_stderr, bytes)` returns `false` when the client is gone.
+pub fn feed_child_stdin(
+    mut child: std.sys.IoChild,
+    stdin_ch: std.sync.Channel<Vec<u8>>,
+    deadline_ns: u64,
+    ack: |u32| -> bool,
+    on_output: |bool, [u8]| -> bool,
+) -> StdinFeedEnd needs { std.sys.Process } {
+    let inp = ChildStdin { open: true, pending: Vec.new(), off: 0 }
+    let buf = std.bytes.Bytes.with_capacity(16_384)
+    let out_open = true
+    let err_open = true
+    let idle_ns: u64 = 0
+    while inp.open {
+        if deadline_ns > 0 && std.perf.now_ns() >= deadline_ns {
+            return StdinFeedEnd { timed_out: true }
+        }
+        let moved = false
+        match feed_child_step(mut child, mut inp, stdin_ch, ack) {
+            .Some(m) => {
+                moved = m
+            }
+            .None => return StdinFeedEnd { broken: true },
+        }
+        idle_ns = if moved { 0 } else { std.num.min(idle_ns * 2 + 100_000, STDIN_IDLE_MAX_NS) }
+
+        if out_open {
+            buf.clear()
+            let rd: Result<u64, std.sys.IoError> = try { child.read_stdout_within(mut buf, idle_ns)? }
+            match rd {
+                .Ok(n) => {
+                    out_open = n > 0
+                    if n > 0 {
+                        idle_ns = 0
+                        if !on_output(false, buf) {
+                            return StdinFeedEnd { broken: true }
+                        }
+                    }
+                }
+                .Err(ioe) => {
+                    out_open = ioe.kind is .TimedOut
+                }
+            }
+        }
+        if err_open {
+            buf.clear()
+            let rd: Result<u64, std.sys.IoError> = try { child.read_stderr_within(mut buf, if out_open { 0u64 } else { idle_ns })? }
+            match rd {
+                .Ok(n) => {
+                    err_open = n > 0
+                    if n > 0 {
+                        idle_ns = 0
+                        if !on_output(true, buf) {
+                            return StdinFeedEnd { broken: true }
+                        }
+                    }
+                }
+                .Err(ioe) => {
+                    err_open = ioe.kind is .TimedOut
+                }
+            }
+        }
+        if !out_open && !err_open {
+            let done: Result<Option<std.sys.Exit>, std.sys.IoError> = try { child.wait_within(idle_ns)? }
+            let running = match done {
+                .Ok(.Some(_)) => false,
+                .Ok(.None) => true,
+                .Err(ioe) => ioe.kind is .TimedOut,
+            }
+            if !running {
+                break
+            }
+        }
+    }
+    StdinFeedEnd {}
+}
+
+// --- Client Side ---
+
+/// Sends one exec request with `stdin_fd` attached and relays frames until the exit frame.
+/// Returns `.None` when `deadline_ns` (`0` = none) passes first. The remote exit ends the call even
+/// if local stdin is still open, so an idle pipe from a parent process never blocks it.
+priv fn ClientConn.exec_feeding_stdin(
+    mut c: ClientConn,
+    req_type: u8,
+    exit_type: u8,
+    wire: [u8],
+    stdin_fd: i32,
+    deadline_ns: u64,
+    on_output: |bool, [u8]| -> () fails E,
+) -> Option<Frame> needs { std.sys.Net, PtyShim } fails { BsshError, E } {
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    write_encrypted_frame(c.fd, mut c.tx, req_type, FLAG_EXEC_STDIN, sid, wire)?
+    let sock = c.fd.borrow().raw_fd()
+    let open = true
+    let credit = STDIN_WINDOW_BYTES
+    let chunk: Vec<u8> = Vec.filled<u8>(STDIN_CHUNK_BYTES, 0u8)
+    while true {
+        while buffered_frame_ready(c.rbuf)? {
+            let f = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+            if f.frame_type == FT_EXEC_STDOUT {
+                on_output(false, f.payload)?
+            } else if f.frame_type == FT_EXEC_STDERR {
+                on_output(true, f.payload)?
+            } else if f.frame_type == FT_EXEC_STDIN_ACK {
+                let pos: u64 = 0
+                let n = read_u32_at(f.payload, mut pos)?
+                if n == STDIN_ACK_CLOSED {
+                    open = false
+                } else {
+                    credit = std.num.min(credit + n.to_u64(), STDIN_WINDOW_BYTES)
+                }
+            } else if f.frame_type == exit_type {
+                return .Some(move f)
+            } else if f.frame_type == FT_ERROR {
+                fail BsshError.Proto { msg: "remote error: ${std.text.from_utf8_lossy(f.payload)}" }
+            } else {
+                fail BsshError.Proto { msg: "unexpected frame during exec: ${f.frame_type}" }
+            }
+        }
+        let wait_ms: u64 = 1_000
+        if deadline_ns > 0 {
+            let now = std.perf.now_ns()
+            if now >= deadline_ns {
+                return .None
+            }
+            wait_ms = std.num.min((deadline_ns - now) / 1_000_000u64 + 1, wait_ms)
+        }
+        let fds: [i32; 2] = [sock, stdin_fd]
+        let ready: [u8; 2] = [0u8, 0u8]
+        let watched: u32 = if open && credit >= STDIN_CHUNK_BYTES { 2u32 } else { 1u32 }
+        if PtyShim.poll_many(fds, watched, wait_ms.to_i32(), mut ready) <= 0 {
+            continue
+        }
+        if ready[0] != 0u8 {
+            let got = try { std.sys.Net.recv(c.fd, mut c.rbuf)? } catch { e => fail io_err(e) }
+            if got == 0 {
+                fail BsshError.Proto { msg: "unexpected EOF from peer" }
+            }
+        }
+        if ready[1] != 0u8 {
+            let n = PtyShim.read_fd(stdin_fd, mut chunk, STDIN_CHUNK_BYTES.to_u32(), 0i32)
+            if n > 0 {
+                credit = credit - n.to_u64()
+                write_encrypted_frame(c.fd, mut c.tx, FT_EXEC_STDIN, 0u16, sid, chunk[0..n.to_u64()])?
+            } else if n < 0 {
+                open = false
+                write_encrypted_frame(c.fd, mut c.tx, FT_EXEC_STDIN_EOF, 0u16, sid, "")?
+            }
+        }
+    }
+    .None
+}
+
+priv fn deliver_output(is_err: bool, data: [u8], stream_to_stdio: bool, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes) needs { std.sys.Stdio } fails { BsshError } {
+    if stream_to_stdio {
+        if is_err {
+            try { std.sys.Stdio.write_err_bytes(data)? } catch { e => fail io_err(e) }
+        } else {
+            try { std.sys.Stdio.write_out(data)? } catch { e => fail io_err(e) }
+        }
+    } else if is_err {
+        err.push_bytes(data)
+    } else {
+        out.push_bytes(data)
+    }
+}
+
+/// Whether this daemon takes stdin. For older ones, says so if there is input to lose.
+priv fn ClientConn.takes_stdin(c: ClientConn, stdin_fd: i32) -> bool needs { std.sys.Stdio, PtyShim } {
+    if stdin_fd < 0 {
+        return false
+    }
+    if (c.caps & CAP_EXEC_STDIN) != 0u32 {
+        return true
+    }
+    let probe: [u8; 1] = [0u8]
+    if PtyShim.read_fd(stdin_fd, mut probe, 1u32, 0i32) > 0 {
+        std.sys.Stdio.eprintln("bssh: warning: the remote daemon predates stdin forwarding, so stdin was NOT sent; run `bssh upgrade HOST --bin PATH`")
+    }
+    false
+}
+
+/// `exec_direct_deadline` that also forwards `req.stdin_fd` when it is set.
+pub fn ClientConn.exec_direct_stdin(
+    mut c: ClientConn,
+    req: ExecReq,
+    stream_to_stdio: bool,
+    explicit_deadline_ns: u64,
+) -> ExecResult needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, PtyShim } fails { BsshError } {
+    if !c.takes_stdin(req.stdin_fd) {
+        return c.exec_direct_deadline(req, stream_to_stdio, explicit_deadline_ns)?
+    }
+    let t0 = std.perf.now_ns()
+    let deadline_ns = exec_deadline_from(t0, req.timeout_ms, explicit_deadline_ns)
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let err = std.bytes.Bytes.with_capacity(256)
+    let exit = c.exec_feeding_stdin(FT_EXEC_REQ, FT_EXEC_EXIT, encode_exec_req(req), req.stdin_fd, deadline_ns) { is_err, data =>
+        deliver_output(is_err, data, stream_to_stdio, mut out, mut err)?
+    }?
+    let ex = match exit {
+        .Some(f) => decode_exec_exit(f.payload)?,
+        .None => ExecExit { code: 124u8, timed_out: true, elapsed_us: 0, err_msg: "command timed out after ${req.timeout_ms}ms (client deadline)" },
+    }
+    ExecResult {
+        exit_code: ex.code,
+        timed_out: ex.timed_out,
+        stdout: out.into_vec(),
+        stderr: err.into_vec(),
+        remote_elapsed_us: ex.elapsed_us,
+        total_elapsed_us: (std.perf.now_ns() - t0) / 1000u64,
+        err_msg: ex.err_msg,
+    }
+}
+
+/// `exec_filtered_direct` that also forwards `req.stdin_fd` when it is set.
+pub fn ClientConn.exec_filtered_stdin(
+    mut c: ClientConn,
+    req: FilteredExecReq,
+    stream_to_stdio: bool,
+) -> (Vec<u8>, Vec<u8>, FilteredExecExit) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, PtyShim } fails { BsshError } {
+    if !c.takes_stdin(req.stdin_fd) {
+        return c.exec_filtered_direct(req, stream_to_stdio)?
+    }
+    let t0 = std.perf.now_ns()
+    let deadline_ns = exec_deadline_from(t0, req.timeout_ms, 0u64)
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let err = std.bytes.Bytes.with_capacity(256)
+    let exit = c.exec_feeding_stdin(FT_EXEC_FILTERED_REQ, FT_EXEC_FILTERED_EXIT, encode_filtered_exec_req(req), req.stdin_fd, deadline_ns) { is_err, data =>
+        deliver_output(is_err, data, stream_to_stdio, mut out, mut err)?
+    }?
+    let ex = match exit {
+        .Some(f) => decode_filtered_exec_exit(f.payload)?,
+        .None => filtered_client_timeout_exit(req.timeout_ms, (std.perf.now_ns() - t0) / 1000u64, out.len() + err.len()),
+    }
+    (out.into_vec(), err.into_vec(), ex)
+}
+
+/// Client-side limit for one exec: explicit, or the command timeout plus the daemon's kill grace.
+priv fn exec_deadline_from(t0: u64, timeout_ms: u64, explicit_deadline_ns: u64) -> u64 {
+    if explicit_deadline_ns > 0 {
+        explicit_deadline_ns
+    } else if timeout_ms > 0 {
+        t0 + timeout_ms_to_ns(timeout_ms + client_timeout_grace_ms(timeout_ms))
+    } else {
+        0u64
+    }
+}
+
+/// Descriptor to forward for a CLI call, or `-1`: terminals, `/dev/null` and a closed stdin are not
+/// forwarded. Must run before anything else opens a file, because a closed stdin frees number 0.
+pub fn cli_stdin_fd(disabled: bool) -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+    if disabled || std.sys.Stdio.is_tty(0) {
+        return -1i32
+    }
+    let .Some(st) = std.sys.Stdio.stdin_stat() else { return -1i32 }
+    if stat_followed("/dev/null") is .Some(null) && null.inode == st.inode && null.dev == st.dev {
+        return -1i32
+    }
+    0i32
+}

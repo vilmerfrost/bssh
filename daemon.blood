@@ -1,6 +1,6 @@
 namespace bssh
 
-pub const DAEMON_CONN_WORKERS: u64 = 12
+pub const DAEMON_CONN_WORKERS: u64 = 24
 pub const STREAM_WORK_WORKERS: u64 = 12
 pub const EXEC_CHUNK_BYTES: u64 = 65_536
 
@@ -18,6 +18,8 @@ pub struct DaemonConfig {
     pub max_jobs: u32 = 4u32,
     pub allow_sudo: bool = false,
     pub config_dir: str = "",
+    /// Machines may register themselves with `bssh agent-connect`.
+    pub accept_relays: bool = false,
 }
 
 pub struct DaemonPolicy {
@@ -31,6 +33,7 @@ pub struct DaemonPolicy {
     pub host_key: Option<Ed25519Keypair> = .None,
     /// Hub connections to other machines refuse unpinned host keys.
     pub strict_host_key: bool = false,
+    pub accept_relays: bool = false,
     /// What `bssh upgrade` replaces and restarts; empty path = not reloadable (in-process daemons).
     pub boot: DaemonBoot = DaemonBoot {},
 }
@@ -81,8 +84,8 @@ pub fn send_encrypted_locked(
 }
 
 priv enum StreamWork {
-    Exec { stream_id: u32, payload: Vec<u8> },
-    FilteredExec { stream_id: u32, payload: Vec<u8> },
+    Exec { stream_id: u32, payload: Vec<u8>, stdin: Option<std.sync.Channel<Vec<u8>>> },
+    FilteredExec { stream_id: u32, payload: Vec<u8>, stdin: Option<std.sync.Channel<Vec<u8>>> },
     SyncManifest { stream_id: u32, flags: u16, payload: Vec<u8> },
     SyncBundle { stream_id: u32, flags: u16, payload: Vec<u8> },
     PtyForward { stream_id: u32, ch: std.sync.Channel<PtyEvent> },
@@ -129,7 +132,7 @@ pub fn send_best_effort(
         send_encrypted_locked(fd, tx_lock, frame_type, flags, stream_id, payload)?
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } | BsshError.Policy { .. } => false,
     }
 }
 
@@ -144,7 +147,7 @@ pub fn send_chunks_best_effort(
         send_chunks_locked(fd, tx_lock, frame_type, stream_id, data)?
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } | BsshError.Policy { .. } => false,
     }
 }
 
@@ -198,6 +201,7 @@ priv fn execute_stream_request(
     tx_lock: view Mutex<CipherState>,
     stream_id: u32,
     payload: [u8],
+    stdin_ch: Option<std.sync.Channel<Vec<u8>>>,
 ) needs { std.sys.Net, std.sys.Process, PtyShim } {
     let start_ns = std.perf.now_ns()
     let req_res: Result<ExecReq, BsshError> = try { decode_exec_req(payload)? }
@@ -219,7 +223,7 @@ priv fn execute_stream_request(
         timeout_ns: tmo_ns,
     }
     let spawn_opts = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null,
+        stdin: if stdin_ch.is_some() { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
         own_group: true,
@@ -246,8 +250,20 @@ priv fn execute_stream_request(
     let timed_out = false
     let net_broken = false
 
+    if stdin_ch is .Some(ch) {
+        let end = feed_child_stdin(
+            mut child,
+            ch,
+            deadline_ns,
+            { n => send_stdin_ack(fd, tx_lock, stream_id, n) },
+            { is_err, data => send_chunks_best_effort(fd, tx_lock, if is_err { FT_EXEC_STDERR } else { FT_EXEC_STDOUT }, stream_id, data) },
+        )
+        timed_out = end.timed_out
+        net_broken = end.broken
+    }
+
     // Stream stdout chunks directly while draining stderr non-blockingly and enforcing total deadline
-    while true {
+    while !timed_out && !net_broken {
         out_buf.clear()
         let rd_res: Result<u64, std.sys.IoError> = if deadline_ns > 0 {
             let now = std.perf.now_ns()
@@ -428,10 +444,46 @@ priv fn run_sync_bundle_work(
     let _ = send_best_effort(fd, tx_lock, FT_SYNC_BUNDLE_RESP, 0u16, stream_id, wire)
 }
 
+priv fn release_stdin_channel(move stdin: Option<std.sync.Channel<Vec<u8>>>) {
+    match move stdin {
+        .Some(ch) => std.sync.Channel.release(move ch),
+        .None => (),
+    }
+}
+
+/// Queues an exec request, with a slot for the client's stdin frames when it announced them.
+priv fn queue_exec(
+    work_ch: std.sync.Channel<StreamWork>,
+    input_slots: view Mutex<Vec<DaemonPortSlot>>,
+    move frame: Frame,
+) {
+    let sid = frame.stream_id
+    let is_plain = frame.frame_type == FT_EXEC_REQ
+    let stdin: Option<std.sync.Channel<Vec<u8>>> = if (frame.flags & FLAG_EXEC_STDIN) != 0u16 {
+        let ch = std.sync.Channel.new<Vec<u8>>(0)
+        let sink = ch.sink()
+        input_slots.with { mut v => v.push(DaemonPortSlot { stream_id: sid, sink: move sink }) }
+        .Some(move ch)
+    } else {
+        .None
+    }
+    if is_plain {
+        send_stream_work(work_ch, StreamWork.Exec { stream_id: sid, payload: move frame.payload, stdin: move stdin })
+    } else {
+        send_stream_work(work_ch, StreamWork.FilteredExec { stream_id: sid, payload: move frame.payload, stdin: move stdin })
+    }
+}
+
+pub fn send_stdin_ack(fd: std.os.Fd, tx_lock: view Mutex<CipherState>, stream_id: u32, bytes: u32) -> bool needs { std.sys.Net } {
+    let b = std.bytes.Bytes.with_capacity(4)
+    b.push_u32_be(bytes)
+    send_best_effort(fd, tx_lock, FT_EXEC_STDIN_ACK, 0u16, stream_id, b)
+}
+
 priv fn drop_stream_work(move item: StreamWork) {
     match move item {
-        .Exec { .. } => (),
-        .FilteredExec { .. } => (),
+        .Exec { stdin, .. } => release_stdin_channel(move stdin),
+        .FilteredExec { stdin, .. } => release_stdin_channel(move stdin),
         .SyncManifest { .. } => (),
         .SyncBundle { .. } => (),
         .PtyForward { ch, .. } => std.sync.Channel.release(move ch),
@@ -636,7 +688,7 @@ pub fn handle_daemon_connection(
     policy: DaemonPolicy,
     last_activity_ns: Atomic<u64>,
     conn_count: Atomic<u64>,
-) needs { std.sys.Net, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } {
     defer std.sys.Net.close_quiet(move fd)
     let nb_ok = try {
         std.sys.Net.set_nonblocking(fd, false)?
@@ -683,11 +735,15 @@ pub fn handle_daemon_connection(
                     let .Ok(item) = item_res else { break }
                     last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
                     match move item {
-                        .Exec { stream_id, payload } => {
-                            execute_stream_request(fd, tx_lock, stream_id, payload)
+                        .Exec { stream_id, payload, stdin } => {
+                            execute_stream_request(fd, tx_lock, stream_id, payload, stdin)
+                            daemon_port_close_slot(port_slots, stream_id)
+                            release_stdin_channel(move stdin)
                         }
-                        .FilteredExec { stream_id, payload } => {
-                            execute_filtered_stream_request(fd, tx_lock, stream_id, payload)
+                        .FilteredExec { stream_id, payload, stdin } => {
+                            execute_filtered_stream_request(fd, tx_lock, stream_id, payload, stdin)
+                            daemon_port_close_slot(port_slots, stream_id)
+                            release_stdin_channel(move stdin)
                         }
                         .SyncManifest { stream_id, flags, payload } => {
                             run_sync_manifest_work(fd, tx_lock, stream_id, flags, payload)
@@ -916,6 +972,9 @@ pub fn handle_daemon_connection(
                     },
                 }
                 let _ = send_best_effort(fd, tx_lock, FT_CLIP_SET_RESP, 0u16, sid, std.json.encode(cresp))
+            } else if ftype == FT_RELAY_REGISTER_REQ {
+                serve_relay_link(fd, tx_lock, std.mem.replace(mut rbuf, std.bytes.Bytes.new()), rx, frame, policy)
+                break
             } else if ftype == FT_PORT_OPEN_REQ {
                 let txt = std.text.from_utf8_lossy(frame.payload)
                 match (try { std.json.decode<PortOpenReq>(txt)? }) {
@@ -946,10 +1005,14 @@ pub fn handle_daemon_connection(
                 daemon_port_dispatch(port_slots, sid, move frame.payload)
             } else if ftype == FT_PORT_CLOSE {
                 daemon_port_close_slot(port_slots, sid)
-            } else if ftype == FT_EXEC_REQ {
-                send_stream_work(work_ch, StreamWork.Exec { stream_id: sid, payload: move frame.payload })
-            } else if ftype == FT_EXEC_FILTERED_REQ {
-                send_stream_work(work_ch, StreamWork.FilteredExec { stream_id: sid, payload: move frame.payload })
+            } else if ftype == FT_EXEC_REQ || ftype == FT_EXEC_FILTERED_REQ {
+                queue_exec(work_ch, port_slots, move frame)
+            } else if ftype == FT_EXEC_STDIN {
+                if !frame.payload.is_empty() {
+                    daemon_port_dispatch(port_slots, sid, move frame.payload)
+                }
+            } else if ftype == FT_EXEC_STDIN_EOF {
+                daemon_port_dispatch(port_slots, sid, Vec.new())
             } else if ftype == FT_SYNC_MANIFEST_REQ {
                 send_stream_work(work_ch, StreamWork.SyncManifest {
                     stream_id: sid,
@@ -1386,6 +1449,9 @@ pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Env, std.sys.Net, std.sys.P
         }
     }
 
+    if cfg.accept_relays {
+        clear_relay_state(resolve_bssh_paths_for(cfg.config_dir).config_dir)
+    }
     std.sys.Stdio.eprintln("bssh daemon listening on ${addr.ip().text()}:$bound_port (${auth_keys.len()} authorized ed25519 keys)")
 
     let stop_flag = Atomic.new(false)
@@ -1399,6 +1465,7 @@ pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Env, std.sys.Net, std.sys.P
         started_ns: std.perf.now_ns(),
         host_key: .Some(host_key),
         strict_host_key: HostTrust.from_env(cfg.config_dir).strict,
+        accept_relays: cfg.accept_relays,
         boot,
     }
     serve_daemon_full(move listener, move web_listener, web_token, auth_keys, cfg.idle_timeout_s, pol, stop_flag, conn_count)?

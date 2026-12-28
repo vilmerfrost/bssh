@@ -13,6 +13,8 @@ pub struct KnownHost {
 pub struct HostTrust {
     pub known_hosts_path: str,
     pub tunnel_dir: str,
+    /// Where a hub notes its connected relay links.
+    pub relay_dir: str = "",
     pub ssh_bin: str = "ssh",
     /// Refuse unknown hosts instead of pinning them on first use.
     pub strict: bool = false,
@@ -25,6 +27,7 @@ pub fn HostTrust.in_dir(config_dir: str) -> HostTrust {
     HostTrust {
         known_hosts_path: std.path.join(config_dir, "known_hosts"),
         tunnel_dir: std.path.join(config_dir, "tunnels"),
+        relay_dir: relay_dir(config_dir),
     }
 }
 
@@ -218,7 +221,13 @@ pub fn dial_host_deadline(
     let conn_res: Result<Option<ClientConn>, BsshError> = try {
         match parse_tunnel_addr(addr_str)? {
             .Some(via) => dial_through_tunnel(addr_str, via, kp, trust, expect, deadline_ns)?,
-            .None => ClientConn.connect_expecting(addr_str, kp, expect, deadline_ns)?,
+            .None => {
+                let real = match parse_relay_addr(addr_str)? {
+                    .Some(alias) => relay_loopback_addr(trust.relay_dir, alias)?,
+                    .None => addr_str.clone(),
+                }
+                ClientConn.connect_expecting(real, kp, expect, deadline_ns)?
+            }
         }
     }
     let conn = match move conn_res {

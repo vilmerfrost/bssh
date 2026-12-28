@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="bssh" height="56">
 </picture>
 
-`bssh` is a speed-of-light remote execution, cross-machine offload, content-addressed delta sync, verified file copy, persistent PTY terminal, federated multi-host mobile PWA hub, agent job broker, encrypted port forwarder, and MCP server written in [Blood](https://blood-lang.org). It reuses standard OpenSSH Ed25519 keys, encrypts every frame with ephemeral X25519 + ChaCha20-Poly1305, runs in **~4.3 MB** idle RAM, and falls back cleanly to stock `ssh` behind `BSSH_OFF=1`.
+`bssh` is a speed-of-light remote execution, cross-machine offload, content-addressed delta sync, verified file copy, persistent PTY terminal, federated multi-host mobile PWA hub, agent job broker, encrypted port forwarder, and MCP server written in [Blood](https://blood-lang.org). It reuses standard OpenSSH Ed25519 keys, encrypts every frame with ephemeral X25519 + ChaCha20-Poly1305, runs in **~4.7 MB** idle RAM, and falls back cleanly to stock `ssh` behind `BSSH_OFF=1`.
 
 > **Security note:** `bssh` binds to `127.0.0.1` (or your explicit Tailscale/WireGuard IP) by default and refuses `0.0.0.0`/`[::]` without `--allow-public`. Each daemon proves its own Ed25519 host key, and clients pin that key on first use and refuse a changed one. Daemons older than 1.1 have no host key and stay unverified until you [upgrade](#upgrade-the-fleet) them. Run `bssh` on localhost or a private VPN, and keep `ssh` installed.
 
@@ -25,7 +25,7 @@ These come from medians of 11 runs of `true` with `bssh` 0.1.0 and OpenSSH 10.5 
 ## Build
 
 ```sh
-blood build --release -o bssh    # built with Blood 0.0.25; one 3.2 MB binary
+blood build --release -o bssh    # built with Blood 0.0.25; one 3.8 MB binary
 ```
 
 ## Quick Start (Zero-Flag Daily Driver)
@@ -55,7 +55,43 @@ Every everyday command defaults to `$BSSH_CONFIG_DIR` (`~/.config/bssh`), its `i
 - **What is sent:** everything except `.git`, `.venv`, `venv`, `node_modules`, `target`, Python caches, `*.o`, `*.so`, `*.dylib`, `*.dll`, `*.exe` and what your `.gitignore` files list. These names match at any depth; re-include a path with a `.gitignore` line such as `!src/target/`. Secrets (`.env*`, `*.pem`, `*.key`, SSH keys) are never sent, and symlinks are skipped.
 - **Command:** `-- CMD ARGS` keeps the arguments exact; `--cmd 'SCRIPT'` runs a shell script. The exit code is the command's own. `--timeout` covers the whole call, kills the remote process group and exits `124`.
 - **Artifacts:** `--pull REMOTE_REL[:LOCAL]` can be repeated. Artifacts are also pulled when the command fails, but not after a timeout.
+- **Bring changes back:** `--back dist,report.xml` copies files or whole directories to the same relative path in `--dir`. Repeat it or use commas. Absolute paths, `..`, `.git`, secret names and symlinks on either side are refused before anything is written, so nothing lands outside `--dir`.
+- **Warm dependencies:** with a `package-lock.json`, `pnpm-lock.yaml` or `uv.lock`, the command gets `BSSH_LOCKFILE_SHA256` and `BSSH_DEP_CACHE_DIR`, a directory on the target that stays the same until a lockfile or the platform changes. `--json` reports the hash and whether the cache was warm. Your command decides what to put there.
 - **Output:** the daemon-side log filter is on; `--raw` turns it off. `--json` prints one report with host, timings, exit code, artifacts and output.
+
+## Pipe Input and Mirror a Directory
+
+```sh
+cat script.py | ./bssh exec vps-1 -- python3 -                     # piped or redirected stdin reaches the remote command
+./bssh mirror ./app vps-1:/srv/app                                 # send every change within a moment of saving; Ctrl-C stops
+./bssh mirror ./app vps-1:/srv/app --once --json                   # one pass, then exit
+```
+
+- **Stdin:** `exec` and `run` on one host forward stdin when it is a pipe or a file, and close it at the end. In a `while read` loop, pass `-n` so the command does not eat the loop's input. `@group`, `--sudo`, `--async`, `offload` and daemons before this version get no stdin.
+- **Mirror:** sends only changed files, with the same ignore and secret rules as `offload`. While it runs, a file you delete here is deleted there if this run mirrored it. Everything else on the target stays. `--once` never deletes. It reconnects by itself.
+
+## Limit What an Agent May Do
+
+```toml
+# agent.toml
+allowed_hosts = ["build-*"]
+allowed_cwd_prefixes = ["/srv/work"]
+allowed_cmd_prefixes = ["make", "cargo test"]
+denied_cmd_prefixes = ["git push"]
+max_timeout_ms = 600000
+allow_back_pull = false
+```
+
+```sh
+BSSH_POLICY=agent.toml ./bssh exec build-1 --cwd /srv/work --timeout 5m -- make test
+```
+
+`--policy FILE` or `BSSH_POLICY` applies to every command that reaches a machine, and to `bssh mcp`. With both set, both must agree. A refusal happens before anything is dialed, names the rule and exits `77`; `--json` prints `{"ok":false,"denied":true,...}`. An unreadable file, an unknown key or a missing `--timeout` or `--cwd` that a rule needs is refused too.
+
+- `allowed_cmd_prefixes` is the strong rule. Every command inside `sh -c '...'` must be listed, and `$(...)` is refused. Listing an interpreter such as `python3` allows everything it can run.
+- `denied_cmd_prefixes` looks through paths, `env`, `sudo` and shells, but it is a guard rail and can be tricked.
+- Shells and tunnels are checked as the commands `bssh shell` and `bssh port`.
+- The check runs in the client. It stops mistakes and stray agents, not someone who holds your key and can change the environment.
 
 ## Copy Files
 
@@ -115,10 +151,38 @@ vps = ["vps-1"]
 linux = ["home-pc", "vps-1"]
 ```
 
-- **Federated Web Hub (`bssh hub` / `bssh up`):** Proxies WebSocket PTY streams (`/ws/pty/:host/:session`) and REST APIs (`/api/fleet`, `/api/hosts/:host/sessions`, `POST /api/hosts/:host/exec`, `GET/POST /api/clip`) to any configured fleet machine over pooled encrypted ChaCha20-Poly1305 tunnels.
+- **Federated Web Hub (`bssh hub` / `bssh up`):** Proxies WebSocket PTY streams (`/ws/pty/:host/:session`) and REST APIs (`/api/fleet`, `/api/hosts/:host/sessions`, `POST /api/hosts/:host/exec`, `GET/POST /api/clip`, `GET /api/hosts/:host/jobs`, `POST /api/hosts/:host/jobs/:id/cancel`) to any configured fleet machine over pooled encrypted ChaCha20-Poly1305 tunnels.
 - **1-Click iPhone 15 Switcher + Live Fleet Pulse Strip:** Tap any machine pill (`[ local ] [ home-pc ] [ vps-1 ]`) with live `CPU% · free RAM · ping ms · active jobs` badges to switch straight into that machine's persistent PTY sessions in ~1 ms on loopback.
 - **Silent Auto-Reconnect & 0 External CDNs:** Persists `(host, session)` in `localStorage` and silently reconnects with exponential backoff + scrollback replay on wake or 5G <-> Wi-Fi switches. Still **0 external CDN URLs**!
 - **One-Tap QR Pairing (`bssh qr`):** Encodes a one-time pairing token (`/?pair=...`) exchanged via `POST /api/auth` for an `HttpOnly; SameSite=Strict` cookie with immediate `history.replaceState` URL scrubbing, strict same-origin CSWSH protection (`403`), and a full safe-area mobile QOL toolbar (`Ctrl`, `Esc`, `Tab`, arrows, `^C`, `^D`, `^R`, `^L`, `Copy`, `Paste`, `Clip`, `Snippets`, `Sessions`, `↓ Live`, `A-`/`A+`).
+
+### The web app
+
+One page, black and red, no external requests. It works as a normal web page and as a home-screen app.
+
+- **No typing delay:** characters appear at once and are corrected when the machine answers. Password prompts and full-screen programs show only what the machine sends.
+- **Drawer (`≡` or `⌘K`):** machines with CPU, memory and ping, open sessions, running jobs with live output and a KILL button, clipboard, snippets, pairing QR and passkeys.
+- **Keys on the phone:** one row under the terminal; swipe it for the second page.
+
+### Connect a machine behind NAT
+
+```sh
+./bssh hub --host 100.64.0.10                                      # on the hub, on its private address
+./bssh agent-connect --relay 100.64.0.10:7722 --name laptop        # on the machine that cannot accept connections
+./bssh exec laptop -- uptime                                       # on the hub; also in the web app
+```
+
+The machine dials out, opens no port, and reconnects by itself. Its key must be in the hub's `authorized_keys`. **The hub can then run commands on that machine as your user**, so relay only to a hub you trust. The hub keeps a name for the machine that used it first; run `bssh known-hosts remove relay+laptop` there to free it. A hub takes 12 relayed machines with 16 connections each. `--no-relays` turns this off.
+
+### Reach the hub from a phone, with Face ID
+
+```sh
+./bssh pair-phone --public-url https://bssh.example.com            # or --host-ip 203.0.113.7 for a free sslip.io name
+```
+
+This prints a [Caddy](https://caddyserver.com) block for the HTTPS address and a QR code that works once. It changes nothing on the server. After pairing, tap **Passkey** in the drawer; from then on the phone unlocks with Face ID. Passkeys need HTTPS or `localhost`. The hub stores only public keys, in `passkeys.json` (`0600`). `bssh passkeys list` and `bssh passkeys remove ID` manage them. Removing one does not end a session that is already open; replacing the web token does.
+
+A public address puts the login page on the internet. A private VPN is safer.
 
 ## `@groups` Fan-Out, Auto-Pick Job Broker, Per-Lane Workspaces & Safe Sudo
 
@@ -164,7 +228,7 @@ MCP exposes `bssh_offload` (same options and report as `bssh offload --json`), `
 
 ```sh
 blood check && blood lint && blood test
-./bssh torture-check --all                                         # 27/27 isolated multi-daemon loopback torture checks
+./bssh torture-check --all                                         # 31/31 isolated multi-daemon loopback torture checks
 ```
 
 [Design](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md)

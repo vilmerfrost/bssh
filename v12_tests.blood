@@ -1,0 +1,256 @@
+namespace bssh
+
+// --- Unit Tests for v1.1 Slice 2: Policy Fence, `--back`, Mirror, Relay Names and Passkeys ---
+
+priv fn hex32(h: str) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..64 {
+        let c = h.byte(i)
+        let v = if c >= 97u8 { c - 87u8 } else { c - 48u8 }
+        out[i / 2] = (out[i / 2] << 4u8) | v
+    }
+    out
+}
+
+test "p256: RFC 6979 vectors verify and any change fails" {
+    let x = hex32("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6")
+    let y = hex32("7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299")
+    let r = hex32("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")
+    let s = hex32("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+    let digest = std.crypto.sha256("sample")
+    assert p256_valid_key(x, y)
+    assert p256_verify(x, y, digest, r, s)
+    let r2 = hex32("f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367")
+    let s2 = hex32("019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083")
+    assert p256_verify(x, y, std.crypto.sha256("test"), r2, s2)
+
+    assert !p256_verify(x, y, std.crypto.sha256("Sample"), r, s)
+    assert !p256_verify(x, y, digest, s, r)
+    let zero: [u8; 32] = [0u8; 32]
+    assert !p256_verify(x, y, digest, zero, s)
+    assert !p256_verify(x, y, digest, r, zero)
+    // n itself is out of range
+    assert !p256_verify(x, y, digest, hex32(P256_N), s)
+    let bad_y = y
+    bad_y[31] = bad_y[31] ^ 1u8
+    assert !p256_valid_key(x, bad_y)
+    assert !p256_verify(x, bad_y, digest, r, s)
+}
+
+test "pty: clients that open one name at the same time share one session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
+        let mgr = Mutex.new(PtyManager.new())
+        let created = Atomic.new(0u64)
+        scope {
+            let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new()
+            for _ in 0..6 {
+                let t = fork {
+                    let (resp, handle) = pty_mgr_open_or_attach(mgr, PtyOpenReq { name: "same", shell: "", cwd: "", rows: 24u16, cols: 80u16, attach_if_exists: false })
+                    if resp.ok {
+                        let _ = created.fetch_add(1, std.sync.Ordering.Relaxed)
+                    }
+                    match move handle {
+                        .Some(h) => {
+                            let PtyAttachHandle { session_name, sub_id, ch, replay: _ } = move h
+                            pty_mgr_detach(mgr, session_name, sub_id)
+                            std.sync.Channel.release(move ch)
+                        }
+                        .None => (),
+                    }
+                }
+                jobs.push(move t)
+            }
+            for t in move jobs {
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+        assert created.load(std.sync.Ordering.Acquire) == 1
+        assert pty_mgr_list(mgr).len() == 1
+        PtyManager.destroy(Mutex.into_inner(move mgr))
+    }
+}
+
+priv fn refused_command(p: Policy, argv: [str]) -> bool {
+    let r: Result<(), BsshError> = try { p.check_command(argv)? }
+    r is .Err(BsshError.Policy { .. })
+}
+
+priv fn refused_script(p: Policy, script: str) -> bool {
+    refused_command(p, ["sh", "-c", script.clone()])
+}
+
+test "policy: every key parses and mistakes are refused with a line number" {
+    let p = parse_policy_toml(
+        "# agent\n[policy]\nallowed_hosts = [\n  \"build-*\", # one\n  \"10.0.0.5\",\n]\ndenied_hosts = ['prod']\nallowed_cwd_prefixes = [\"/srv/work\"]\nmax_timeout_ms = 60_000\nallow_back_pull = false\n",
+        "t.toml",
+    )?
+    assert p.allowed_hosts is .Some(h) && h.len() == 2 && h[1] == "10.0.0.5"
+    assert p.denied_hosts.len() == 1 && p.denied_hosts[0] == "prod"
+    assert p.max_timeout_ms == 60_000 && !p.allow_back_pull
+    let bad: Vec<str> = [
+        "allowed_host = [\"a\"]", "allowed_hosts = \"a\"", "allowed_hosts = [\"a\"", "allowed_hosts = [\"a\"]\nallowed_hosts = [\"b\"]",
+        "max_timeout_ms = 0", "max_timeout_ms = -1", "max_timeout_ms = \"5\"", "allow_back_pull = yes", "allowed_hosts", "denied_hosts = [\"\"]",
+    ]
+    for text in bad {
+        let r: Result<Policy, BsshError> = try { parse_policy_toml(text, "t.toml")? }
+        assert r is .Err(_)
+        if r is .Err(e) {
+            assert error_text(e).contains("t.toml")
+        }
+    }
+}
+
+test "policy: hosts match by typed name, alias and address" {
+    let p = parse_policy_toml("allowed_hosts = [\"build-*\", \"10.0.0.5\"]\ndenied_hosts = [\"build-prod\"]", "t")?
+    assert (try { p.check_host(["build-1"], [])? }) is .Ok(_)
+    assert (try { p.check_host(["10.0.0.5:7722"], [])? }) is .Ok(_)
+    assert (try { p.check_host(["other", "10.0.0.6:7722"], [])? }) is .Err(BsshError.Policy { .. })
+    assert (try { p.check_host(["build-prod"], [])? }) is .Err(BsshError.Policy { .. })
+    // A denied host stays denied when it is reached by its address.
+    assert (try { p.check_host(["10.0.0.5"], ["build-prod"])? }) is .Err(BsshError.Policy { .. })
+    let none = parse_policy_toml("allowed_hosts = []", "t")?
+    assert (try { none.check_host(["build-1"], [])? }) is .Err(BsshError.Policy { .. })
+}
+
+test "policy: directories and timeouts" {
+    assert path_within("/srv/work", "/srv/work") && path_within("/srv/work/a//b/", "/srv/work/") && path_within("/x", "/")
+    assert !path_within("/srv/workshop", "/srv/work") && !path_within("/srv/work/../etc", "/srv/work") && !path_within("srv/work", "/srv/work")
+    let p = parse_policy_toml("allowed_cwd_prefixes = [\"/srv/work\"]\nmax_timeout_ms = 1000", "t")?
+    assert (try { p.check_dir("/srv/work/x")? }) is .Ok(_)
+    assert (try { p.check_dir("")? }) is .Err(BsshError.Policy { .. })
+    assert (try { p.check_timeout(1000)? }) is .Ok(_)
+    assert (try { p.check_timeout(1001)? }) is .Err(BsshError.Policy { .. })
+    assert (try { p.check_timeout(0)? }) is .Err(BsshError.Policy { .. })
+}
+
+test "policy: the allow list covers every command of a script" {
+    let p = parse_policy_toml("allowed_cmd_prefixes = [\"cargo test\", \"echo\"]", "t")?
+    assert !refused_command(p, ["cargo", "test", "--release"]) && !refused_script(p, "cargo test && echo ok | echo; echo done")
+    assert refused_command(p, ["cargo", "publish"]) && refused_command(p, ["cargo"]) && refused_command(p, ["echo ok; id"])
+    for s in ["cargo test; id", "echo a\nid", "echo a & id", "echo a || id", "echo $$(id)", "echo `id`", "echo <(id)", "", "echo a | sh"] {
+        assert refused_script(p, s)
+    }
+}
+
+test "policy: the deny list looks through paths, wrappers and quotes" {
+    let p = parse_policy_toml("denied_cmd_prefixes = [\"reboot\", \"git push\"]", "t")?
+    assert refused_command(p, ["reboot", "x"]) && refused_command(p, ["/sbin/reboot", "x"]) && refused_command(p, ["env", "A=1", "reboot"])
+    assert refused_command(p, ["sudo", "-n", "reboot"]) && refused_command(p, ["timeout", "5", "git", "push"])
+    assert refused_script(p, "cd /x && 'reboot' now") && refused_script(p, "true; if true; then reboot; fi")
+    assert !refused_command(p, ["git", "pull"]) && !refused_command(p, ["ls", "reboot"]) && !refused_script(p, "echo reboot")
+}
+
+test "back: names are split, cleaned and contained" {
+    let ok = parse_back_specs(["dist/, ./a.txt", "dist"])?
+    assert ok.len() == 2 && ok[0] == "dist" && ok[1] == "a.txt"
+    for bad in ["../x", "a/../../x", "/etc/passwd", "", ".", "a//b", ".git/config", ".GIT/config", "sub/.Git/x", "a,,b"] {
+        let r: Result<Vec<str>, BsshError> = try { parse_back_specs([bad.clone()])? }
+        assert r is .Err(_)
+    }
+}
+
+test "back: files never land behind a symlink" {
+    provide { std.sys.Host, PtyShim } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh_back_")?
+        defer { let _ = close_tmp_best_effort(move tmp) }
+        let base = std.path.join(tmp.path(), "proj")
+        let out = std.path.join(tmp.path(), "out")
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.Fs.make_dir_all(out)?
+        let src = std.path.join(tmp.path(), "src")
+        write_test_file(src, "new", 0o644u32)?
+        std.sys.Fs.symlink(out, std.path.join(base, "dir"))?
+        std.sys.Fs.symlink(std.path.join(out, "f"), std.path.join(base, "leaf"))?
+        place_back_file(base, "a/b/c", src, true)?
+        assert std.sys.Fs.read_text(std.path.join(base, "a/b/c"))? == "new"
+        assert (std.sys.Fs.stat(std.path.join(base, "a/b/c"))?.mode & 0o100u16) != 0u16
+        for rel in ["dir/f", "dir/x/y", "leaf"] {
+            let placed: Result<(), BsshError> = try { place_back_file(base, rel, src, false)? }
+            assert placed is .Err(BsshError.Sync { .. })
+            let checked: Result<(), BsshError> = try { check_back_destination(base, rel, true)? }
+            assert checked is .Err(BsshError.Sync { .. })
+        }
+        assert std.sys.Fs.list(out)?.is_empty()
+    }
+}
+
+test "offload: the lockfile hash follows the lockfiles and nothing else" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh_lock_")?
+        defer { let _ = close_tmp_best_effort(move tmp) }
+        let dir = tmp.path().clone()
+        assert hash_lockfiles(dir)?.0.is_empty()
+        write_test_file(std.path.join(dir, "uv.lock"), "one", 0o644u32)?
+        let (one, list) = hash_lockfiles(dir)?
+        assert one == std.enc.hex_32(std.crypto.sha256("one")) && list.len() == 1
+        write_test_file(std.path.join(dir, "main.py"), "x", 0o644u32)?
+        assert hash_lockfiles(dir)?.0 == one
+        write_test_file(std.path.join(dir, "package-lock.json"), "two", 0o644u32)?
+        let (both, two) = hash_lockfiles(dir)?
+        assert both != one && both.len() == 64 && two.len() == 2
+    }
+}
+
+test "relay: names, addresses and the hub's host list" {
+    assert parse_relay_addr("relay+nat-box")? is .Some(a) && a == "nat-box"
+    assert parse_relay_addr("127.0.0.1:7722")? is .None
+    for bad in ["relay+", "relay+../x", "relay+a b", "relay+local", "relay+a/b"] {
+        let r: Result<Option<str>, BsshError> = try { parse_relay_addr(bad)? }
+        assert r is .Err(_)
+    }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh_relay_")?
+        defer { let _ = close_tmp_best_effort(move tmp) }
+        let dir = relay_dir(tmp.path())
+        assert list_relayed_hosts(tmp.path()).is_empty()
+        std.sys.Fs.make_dir_all(dir)?
+        write_test_file(relay_state_path(dir, "nat-box"), "{\"alias\":\"nat-box\",\"port\":4242}", 0o644u32)?
+        write_test_file(relay_state_path(dir, "broken"), "{", 0o644u32)?
+        assert list_relayed_hosts(tmp.path()).len() == 2
+        assert relay_loopback_addr(dir, "nat-box")? == "127.0.0.1:4242"
+        clear_relay_state(tmp.path())
+        assert list_relayed_hosts(tmp.path()).is_empty()
+    }
+}
+
+test "pair-phone: public URLs and sslip names" {
+    assert sslip_url("203.0.113.7")? == "https://203-0-113-7.sslip.io"
+    assert clean_public_url("https://bssh.example.com/")? == "https://bssh.example.com"
+    assert caddy_block("https://bssh.example.com", "127.0.0.1:7780").starts_with("bssh.example.com {")
+    for bad in ["http://a.example", "https://", "https://a b", "https://a/{x}", "https://a\nb", "a.example"] {
+        let r: Result<str, BsshError> = try { clean_public_url(bad)? }
+        assert r is .Err(_)
+    }
+    for bad in ["::1", "example.com", "0.0.0.0", ""] {
+        let r: Result<str, BsshError> = try { sslip_url(bad)? }
+        assert r is .Err(_)
+    }
+}
+
+test "mission control: peek keeps whole last lines" {
+    assert tail_text("abc", 10) == "abc"
+    assert tail_text("one\ntwo\nthree\n", 8) == "three\n"
+    assert tail_text("no-newline-here", 4) == "here"
+}
+
+test "passkeys: a phone signature verifies and a changed one does not" {
+    let k = SoftKey.new("unit")
+    let digest = std.crypto.sha256("signed text")
+    let sig = k.sign(digest)
+    let .Some((r, s)) = parse_ecdsa_der(sig) else {
+        assert false
+        return
+    }
+    assert p256_verify(k.x, k.y, digest, r, s) && !p256_verify(k.x, k.y, std.crypto.sha256("other"), r, s)
+    assert parse_ecdsa_der(sig[0..(sig.len() - 1)]) is .None
+    let long = sig.clone()
+    long.push(0u8)
+    assert parse_ecdsa_der(long) is .None
+    let data = soft_auth_data("localhost", 0x45u8, 3u32, .Some(k))
+    let whole = soft_attestation(data)
+    assert attestation_auth_data(whole)? == data
+    for n in 0..60 {
+        let cut: Result<Vec<u8>, BsshError> = try { attestation_auth_data(whole[0..n])? }
+        assert cut is .Err(_)
+    }
+}

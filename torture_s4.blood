@@ -68,7 +68,7 @@ priv fn s4_run_daemon_quiet(
         serve_daemon_full(move fd, move wopt, web_token, auth_keys, 0, policy, stop, cnt)?
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } | BsshError.Policy { .. } => false,
     }
 }
 
@@ -866,7 +866,7 @@ pub fn check_22_encrypted_port_tunnel_roundtrip(
     daemon_addr: str,
     key_path: str,
     trust: HostTrust,
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let (echo_fd, echo_port) = bind_loopback_ephemeral()?
     let remote_target = "127.0.0.1:$echo_port"
 
@@ -903,7 +903,7 @@ pub fn check_22_encrypted_port_tunnel_roundtrip(
                 )?
                 true
             } catch {
-                BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
+                BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } | BsshError.Policy { .. } => false,
             }
         }
 
@@ -1021,7 +1021,7 @@ priv fn run_wedged_mock_server(
                                 let _ = read_encrypted_frame(cfd, mut rbuf, mut rx)?
                                 true
                             } catch {
-                                BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
+                                BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } | BsshError.Policy { .. } => false,
                             }
                         }
                     }

@@ -176,7 +176,7 @@ priv fn try_send_close(fd: std.os.Fd, mut tx: CipherState) -> bool needs { std.s
         write_encrypted_frame(fd, mut tx, FT_CLOSE, 0u16, 0u32, "")?
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } | BsshError.Policy { .. } => false,
     }
 }
 
@@ -221,7 +221,7 @@ priv fn try_send_locked_close(fd: std.os.Fd, tx_lock: view Mutex<CipherState>) -
         send_encrypted_locked(fd, tx_lock, FT_CLOSE, 0u16, 0u32, "")?
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } | BsshError.Policy { .. } => false,
     }
 }
 
@@ -1107,10 +1107,10 @@ pub fn run_exec_command(
     mux_sock: str,
     req: ExecReq,
     stream_to_stdio: bool,
-) -> ExecResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
-    check_killswitch()?
+) -> ExecResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    enter_fenced()?.check_exec(req.cwd, req.argv, req.timeout_ms)?
     let t0 = std.perf.now_ns()
-    if !mux_sock.is_empty() {
+    if !mux_sock.is_empty() && req.stdin_fd < 0i32 {
         if connect_or_spawn_mux(addr_str, key_path, mux_sock, HostTrust.from_env("")) is .Some(mfd) {
             return exec_via_mux_fd(move mfd, req, stream_to_stdio)?
         }
@@ -1135,7 +1135,7 @@ pub fn run_exec_command(
         }
     }
     let res: Result<ExecResult, BsshError> = try {
-        conn.exec_direct_deadline(req, stream_to_stdio, exec_deadline_ns)?
+        conn.exec_direct_stdin(req, stream_to_stdio, exec_deadline_ns)?
     }
     ClientConn.close(move conn)
     match res {
@@ -1226,7 +1226,7 @@ pub fn run_sync_command_lane(
     req: SyncLaneRequest,
     opts: SyncOptions,
 ) -> (SyncReport, str) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
-    check_killswitch()?
+    enter_fenced()?.check_dir(req.remote_dir)?
     let remote_dir = req.remote_dir.clone()
     let conn = dial_from_env(req.addr, req.key_path)?
     let res: Result<(SyncReport, str), BsshError> = try {

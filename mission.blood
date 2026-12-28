@@ -1,0 +1,157 @@
+namespace bssh
+
+// --- Mission Control: Brokered Jobs of Every Fleet Host Over HTTP ---
+//
+//   GET  /api/hosts/:host/jobs
+//   GET  /api/hosts/:host/jobs/:id/logs[?tail=BYTES]
+//   POST /api/hosts/:host/jobs/:id/cancel
+
+/// Bytes of each stream a log peek returns by default and at most.
+const PEEK_DEFAULT_BYTES: u64 = 4_096
+const PEEK_MAX_BYTES: u64 = 65_536
+
+/// Last `max` bytes, starting at a line when there is one.
+pub fn tail_text(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    let from = text.len() - max
+    for i in from..text.len() {
+        if text.byte(i) == 10u8 && i + 1 < text.len() {
+            from = i + 1
+            break
+        }
+    }
+    std.text.from_utf8_lossy(std.bytes.of_str(text)[from..text.len()])
+}
+
+priv enum JobCall {
+    List,
+    Logs { id: str, tail: u64 },
+    Cancel { id: str },
+}
+
+priv fn peek(l: JobLogsResp, tail: u64) -> JobLogsResp {
+    JobLogsResp {
+        ok: l.ok,
+        job_id: l.job_id.clone(),
+        status: l.status.clone(),
+        exit_code: l.exit_code,
+        stdout: tail_text(l.stdout, tail),
+        stderr: tail_text(l.stderr, tail),
+        err_msg: l.err_msg.clone(),
+    }
+}
+
+/// Answers `(found, json)`.
+priv fn local_job_call(mgr: view Mutex<JobManager>, call: JobCall) -> (bool, str) needs { PtyShim } {
+    match call {
+        .List => (true, std.json.encode(job_mgr_list(mgr))),
+        .Logs { id, tail } => {
+            let l = job_mgr_logs(mgr, id)
+            (l.ok, std.json.encode(peek(l, tail)))
+        }
+        .Cancel { id } => {
+            let r = job_mgr_cancel(mgr, id)
+            (r.ok, std.json.encode(r))
+        }
+    }
+}
+
+priv fn ClientConn.job_call(mut c: ClientConn, call: JobCall) -> (bool, str) needs { std.sys.Net } fails { BsshError } {
+    match call {
+        .List => (true, std.json.encode(c.list_jobs()?)),
+        .Logs { id, tail } => {
+            let l = c.job_logs(id)?
+            (l.ok, std.json.encode(peek(l, tail)))
+        }
+        .Cancel { id } => {
+            let r = c.cancel_job(id)?
+            (r.ok, std.json.encode(r))
+        }
+    }
+}
+
+priv fn parse_job_call(method: str, sub: str, query: str) -> Option<JobCall> {
+    if sub == "jobs" {
+        return if method == "GET" { .Some(JobCall.List) } else { .None }
+    }
+    let parts = sub.split("/")
+    if parts.len() != 3 || parts[0] != "jobs" || parts[1].is_empty() {
+        return .None
+    }
+    let id = decode_url_segment(parts[1].clone())
+    if method == "POST" && parts[2] == "cancel" {
+        return .Some(JobCall.Cancel { id })
+    }
+    if method == "GET" && parts[2] == "logs" {
+        let want = try { std.num.parse_u64(parse_query_param(query, "tail"))? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => PEEK_DEFAULT_BYTES
+        }
+        return .Some(JobCall.Logs { id, tail: std.num.min(want, PEEK_MAX_BYTES) })
+    }
+    .None
+}
+
+/// Serves the job routes; `false` for every other path.
+pub fn handle_jobs_api(
+    fd: std.os.Fd,
+    req: HttpRequest,
+    web_token: str,
+    job_mgr: view Mutex<JobManager>,
+    hub_pool: view Mutex<HubClientPool>,
+    policy: DaemonPolicy,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } {
+    if !req.path.starts_with("/api/hosts/") {
+        return false
+    }
+    let rest = req.path[11..req.path.len()]
+    let cut: Result<u64, std.NotFound> = try { rest.find("/")? }
+    let .Ok(at) = cut else { return false }
+    let sub = rest[(at + 1)..rest.len()].clone()
+    if sub != "jobs" && !sub.starts_with("jobs/") {
+        return false
+    }
+    if !check_web_origin_and_auth(fd, req, web_token, req.method != "GET") {
+        return true
+    }
+    let host = decode_url_segment(rest[0..at].clone())
+    let .Some(call) = parse_job_call(req.method, sub, req.query) else {
+        let _ = write_json_resp(fd, 404u16, "Not Found", "", std.json.encode(WebErrJson { ok: false, error: "not found" }))
+        return true
+    }
+    let res: Result<(bool, str), BsshError> = if hub_is_local_host(host, policy.host_name) {
+        .Ok(local_job_call(job_mgr, call))
+    } else {
+        let .Some(tp) = hub_resolve_remote_host(policy, host) else {
+            let _ = write_json_resp(fd, 404u16, "Not Found", "", std.json.encode(WebErrJson { ok: false, error: "unknown fleet host: $host" }))
+            return true
+        }
+        try {
+            let conn = hub_pool_checkout(hub_pool, host, tp.0, tp.1, hub_trust(policy))?
+            let r: Result<(bool, str), BsshError> = try { conn.job_call(call)? }
+            match r {
+                .Ok(v) => {
+                    hub_pool_checkin(hub_pool, host, tp.0, move conn)
+                    v
+                }
+                .Err(e) => {
+                    ClientConn.close(move conn)
+                    fail e
+                }
+            }
+        }
+    }
+    match res {
+        .Ok((true, body)) => {
+            let _ = write_json_resp(fd, 200u16, "OK", "", body)
+        }
+        .Ok((false, body)) => {
+            let _ = write_json_resp(fd, 404u16, "Not Found", "", body)
+        }
+        .Err(e) => {
+            let _ = write_json_resp(fd, 502u16, "Bad Gateway", "", std.json.encode(WebErrJson { ok: false, error: error_text(e) }))
+        }
+    }
+    true
+}

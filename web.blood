@@ -47,6 +47,28 @@ priv struct WebPairIssuedJson {
     pub ok: bool,
     pub pair_token: str,
     pub ttl_s: u64,
+    /// QR code of the pairing link on the caller's own origin, one string of 0/1 per row (empty
+    /// for callers without an `Origin` header).
+    pub qr: Vec<str>,
+}
+
+/// The pairing link as QR rows for the page to draw.
+priv fn pair_qr_rows(origin: str, token: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if origin.is_empty() {
+        return out
+    }
+    // An origin too long for a QR code still pairs through the link.
+    let made: Result<QrCode, BsshError> = try { generate_qr_code("$origin/?pair=$token")? }
+    let .Ok(qr) = made else { return out }
+    for r in 0..qr.size {
+        let row = std.bytes.Bytes.with_capacity(qr.size)
+        for c in 0..qr.size {
+            row.push_byte(if qr.get(r, c) { 49u8 } else { 48u8 })
+        }
+        out.push(std.text.from_utf8_lossy(row))
+    }
+    out
 }
 
 // --- One-Time Pairing Token Store (300s TTL, strictly single-use) ---
@@ -62,12 +84,15 @@ priv struct IssuedPairEntry {
 pub struct PairTokenStore {
     issued: Vec<IssuedPairEntry>,
     used_signed: Vec<[u8; 32]>,
+    /// Open passkey challenges (`webauthn.blood`).
+    challenges: Vec<WebauthnChallenge>,
 }
 
 pub fn PairTokenStore.new() -> PairTokenStore {
     PairTokenStore {
         issued: Vec.new(),
         used_signed: Vec.new(),
+        challenges: Vec.new(),
     }
 }
 
@@ -2121,7 +2146,7 @@ pub fn handle_web_connection(
                     200u16,
                     "OK",
                     "",
-                    std.json.encode(WebPairIssuedJson { ok: true, pair_token: ptok, ttl_s: 300 }),
+                    std.json.encode(WebPairIssuedJson { ok: true, ttl_s: 300, qr: pair_qr_rows(req.header("origin") ?? "", ptok), pair_token: ptok }),
                 )
             }
             .Err(e) => {
@@ -2187,9 +2212,7 @@ pub fn handle_web_connection(
             )
             return
         }
-        let cookie_val = derive_web_session_cookie(web_token)
-        let set_cookie = "Set-Cookie: ${WEB_COOKIE_NAME}=${cookie_val}; Path=/; HttpOnly; SameSite=Strict\r\n"
-        let _ = write_json_resp(fd, 200u16, "OK", set_cookie, std.json.encode(WebOkJson { ok: true }))
+        let _ = write_json_resp(fd, 200u16, "OK", session_cookie_header(web_token, req), std.json.encode(WebOkJson { ok: true }))
         return
     }
 
@@ -2281,7 +2304,7 @@ pub fn handle_web_connection(
                         }
                         true
                     } catch {
-                        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
+                        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } | BsshError.Policy { .. } => false,
                     }
                 }
             }
@@ -2290,7 +2313,10 @@ pub fn handle_web_connection(
         }
     }
 
-    // 3d. Federated Per-Host REST API: /api/hosts/:host/sessions & /api/hosts/:host/exec
+    // 3d. Passkeys, then the federated per-host REST API: /api/hosts/:host/{jobs,sessions,exec}
+    if handle_webauthn_api(fd, req, web_token, pair_store, hub_config_dir(policy)) || handle_jobs_api(fd, req, web_token, job_mgr, hub_pool, policy) {
+        return
+    }
     if handle_federated_hosts_api(fd, req, web_token, pty_mgr, hub_pool, policy) {
         return
     }
@@ -2547,6 +2573,8 @@ pub struct HttpClientReq {
     pub method: str,
     pub path: str,
     pub extra_headers: str = "",
+    /// `Host` header (empty = the dialed address).
+    pub host: str = "",
 }
 
 /// Sends a raw HTTP/1.1 request to `addr_str` and returns parsed status, headers, and body.
@@ -2561,7 +2589,7 @@ pub fn http_client_request(
 
     let req = std.bytes.Bytes.with_capacity(256 + req_spec.extra_headers.len() + body.len())
     req.push_str("${req_spec.method} ${req_spec.path} HTTP/1.1\r\n")
-    req.push_str("Host: $addr_str\r\n")
+    req.push_str("Host: ${if req_spec.host.is_empty() { addr_str } else { req_spec.host }}\r\n")
     req.push_str("Connection: close\r\n")
     if !body.is_empty() {
         req.push_str("Content-Length: ${body.len()}\r\n")
@@ -2763,7 +2791,7 @@ pub fn WsClientConn.close(move c: WsClientConn) needs { std.sys.Net, std.sys.Ran
         try { std.sys.Net.send(fd, wire)? } catch { e => fail io_err(e) }
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } | BsshError.Policy { .. } => false,
     }
     std.sys.Net.close_quiet(move fd)
 }

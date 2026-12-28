@@ -1,0 +1,612 @@
+namespace bssh
+
+// --- Torture Checks 28-31 (bssh 1.1 Slice 2): Stdin, Policy + `--back`, Mirror + Relay, Web ---
+//
+// Each check runs its own hub (daemon plus web server) on loopback below the suite's temp
+// directory. Exit codes are checked through the built binary when there is one.
+
+@derive(Copy)
+priv enum V12Body {
+    Stdin,
+    Fence,
+    MirrorRelay,
+    Web,
+}
+
+priv struct V12Hub {
+    ctx: V11Ctx,
+    addr: str,
+    web: str,
+    token: str,
+    cfg: str,
+}
+
+priv fn with_v12_hub(ctx: V11Ctx, tag: str, body: V12Body) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let cfg = std.path.join(ctx.root, "v12_$tag")
+    let key_bytes = try { std.sys.Fs.read(ctx.key_path)? } catch { e => fail io_err(e) }
+    write_test_file(std.path.join(cfg, "id_ed25519"), key_bytes, 0o600u32)?
+    let host_key = load_or_create_host_key(cfg)?
+    let token = generate_web_token()?
+    let (listener, addr) = listen_loopback(0u16)?
+    let lch = std.sync.Channel.new<std.os.Fd>(2)
+    push_fd_ch(lch, move listener)
+    let web_res: Result<(std.os.Fd, str), BsshError> = try { listen_loopback(0u16)? }
+    let web = match move web_res {
+        .Ok((fd, a)) => {
+            push_fd_ch(lch, move fd)
+            a
+        }
+        .Err(_) => "",
+    }
+    let stop = Atomic.new(false)
+    let conns = Atomic.new(0u64)
+    let pol = DaemonPolicy {
+        config_dir: cfg.clone(),
+        home_dir: ctx.root.clone(),
+        started_ns: std.perf.now_ns(),
+        host_key: .Some(host_key),
+        accept_relays: true,
+    }
+    let hub = V12Hub { ctx: ctx.clone(), addr, web, token: token.clone(), cfg }
+    let res: Result<str, BsshError> = .Err(BsshError.Proto { msg: "uninit" })
+    scope {
+        let daemon = fork {
+            if (try { lch.recv()? }) is .Ok(lfd) {
+                let wfd: Option<std.os.Fd> = match (try { lch.recv()? }) {
+                    .Ok(w) => .Some(move w),
+                    .Err(_) => .None,
+                }
+                let r: Result<(), BsshError> = try { serve_daemon_full(move lfd, move wfd, token, ctx.auth_keys, 0, pol, stop, conns)? }
+                r is .Ok(_)
+            } else {
+                false
+            }
+        }
+        res = try {
+            match body {
+                .Stdin => v12_stdin(hub)?,
+                .Fence => v12_fence(hub)?,
+                .MirrorRelay => v12_mirror_relay(hub)?,
+                .Web => v12_web(hub)?,
+            }
+        }
+        stop.store(true, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join_ok(move daemon)
+    }
+    std.sync.Channel.close_drain(move lch) { move fd => std.sys.Net.close_quiet(move fd) }
+    match res {
+        .Ok(d) => d,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    let r: Option<str> = try { std.sys.Fs.read_text(path)? }
+    r ?? ""
+}
+
+// --- Check 28: stdin ---
+
+/// Runs `argv` remotely with the file `path` as stdin and returns `(exit code, stdout)`.
+priv fn exec_with_file(h: V12Hub, path: str, args: Vec<str>, old_daemon: bool) -> (u8, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, PtyShim } fails { BsshError } {
+    let file = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { e => fail io_err(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    let conn = dial_host(h.addr, h.ctx.kp, h.ctx.trust)?
+    if old_daemon {
+        conn.caps = conn.caps & ~CAP_EXEC_STDIN
+    }
+    let req = ExecReq { cwd: "", timeout_ms: 20_000, argv: args.clone(), stdin_fd: file.borrow().raw_fd() }
+    let r: Result<ExecResult, BsshError> = try { conn.exec_direct_stdin(req, false, 0)? }
+    ClientConn.close(move conn)
+    match r {
+        .Ok(x) => (x.exit_code, x.stdout.clone()),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn v12_stdin(h: V12Hub) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, PtyShim } fails { BsshError } {
+    let dir = std.path.join(h.ctx.root, "v12_stdin")
+    let text = std.path.join(dir, "text")
+    write_test_file(text, "one\ntwo\nthree\n", 0o644u32)?
+    let (c1, o1) = exec_with_file(h, text, ["wc", "-l"], false)?
+    expect(c1 == 0u8 && std.text.from_utf8_lossy(o1).trim() == "3", "wc -l to count 3 lines")?
+
+    let script = std.path.join(dir, "script")
+    write_test_file(script, "echo $((6 * 7))\nexit 5\n", 0o644u32)?
+    let (c2, o2) = exec_with_file(h, script, ["sh"], false)?
+    expect(c2 == 5u8 && std.text.from_utf8_lossy(o2).trim() == "42", "a script on stdin to run, got exit $c2")?
+
+    // Larger than the 1 MiB window, so acknowledgements must work too.
+    let blob = random_test_blob(2_500_001)?
+    let bin = std.path.join(dir, "blob")
+    write_test_file(bin, blob, 0o644u32)?
+    let (c3, o3) = exec_with_file(h, bin, ["cat"], false)?
+    expect(c3 == 0u8 && o3.len() == blob.len() && std.crypto.sha256(o3) == std.crypto.sha256(blob), "a binary round trip without a changed byte")?
+
+    let empty = std.path.join(dir, "empty")
+    write_test_file(empty, "", 0o644u32)?
+    let (c4, o4) = exec_with_file(h, empty, ["wc", "-c"], false)?
+    expect(c4 == 0u8 && std.text.from_utf8_lossy(o4).trim() == "0", "an empty stdin to end at once")?
+    let (c5, o5) = exec_with_file(h, bin, ["head", "-c", "3"], false)?
+    expect(c5 == 0u8 && o5.len() == 3, "a child that stops reading to end normally")?
+    let (c6, o6) = exec_with_file(h, empty, ["echo", "ok"], true)?
+    expect(c6 == 0u8 && std.text.from_utf8_lossy(o6).trim() == "ok", "daemons without stdin support to keep working")?
+
+    let cli = "API only, no built binary"
+    if h.ctx.bin is .Some(b) {
+        let pipe = "printf 'a\\nb\\nc\\n' | BSSH_CONFIG_DIR=\"$$1\" \"$$2\" exec \"$$3\" -- wc -l"
+        let (code, out, err) = run_bssh_bin("/bin/sh", h.cfg, ["-c", pipe, "sh", h.cfg.clone(), b.clone(), h.addr.clone()])?
+        expect(code == 0u8 && out.trim() == "3", "a shell pipe into bssh exec to count 3 lines (exit $code: $err)")?
+        cli = "CLI pipe ok"
+    }
+    "wc -l = 3, script on stdin, 2.5 MB binary round trip identical, empty and abandoned stdin, old daemons unaffected ($cli)"
+}
+
+// --- Check 29: policy fence and --back ---
+
+priv fn offload_back(h: V12Hub, dir: str, back: str, script: str) -> Result<OffloadReport, BsshError> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
+    let opts = OffloadOptions {
+        dir: dir.clone(),
+        cmd: script.clone(),
+        backs: [back.clone()],
+        timeout_ms: 30_000,
+        remote_root: std.path.join(h.ctx.root, "v12_remote"),
+    }
+    try { run_offload("loopback", h.addr, h.ctx.key_path, opts, h.ctx.trust, false)? }
+}
+
+priv fn v12_back(h: V12Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let dir = std.path.join(h.ctx.root, "v12_proj")
+    let outside = std.path.join(h.ctx.root, "v12_outside")
+    write_test_file(std.path.join(dir, "uv.lock"), "locked\n", 0o644u32)?
+    write_test_file(std.path.join(outside, "keep"), "keep\n", 0o644u32)?
+
+    let good = match offload_back(h, dir, "out.txt,dist", "mkdir -p dist/deep; echo built > dist/deep/a; echo $$BSSH_LOCKFILE_SHA256 > out.txt; touch \"$$BSSH_DEP_CACHE_DIR/x\"") {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+    let sha = std.enc.hex_32(std.crypto.sha256("locked\n"))
+    let got = read_or_empty(std.path.join(dir, "out.txt"))
+    expect(good.ok && got.trim() == sha && file_there(std.path.join(dir, "dist/deep/a")), "--back to bring a file and a directory home: ${good.error}")?
+    expect(good.lockfile_sha256 == sha && !good.dep_cache_warm && good.dep_cache_key.ends_with(sha[0..16]), "the lockfile hash in the report")?
+    let again = offload_back(h, dir, "out.txt", "true")
+    expect(again is .Ok(r) && r.dep_cache_warm, "the dependency cache to be warm on the second run")?
+
+    let bad: Vec<str> = ["../v12_outside/keep", "/etc/hosts", "dist/../../v12_outside/keep", ".git/hooks/pre-commit", ".GIT/config", "dist/.env"]
+    for b in bad {
+        expect(offload_back(h, dir, b, "true") is .Err(BsshError.Sync { .. }), "--back $b to be refused")?
+    }
+    // A local symlink, as last component and as directory.
+    try {
+        std.sys.Fs.symlink(outside, std.path.join(dir, "link"))?
+        std.sys.Fs.symlink(std.path.join(outside, "keep"), std.path.join(dir, "leaf"))?
+    } catch {
+        e => fail io_err(e)
+    }
+    expect(offload_back(h, dir, "link/keep", "true") is .Err(BsshError.Sync { .. }), "a symlinked directory to be refused")?
+    expect(offload_back(h, dir, "leaf", "true") is .Err(BsshError.Sync { .. }), "a symlinked file to be refused")?
+    // A symlink inside a requested directory only shows up once the file list is known.
+    try { std.sys.Fs.symlink(outside, std.path.join(dir, "dist/esc"))? } catch { e => fail io_err(e) }
+    let nested = offload_back(h, dir, "dist", "mkdir -p dist/esc; echo evil > dist/esc/keep; echo new > dist/deep/a")
+    expect(nested is .Ok(r) && !r.ok && r.error.contains("security"), "a nested local symlink to be refused")?
+    let remote_link = offload_back(h, dir, "evil", "mkdir -p evil; ln -s /etc/hosts evil/hosts; echo x > evil/x")
+    expect(remote_link is .Ok(r) && !r.ok && r.error.contains("remote symlink"), "a remote symlink to be refused")?
+    expect(!file_there(std.path.join(dir, "evil")), "a refused --back to write nothing")?
+    let kept = read_or_empty(std.path.join(outside, "keep"))
+    let deep = read_or_empty(std.path.join(dir, "dist/deep/a"))
+    expect(kept == "keep\n" && deep == "built\n", "no byte to change outside or half-way")?
+}
+
+priv fn v12_fence(h: V12Hub) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    v12_back(h)?
+    let policy = std.path.join(h.cfg, "agent.toml")
+    write_test_file(
+        policy,
+        "allowed_hosts = [\"127.0.0.1\"]\nallowed_cwd_prefixes = [\"${h.ctx.root}\"]\nallowed_cmd_prefixes = [\"touch\", \"echo\"]\ndenied_cmd_prefixes = [\"rm\"]\nmax_timeout_ms = 60000\nallow_back_pull = false\n",
+        0o600u32,
+    )?
+    let cli = "API only, no built binary"
+    if h.ctx.bin is .Some(bin) {
+        let mark = std.path.join(h.ctx.root, "v12_mark")
+        let cases: Vec<Vec<str>> = [
+            // An address nobody listens on: 77 instead of a dial error proves nothing was dialed.
+            ["exec", "10.255.255.1:1", "--cwd", h.ctx.root.clone(), "--timeout", "5s", "--", "touch", mark.clone()],
+            ["exec", h.addr.clone(), "--cwd", "/", "--timeout", "5s", "--", "touch", mark.clone()],
+            ["exec", h.addr.clone(), "--cwd", h.ctx.root.clone(), "--timeout", "5s", "--", "sh", "-c", "echo a; mkdir ${mark}"],
+            ["exec", h.addr.clone(), "--cwd", h.ctx.root.clone(), "--timeout", "90s", "--", "touch", mark.clone()],
+            ["run", h.addr.clone(), "--cwd", h.ctx.root.clone(), "--timeout", "5s", "--", "rm", mark.clone()],
+            ["pull", "${h.addr}:${h.ctx.root}/authorized_keys", mark.clone()],
+            [h.addr.clone(), "--", "touch", mark.clone()],
+        ]
+        for c in cases {
+            let args: Vec<str> = [c[0].clone(), "--policy=$policy"]
+            for a in c[1..] {
+                args.push(a.clone())
+            }
+            let (code, _, err) = run_bssh_bin(bin, h.cfg, args)?
+            expect(code == EXIT_POLICY_DENIED && err.contains("denied by policy"), "exit 77 for ${c[0]} ${c[1]}, got $code: $err")?
+        }
+        expect(!file_there(mark), "a denied command to leave no trace")?
+        let (jc, jout, _) = run_bssh_bin(bin, h.cfg, ["exec", h.addr.clone(), "--policy", policy.clone(), "--json", "--", "id"])?
+        expect(jc == EXIT_POLICY_DENIED && jout.contains("\"denied\":true"), "a JSON denial, got $jout")?
+        let (ok, _, oerr) = run_bssh_bin(bin, h.cfg, ["exec", h.addr.clone(), "--policy", policy.clone(), "--cwd", h.ctx.root.clone(), "--timeout", "5s", "--", "touch", mark.clone()])?
+        expect(ok == 0u8 && file_there(mark), "an allowed command to run: $oerr")?
+        let (gone, _, _) = run_bssh_bin(bin, h.cfg, ["exec", h.addr.clone(), "--policy", "/nonexistent.toml", "--", "echo"])?
+        expect(gone == EXIT_POLICY_DENIED, "an unreadable policy to refuse everything")?
+        cli = "CLI exit=77 in 9 cases"
+    } else {
+        let p = parse_policy_toml(read_or_empty(policy), policy)?
+        expect((try { p.check_command(["rm", "x"])? }) is .Err(BsshError.Policy { .. }), "rm to be denied")?
+    }
+    "--back: files and directories home, 6 unsafe names, local, nested and remote symlinks refused with zero writes; lockfile cache key warm on run 2; policy ($cli)"
+}
+
+// --- Check 30: mirror and relay ---
+
+priv fn v12_mirror(h: V12Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let src = std.path.join(h.ctx.root, "v12_src")
+    let dst = std.path.join(h.ctx.root, "v12_dst")
+    let files: Vec<(str, str)> = [
+        ("a.txt", "a"), ("sub/b.txt", "b"), (".gitignore", "*.log\n"), ("x.log", "x"), (".env", "s"), ("node_modules/m.js", "m"), ("lib.so", "s"),
+    ]
+    for f in files {
+        write_test_file(std.path.join(src, f.0), f.1, 0o644u32)?
+    }
+    let conn = dial_host(h.addr, h.ctx.kp, h.ctx.trust)?
+    let res: Result<(), BsshError> = try {
+        let state = MirrorState.new()
+        let p1 = conn.mirror_pass(src, dst, mut state)?
+        expect(p1.files_sent == 3, "the first pass to send 3 files, sent ${p1.files_sent}")?
+        let p2 = conn.mirror_pass(src, dst, mut state)?
+        expect(p2.files_changed == 0 && p2.files_sent == 0, "an idle pass to send nothing")?
+        write_test_file(std.path.join(dst, "built.o"), "remote", 0o644u32)?
+        write_test_file(std.path.join(src, "sub/b.txt"), "b2", 0o644u32)?
+        try { std.sys.Fs.remove(std.path.join(src, "a.txt"))? } catch { e => fail io_err(e) }
+        let p3 = conn.mirror_pass(src, dst, mut state)?
+        expect(p3.files_changed == 1 && p3.files_sent == 1 && p3.files_deleted == 1, "one change and one deletion")?
+    }
+    ClientConn.close(move conn)
+    if res is .Err(e) {
+        fail e
+    }
+    expect(!file_there(std.path.join(dst, "a.txt")) && file_there(std.path.join(dst, "built.o")), "only mirrored files to be deleted")?
+    for name in [".env", "x.log", "node_modules", "lib.so"] {
+        expect(!file_there(std.path.join(dst, name)), "$name to stay local")?
+    }
+    if h.ctx.bin is .Some(bin) {
+        let (code, out, err) = run_bssh_bin(bin, h.cfg, ["mirror", src.clone(), "${h.addr}:${dst}2", "--once", "--json"])?
+        expect(code == 0u8 && out.contains("\"files_sent\":2") && file_there("${dst}2/sub/b.txt"), "mirror --once to send 2 files (exit $code): $out$err")?
+    }
+}
+
+/// `call` is `METHOD PATH`; returns the status and the body.
+priv fn v12_http(h: V12Hub, call: str, headers: str, body: str) -> (u16, str) needs { std.sys.Net } fails { BsshError } {
+    let parts = call.split(" ")
+    let r = http_client_request(h.web, HttpClientReq { method: parts[0].clone(), path: parts[1].clone(), extra_headers: headers.clone() }, body)?
+    (r.status, std.text.from_utf8_lossy(r.body))
+}
+
+priv fn v12_relayed(h: V12Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let auth = "Authorization: Bearer ${h.token}\r\n"
+    let (fs, fleet) = v12_http(h, "GET /api/fleet", auth, "")?
+    expect(fs == 200u16 && fleet.contains("\"name\":\"nat-box\"") && fleet.contains("relay+nat-box") && !fleet.contains("\"reachable\":false"), "the relayed host in /api/fleet: $fleet")?
+    let (es, out) = v12_http(h, "POST /api/hosts/nat-box/exec", auth, "{\"argv\":[\"echo\",\"through-the-relay\"]}")?
+    expect(es == 200u16 && out.contains("through-the-relay"), "exec over the relay: HTTP $es $out")?
+    // The hub's CLI reaches the same name, with stdin and more data than one window.
+    let blob = random_test_blob(1_500_000)?
+    let path = std.path.join(h.ctx.root, "v12_relay_blob")
+    write_test_file(path, blob, 0o644u32)?
+    let relayed = V12Hub { ctx: V11Ctx { trust: HostTrust.in_dir(h.cfg), ..h.ctx.clone() }, addr: "relay+nat-box", ..h.clone() }
+    let (code, back) = exec_with_file(relayed, path, ["cat"], false)?
+    expect(code == 0u8 && std.crypto.sha256(back) == std.crypto.sha256(blob), "a binary round trip over the relay")?
+    // Another machine must not take the name over.
+    let thief = RelayAgentOptions { hub_addr: h.addr.clone(), name: "nat-box", key_path: h.ctx.key_path.clone(), config_dir: "" }
+    let stolen: Result<(ClientConn, [u8; 32]), BsshError> = try { connect_relay(thief, generate_ed25519_keypair()?.pubkey, h.ctx.trust, true)? }
+    match move stolen {
+        .Ok((c, _)) => {
+            ClientConn.close(move c)
+            fail BsshError.HostKey { msg: "another machine took over a relay name" }
+        }
+        .Err(e) => expect(error_text(e).contains("belongs to another machine"), "a clear refusal, got ${error_text(e)}")?,
+    }
+}
+
+priv fn v12_mirror_relay(h: V12Hub) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    v12_mirror(h)?
+    // The machine behind NAT: its own daemon and one outbound connection.
+    let machine_key = generate_ed25519_keypair()?
+    let (listener, daemon_addr) = listen_loopback(0u16)?
+    let lch = std.sync.Channel.new<std.os.Fd>(1)
+    push_fd_ch(lch, move listener)
+    let cch = std.sync.Channel.new<ClientConn>(1)
+    let stop = Atomic.new(false)
+    let conns = Atomic.new(0u64)
+    let pol = DaemonPolicy { host_name: "nat-box", home_dir: h.ctx.root.clone(), started_ns: std.perf.now_ns(), host_key: .Some(machine_key) }
+    let res: Result<(), BsshError> = .Err(BsshError.Proto { msg: "uninit" })
+    scope {
+        let daemon = fork {
+            if (try { lch.recv()? }) is .Ok(lfd) {
+                let r: Result<(), BsshError> = try { serve_daemon_full(move lfd, Option<std.os.Fd>.None, "", h.ctx.auth_keys, 0, pol, stop, conns)? }
+                r is .Ok(_)
+            } else {
+                false
+            }
+        }
+        let link = fork {
+            if (try { cch.recv()? }) is .Ok(c) {
+                run_relay_streams(move c, daemon_addr, stop)
+            }
+        }
+        res = try {
+            let opts = RelayAgentOptions { hub_addr: h.addr.clone(), name: "nat-box", key_path: h.ctx.key_path.clone(), config_dir: "" }
+            let (conn, hub_key) = connect_relay(opts, machine_key.pubkey, h.ctx.trust, true)?
+            match cch.try_send(move conn) {
+                .Ok(_) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => ClientConn.close(move item),
+            }
+            expect(std.crypto.ed_key_equal(hub_key, h.ctx.kp.pubkey), "the hub to name its own client key")?
+            v12_relayed(h)?
+        }
+        stop.store(true, std.sync.Ordering.Release)
+        std.sync.Channel.close(cch)
+        std.tasks.Task.join_ok(move link)
+        let _ = std.tasks.Task.join_ok(move daemon)
+    }
+    std.sync.Channel.close_drain(move lch) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Channel.close_drain(move cch) { move c => ClientConn.close(move c) }
+    if res is .Err(e) {
+        fail e
+    }
+    // The hub forgets the machine once the link is gone.
+    let left: u64 = 0
+    while !list_relayed_hosts(h.cfg).is_empty() && left < 200 {
+        let _ = pause_ms(50)
+        left = left + 1
+    }
+    expect(list_relayed_hosts(h.cfg).is_empty(), "a disconnected host to leave the fleet")?
+    "mirror sent 3, then 0, then 1 changed + 1 deleted, exclusions and remote build output kept; outbound relay listed in /api/fleet, proxied exec + 1.5 MB round trip, name takeover refused"
+}
+
+// --- Check 31: web app, mission control, passkeys ---
+
+/// A P-256 key that signs like a phone does; test code only.
+pub struct SoftKey {
+    d: [u8; 32],
+    x: [u8; 32],
+    y: [u8; 32],
+}
+
+priv fn limbs_to_be(a: [u64; 8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        let shift = (3 - i % 4) * 8
+        out[i] = ((a[7 - i / 4] >> shift) & 0xFFu64).to_u8()
+    }
+    out
+}
+
+pub fn SoftKey.new(seed: str) -> SoftKey {
+    let c = P256Curve.new()
+    let d = std.crypto.sha256(seed)
+    d[0] = 1u8
+    let zero: [u64; 8] = [0u64; 8]
+    let q = c.combine(limbs_from_be(d), zero, c.g)
+    let zi = c.p.invert(q.z)
+    let zi2 = c.p.mul(zi, zi)
+    SoftKey { d, x: limbs_to_be(c.p.leave(c.p.mul(q.x, zi2))), y: limbs_to_be(c.p.leave(c.p.mul(q.y, c.p.mul(zi2, zi)))) }
+}
+
+priv fn push_der_int(mut b: std.bytes.Bytes, v: [u8; 32]) {
+    let from: u64 = 0
+    while from < 31 && v[from] == 0u8 {
+        from = from + 1
+    }
+    let pad = v[from] >= 0x80u8
+    b.push_byte(2u8)
+    b.push_byte((32 - from + (if pad { 1u64 } else { 0u64 })).to_u8())
+    if pad {
+        b.push_byte(0u8)
+    }
+    b.push_bytes(v[from..32])
+}
+
+pub fn SoftKey.sign(k: SoftKey, digest: [u8; 32]) -> Vec<u8> {
+    let c = P256Curve.new()
+    let nonce = std.crypto.hmac_sha256(k.d, digest)
+    nonce[0] = 1u8
+    let zero: [u64; 8] = [0u64; 8]
+    let r = c.x_mod_n(c.combine(limbs_from_be(nonce), zero, c.g)) ?? zero
+    let z = limbs_from_be(digest)
+    if !limbs_less(z, c.n.m) {
+        z = limbs_sub(z, c.n.m)
+    }
+    let n = c.n
+    let rd = n.mul(n.enter(r), n.enter(limbs_from_be(k.d)))
+    let s = n.leave(n.mul(n.invert(n.enter(limbs_from_be(nonce))), n.add(n.enter(z), rd)))
+    let body = std.bytes.Bytes.new()
+    push_der_int(mut body, limbs_to_be(r))
+    push_der_int(mut body, limbs_to_be(s))
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x30u8)
+    out.push_byte(body.len().to_u8())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+pub fn soft_auth_data(rp: str, flags: u8, count: u32, key: Option<SoftKey>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(std.crypto.sha256(rp))
+    b.push_byte(flags)
+    b.push_u32_be(count)
+    if key is .Some(k) {
+        b.push_bytes([0u8; 16])
+        b.push_bytes([0u8, 4u8, 0x74u8, 0x65u8, 0x73u8, 0x74u8])
+        b.push_bytes([0xA5u8, 0x01u8, 0x02u8, 0x03u8, 0x26u8, 0x20u8, 0x01u8, 0x21u8, 0x58u8, 0x20u8])
+        b.push_bytes(k.x)
+        b.push_bytes([0x22u8, 0x58u8, 0x20u8])
+        b.push_bytes(k.y)
+    }
+    b.into_vec()
+}
+
+pub fn soft_attestation(auth_data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0xA3u8, 0x63u8])
+    b.push_str("fmt")
+    b.push_byte(0x64u8)
+    b.push_str("none")
+    b.push_byte(0x67u8)
+    b.push_str("attStmt")
+    b.push_bytes([0xA0u8, 0x68u8])
+    b.push_str("authData")
+    b.push_bytes([0x58u8, auth_data.len().to_u8()])
+    b.push_bytes(auth_data)
+    b.into_vec()
+}
+
+@derive(std.Json)
+priv struct SoftOptions {
+    pub publicKey: SoftChallenge,
+}
+
+@derive(std.Json)
+priv struct SoftChallenge {
+    pub challenge: str,
+}
+
+/// Posts to a passkey endpoint as a browser on `http://localhost:PORT` would.
+priv fn passkey_post(h: V12Hub, step: str, authed: bool, body: str) -> HttpClientResp needs { std.sys.Net } fails { BsshError } {
+    let host = h.web.replace("127.0.0.1", "localhost")
+    let auth = if authed { "Authorization: Bearer ${h.token}\r\n" } else { "" }
+    http_client_request(h.web, HttpClientReq { method: "POST", path: "/api/webauthn/$step", extra_headers: "${auth}Origin: http://$host\r\n", host }, body)?
+}
+
+priv fn passkey_challenge(h: V12Hub, step: str) -> str needs { std.sys.Net } fails { BsshError } {
+    let r = passkey_post(h, step, step.starts_with("register"), "{}")?
+    let text = std.text.from_utf8_lossy(r.body)
+    expect(r.status == 200u16, "$step to answer 200, got ${r.status} $text")?
+    try { std.json.decode<SoftOptions>(text)?.publicKey.challenge } catch { _ => fail BsshError.Proto { msg: "no challenge in $text" } }
+}
+
+priv fn soft_client_data(h: V12Hub, purpose: str, challenge: str, origin: str) -> str {
+    let o = if origin.is_empty() { "http://${h.web.replace("127.0.0.1", "localhost")}" } else { origin }
+    "{\"type\":\"$purpose\",\"challenge\":\"$challenge\",\"origin\":\"$o\",\"crossOrigin\":false}"
+}
+
+/// Signs in with `key`; `origin` and `count` let the check try forgeries.
+priv fn soft_sign_in(h: V12Hub, key: SoftKey, origin: str, flags: u8, count: u32, replay: str) -> HttpClientResp needs { std.sys.Net } fails { BsshError } {
+    let challenge = if replay.is_empty() { passkey_challenge(h, "auth/options")? } else { replay }
+    let cd = soft_client_data(h, "webauthn.get", challenge, origin)
+    let ad = soft_auth_data("localhost", flags, count, .None)
+    let m = std.crypto.Sha256.new()
+    m.update(ad)
+    m.update(std.crypto.sha256(cd))
+    let body = std.json.encode(WebauthnVerifyReq { id: b64url("test"), client_data: b64url(cd), auth_data: b64url(ad), signature: b64url(key.sign(m.finish())) })
+    passkey_post(h, "auth/verify", false, body)?
+}
+
+priv fn v12_passkeys(h: V12Hub) needs { std.sys.Net, std.sys.Fs } fails { BsshError } {
+    expect(passkey_post(h, "register/options", false, "{}")?.status == 401u16, "enrolment to need a signed-in browser")?
+    let (ip, _) = v12_http(h, "POST /api/webauthn/auth/options", "", "{}")?
+    expect(ip == 400u16, "passkeys on an IP address to be refused clearly, got $ip")?
+
+    let key = SoftKey.new("phone")
+    let challenge = passkey_challenge(h, "register/options")?
+    let enroll = std.json.encode(WebauthnVerifyReq {
+        id: b64url("test"),
+        client_data: b64url(soft_client_data(h, "webauthn.create", challenge, "")),
+        attestation: b64url(soft_attestation(soft_auth_data("localhost", 0x45u8, 0u32, .Some(key.clone())))),
+        label: "check",
+    })
+    let er = passkey_post(h, "register/verify", true, enroll)?
+    expect(er.status == 200u16, "enrolment to succeed: ${std.text.from_utf8_lossy(er.body)}")?
+    expect(passkey_post(h, "register/verify", true, enroll)?.status == 401u16, "a replayed enrolment to be refused")?
+    let st = try { std.sys.Fs.lstat(passkeys_path(h.cfg))? } catch { e => fail io_err(e) }
+    expect((st.mode & 0o777u16) == 0o600u16, "passkeys.json to have mode 0600")?
+
+    let used = passkey_challenge(h, "auth/options")?
+    let ok = soft_sign_in(h, key, "", 0x05u8, 7u32, used)?
+    let cookie = ok.header("set-cookie") ?? ""
+    expect(ok.status == 200u16 && cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"), "a passkey to unlock")?
+    let session = cookie.split(";")[0].clone()
+    let (cs, _) = v12_http(h, "GET /api/sessions", "Cookie: $session\r\n", "")?
+    expect(cs == 200u16, "the passkey cookie to open the API")?
+    expect(soft_sign_in(h, key, "", 0x05u8, 8u32, used)?.status == 401u16, "a used challenge to be refused")?
+    expect(soft_sign_in(h, key, "", 0x05u8, 7u32, "")?.status == 401u16, "a counter that did not grow to be refused")?
+    expect(soft_sign_in(h, key, "", 0x01u8, 9u32, "")?.status == 401u16, "a sign-in without Face ID to be refused")?
+    expect(soft_sign_in(h, key, "https://evil.example", 0x05u8, 9u32, "")?.status == 401u16, "a foreign origin to be refused")?
+    expect(soft_sign_in(h, SoftKey.new("thief"), "", 0x05u8, 9u32, "")?.status == 401u16, "a wrong key to be refused")?
+    expect(soft_sign_in(h, key, "", 0x05u8, 9u32, "")?.status == 200u16, "the right key to still work")?
+}
+
+priv fn v12_web(h: V12Hub) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let (ps, html) = v12_http(h, "GET /", "", "")?
+    expect(ps == 200u16 && !html.contains("http://") && !html.contains("https://") && !html.contains("src=\"//") && !html.contains("@import"), "a page without external requests")?
+    for needle in ["#09090B", "#111114", "#232329", "#DC2626", "#EF4444", "height:36px", "scroll-snap-type:x mandatory", "Mission control", "KILL", "class Echo", "/api/webauthn/auth/options"] {
+        expect(html.contains(needle), "$needle in the page")?
+    }
+    let (us, unlocked) = v12_http(h, "GET /api/unlocked", "", "")?
+    expect(us == 200u16 && unlocked.contains("\"unlocked\":false"), "a locked page to know that it is locked")?
+
+    let auth = "Authorization: Bearer ${h.token}\r\n"
+    let conn = dial_host(h.addr, h.ctx.kp, h.ctx.trust)?
+    let sub: Result<JobSubmitResp, BsshError> = try { conn.submit_job(JobSubmitReq { lane: "", cwd: "", timeout_ms: 0, filter: false, async_mode: true, argv: ["sh", "-c", "echo peek-me; sleep 60"] })? }
+    ClientConn.close(move conn)
+    let job = match sub {
+        .Ok(r) => r.job.job_id.clone(),
+        .Err(e) => fail e,
+    }
+    let base = "/api/hosts/local/jobs"
+    let (ls, _) = v12_http(h, "GET $base", "", "")?
+    expect(ls == 401u16, "jobs to need sign-in")?
+    let seen = ""
+    for _ in 0..200 {
+        seen = v12_http(h, "GET $base/$job/logs?tail=100", auth, "")?.1
+        if seen.contains("peek-me") {
+            break
+        }
+        let _ = pause_ms(50)
+    }
+    expect(seen.contains("peek-me") && seen.contains("\"status\":\"running\""), "live output of a running job, got $seen")?
+    let (xs, _) = v12_http(h, "POST $base/$job/cancel", "${auth}Origin: https://evil.example\r\n", "")?
+    expect(xs == 403u16, "a cross-site kill to be refused")?
+    let (ks, killed) = v12_http(h, "POST $base/$job/cancel", auth, "")?
+    expect(ks == 200u16 && killed.contains("\"was_running\":true"), "KILL to stop the job: $killed")?
+    let (ns, _) = v12_http(h, "POST $base/job-none/cancel", auth, "")?
+    expect(ns == 404u16, "an unknown job to answer 404")?
+    v12_passkeys(h)?
+    "page without external requests, live peek + KILL (401/403/404 guarded), passkey enrol + unlock, 6 forged sign-ins refused"
+}
+
+// --- Runner ---
+
+/// Runs checks 28-31.
+pub fn run_v12_checks(
+    root: str,
+    key_path: str,
+    kp: Ed25519Keypair,
+    auth_keys: Vec<AuthorizedKey>,
+    mut checks: Vec<TortureCheckItem>,
+    mut passed: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
+    let ctx = V11Ctx {
+        root: root.clone(),
+        key_path: key_path.clone(),
+        kp,
+        auth_keys: auth_keys.clone(),
+        trust: HostTrust.in_dir(std.path.join(root, "v12_client")),
+        bin: built_binary(),
+    }
+    let t28 = std.perf.now_ns()
+    let r28: Result<str, BsshError> = try { with_v12_hub(ctx, "stdin_hub", .Stdin)? }
+    record_check("exec_stdin_forwarding_and_eof", t28, r28, mut checks, mut passed)
+    let t29 = std.perf.now_ns()
+    let r29: Result<str, BsshError> = try { with_v12_hub(ctx, "fence_hub", .Fence)? }
+    record_check("policy_fence_and_contained_back", t29, r29, mut checks, mut passed)
+    let t30 = std.perf.now_ns()
+    let r30: Result<str, BsshError> = try { with_v12_hub(ctx, "relay_hub", .MirrorRelay)? }
+    record_check("mirror_and_reverse_relay", t30, r30, mut checks, mut passed)
+    let t31 = std.perf.now_ns()
+    let r31: Result<str, BsshError> = try { with_v12_hub(ctx, "web_hub", .Web)? }
+    record_check("web_app_mission_control_and_passkeys", t31, r31, mut checks, mut passed)
+}

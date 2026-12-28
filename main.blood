@@ -134,8 +134,9 @@ priv fn write_help() needs { std.sys.Stdio } fails { BsshError } {
     write_stdout("  bssh qr [--url URL] [--web-addr IP:PORT] [--token PATH] [--json]\n")?
     write_stdout("  bssh <host_alias> [--timeout DURATION] [--fallback-ssh] [-- CMD...]   (drop-in ssh shorthand with mux reuse)\n\n")?
     write_stdout("Remote Execution, Sync, Fleet Mesh & Broker Operations:\n")?
-    write_stdout("  bssh exec [ADDR|@GROUP] [--key PATH] [--cwd PATH] [--timeout DURATION] [--timeout-ms N] [--sudo] [--mux-sock PATH] [--ssh-config PATH] [--fallback-ssh] [--json] -- CMD [ARGS...]\n")?
-    write_stdout("  bssh run [ADDR|@GROUP] [--group NAME --auto-pick] [--need-ram-mb N] [--workspace-lane LANE] [--async] [--key PATH] [--sync LOCAL:REMOTE] [--sync-delete] [--filter] [--cwd PATH] [--timeout DURATION] [--timeout-ms N] [--mux-sock PATH] [--ssh-config PATH] [--fallback-ssh] [--json] -- CMD [ARGS...]\n")?
+    write_stdout("  bssh exec [ADDR|@GROUP] [-n|--no-stdin] [--key PATH] [--cwd PATH] [--timeout DURATION] [--timeout-ms N] [--sudo] [--mux-sock PATH] [--ssh-config PATH] [--fallback-ssh] [--json] -- CMD [ARGS...]\n")?
+    write_stdout("  bssh run [ADDR|@GROUP] [-n|--no-stdin] [--group NAME --auto-pick] [--need-ram-mb N] [--workspace-lane LANE] [--async] [--key PATH] [--sync LOCAL:REMOTE] [--sync-delete] [--filter] [--cwd PATH] [--timeout DURATION] [--timeout-ms N] [--mux-sock PATH] [--ssh-config PATH] [--fallback-ssh] [--json] -- CMD [ARGS...]\n")?
+    write_stdout("  Note: exec and run on one host forward piped or redirected stdin (not with --async, --sudo or @GROUP); -n turns it off.\n")?
     write_stdout("  bssh update @GROUP [--dry-run] [--key PATH] [--json]\n")?
     write_stdout("  bssh pick-host [--group NAME] [--need-ram-mb N] [--key PATH] [--json]\n")?
     write_stdout("  bssh jobs [ADDR] [--key PATH] [--json]\n")?
@@ -143,12 +144,16 @@ priv fn write_help() needs { std.sys.Stdio } fails { BsshError } {
     write_stdout("  bssh cancel <JOB_ID> [ADDR] [--key PATH] [--json]\n")?
     write_stdout("  bssh sudo [ADDR] [--role root|worker] [--dry-run] [--stdin-env VAR] [--cwd PATH] [--timeout DURATION] [--timeout-ms N] [--key PATH] [--json] -- CMD [ARGS...]\n")?
     write_stdout("  Note: --timeout accepts human durations (500ms, 5s, 2m, 1h, or bare seconds like 30; > 0). Enforced both remotely (process-group SIGTERM->SIGKILL) and client-side (hard socket deadline), exiting 124 on timeout.\n")?
-    write_stdout("  bssh hub [--port 7722] [--web-port 7780] [--web-host 127.0.0.1] [--host-name NAME] [--max-jobs N] [--allow-sudo] [--config-dir DIR]\n")?
+    write_stdout("  bssh hub [--host 127.0.0.1] [--port 7722] [--web-port 7780] [--web-host 127.0.0.1] [--no-relays] [--host-name NAME] [--max-jobs N] [--allow-sudo] [--allow-public] [--config-dir DIR]\n")?
+    write_stdout("  bssh agent-connect --relay HUB:PORT --name NAME [--key PATH] [--max-jobs N] [--allow-sudo] [--config-dir DIR] [--json]   (dial out to a hub from behind NAT)\n")?
+    write_stdout("  bssh pair-phone --public-url https://NAME | --host-ip PUBLIC_IPV4 [--json]   (reverse-proxy block + one-time QR)\n")?
+    write_stdout("  bssh passkeys list | remove ID [--json]\n")?
     write_stdout("  bssh port <ADDR> --local 127.0.0.1:LPORT --remote 127.0.0.1:RPORT [--key PATH] [--allow-public]\n")?
     write_stdout("  bssh clip get|set [ADDR] [--text STR] [--key PATH] [--json]\n")?
     write_stdout("  bssh ping [ADDR] [--key PATH] [--count N] [--mux-sock PATH] [--json]\n")?
     write_stdout("  bssh sync LOCAL_DIR HOST:REMOTE_DIR [--workspace-lane LANE] [--key PATH] [--delete] [--dry-run] [--json]\n")?
-    write_stdout("  bssh offload HOST | --group NAME --auto-pick [--os linux|macos] [--arch x86_64|arm64] [--dir DIR] [--lane NAME] [--pull REMOTE_REL[:LOCAL]]... [--timeout DURATION] [--raw] [--need-ram-mb N] [--key PATH] [--json] (--cmd 'SCRIPT' | -- CMD [ARGS...])\n")?
+    write_stdout("  bssh mirror LOCAL_DIR HOST:REMOTE_DIR [--interval-ms 250] [--once] [--key PATH] [--json]   (keep sending changes while you edit)\n")?
+    write_stdout("  bssh offload HOST | --group NAME --auto-pick [--os linux|macos] [--arch x86_64|arm64] [--dir DIR] [--lane NAME] [--pull REMOTE_REL[:LOCAL]]... [--back REL[,REL]]... [--timeout DURATION] [--raw] [--need-ram-mb N] [--key PATH] [--json] (--cmd 'SCRIPT' | -- CMD [ARGS...])\n")?
     write_stdout("  bssh cp SRC DST [--key PATH] [--json]   (one side is HOST:PATH; SHA-256 verified, keeps the exec bit, refuses secrets)\n")?
     write_stdout("  bssh pull HOST:REMOTE_PATH [LOCAL_PATH] [--key PATH] [--json]\n")?
     write_stdout("  bssh upgrade HOST|@GROUP --bin PATH [--dry-run] [--force] [--restart-busy] [--key PATH] [--json]\n")?
@@ -160,13 +165,14 @@ priv fn write_help() needs { std.sys.Stdio } fails { BsshError } {
     write_stdout("  bssh service install|uninstall|status [--os macos|linux] [--dry-run] [--out PATH] [--port N] [--web-port N] [--json]\n")?
     write_stdout("  bssh mcp [--ssh-config PATH] [--mux-dir PATH]\n")?
     write_stdout("  bssh keygen --out PATH [--comment TEXT] [--json]\n")?
-    write_stdout("  bssh daemon --listen 127.0.0.1:PORT --authorized-keys PATH [--web-listen IP:PORT] [--web-token PATH | --web-token-env VAR] [--host-name NAME] [--max-jobs N] [--allow-sudo] [--config-dir DIR] [--pid-file PATH] [--state-file PATH] [--idle-timeout-s N] [--allow-public]\n")?
+    write_stdout("  bssh daemon --listen 127.0.0.1:PORT --authorized-keys PATH [--web-listen IP:PORT] [--web-token PATH | --web-token-env VAR] [--host-name NAME] [--max-jobs N] [--allow-sudo] [--accept-relays] [--config-dir DIR] [--pid-file PATH] [--state-file PATH] [--idle-timeout-s N] [--allow-public]\n")?
     write_stdout("  bssh mux --addr ADDR --key PATH --sock PATH [--idle-timeout-s N]\n")?
     write_stdout("  bssh torture-check [--all] [--json]\n\n")?
     write_stdout("Connection flags for every command (before any --):\n")?
     write_stdout("  --strict-host-key       refuse hosts without a pinned key (BSSH_STRICT_HOST_KEY=1); default: pin on first use\n")?
     write_stdout("  --accept-new-host-key   replace the pinned key of this host once (BSSH_ACCEPT_NEW_HOST_KEY=1)\n")?
     write_stdout("  --via-ssh USER@HOST     reach one host's daemon through an ssh tunnel (BSSH_VIA_SSH; per host: tunnel_ssh in fleet.toml)\n")?
+    write_stdout("  --policy FILE           refuse hosts, directories, commands and timeouts the TOML file does not allow, exit 77 (BSSH_POLICY; both must allow)\n")?
 }
 
 priv fn need_val(args: [str], mut i: u64, flag: str) -> str fails { BsshError } {
@@ -209,9 +215,27 @@ priv fn resolve_cli_endpoint(
         if !target.suggestion.is_empty() {
             fail BsshError.Config { msg: "unknown host '$raw_addr'. Did you mean: ${target.suggestion}?" }
         }
+        // A name the fence refuses is a denial even when it resolves to nothing.
+        Fence.from_env()?.check_host(raw_addr, "", "")?
         fail BsshError.Config { msg: "unknown host or invalid address: $raw_addr" }
     }
+    Fence.from_env()?.check_host(raw_addr, target.alias, target.addr)?
     target
+}
+
+/// `--fallback-ssh HOST`: the name goes to ssh unresolved.
+priv fn ssh_only_target(raw_addr: str, key: str) -> ResolvedTarget needs { std.sys.Env, std.sys.Fs } fails { BsshError } {
+    Fence.from_env()?.check_host(raw_addr, raw_addr, "")?
+    ResolvedTarget {
+        input: raw_addr.clone(),
+        alias: raw_addr.clone(),
+        addr: raw_addr.clone(),
+        key_path: key.clone(),
+        mux_sock: "",
+        fallback_ssh: true,
+        matched: true,
+        suggestion: "",
+    }
 }
 
 // --- Slice 3 Everyday Commands: up, down, status, qr, completion, service, doctor, fleet ---
@@ -527,6 +551,7 @@ priv fn cmd_daemon(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.
     let host_name = "local"
     let max_jobs: u32 = 4u32
     let allow_sudo = false
+    let accept_relays = false
     let config_dir = ""
     let i: u64 = 1
     while i < args.len() {
@@ -557,6 +582,8 @@ priv fn cmd_daemon(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.
             max_jobs = if v == 0 { 1u32 } else { std.num.min(v, 1024u64).to_u32() }
         } else if a == "--allow-sudo" {
             allow_sudo = true
+        } else if a == "--accept-relays" {
+            accept_relays = true
         } else if a == "--config-dir" {
             config_dir = need_val(args, mut i, "--config-dir")?
         } else {
@@ -584,6 +611,7 @@ priv fn cmd_daemon(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.
         max_jobs,
         allow_sudo,
         config_dir,
+        accept_relays,
     })?
     0u8
 }
@@ -614,6 +642,8 @@ priv fn print_group_exec_report(rep: GroupExecReport, as_json: bool) -> u8 needs
 }
 
 priv fn cmd_hub(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let host = "127.0.0.1"
+    let accept_relays = true
     let port = DEFAULT_DAEMON_PORT
     let web_port = DEFAULT_WEB_PORT
     let web_host = "127.0.0.1"
@@ -627,6 +657,10 @@ priv fn cmd_hub(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
         let a = args[i]
         if a == "--port" {
             port = parse_port_flag(need_val(args, mut i, "--port")?, "--port")?
+        } else if a == "--host" {
+            host = need_val(args, mut i, "--host")?
+        } else if a == "--no-relays" {
+            accept_relays = false
         } else if a == "--web-port" {
             web_port = parse_port_flag(need_val(args, mut i, "--web-port")?, "--web-port")?
         } else if a == "--web-host" {
@@ -650,7 +684,7 @@ priv fn cmd_hub(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
     let paths = resolve_bssh_paths_for(config_dir)
     let _ = bootstrap_config_dir(paths, true)?
     run_daemon(DaemonConfig {
-        listen: "127.0.0.1:$port",
+        listen: if host.contains(":") { "[$host]:$port" } else { "$host:$port" },
         authorized_keys_path: paths.authorized_keys_path,
         pid_file: paths.pid_file,
         state_file: paths.state_file,
@@ -663,6 +697,7 @@ priv fn cmd_hub(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
         max_jobs,
         allow_sudo,
         config_dir: paths.config_dir,
+        accept_relays,
     })?
     0u8
 }
@@ -919,7 +954,7 @@ priv fn cmd_update(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.
     print_group_exec_report(rep, as_json)?
 }
 
-priv fn cmd_port(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+priv fn cmd_port(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let raw_addr = ""
     let raw_key = ""
     let local_addr = ""
@@ -947,6 +982,7 @@ priv fn cmd_port(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
         fail BsshError.Config { msg: "port requires --local 127.0.0.1:LPORT --remote 127.0.0.1:RPORT" }
     }
     let resolved = resolve_cli_endpoint(raw_addr, raw_key, "")?
+    enter_fenced()?.check_command(["bssh", "port"])?
     std.sys.Stdio.eprintln("bssh port: forwarding $local_addr -> ${resolved.addr} -> $remote_addr (encrypted ChaCha20-Poly1305)")
     let stop_flag = Atomic.new(false)
     let ready = std.sync.WaitFlag.new()
@@ -1062,7 +1098,7 @@ priv fn cmd_mux(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
     0u8
 }
 
-priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let raw_addr = ""
     let raw_key = ""
     let cwd = ""
@@ -1075,6 +1111,7 @@ priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
     let as_json = false
     let argv: Vec<str> = Vec.new()
     let in_cmd = false
+    let no_stdin = false
 
     let i: u64 = 1
     while i < args.len() {
@@ -1107,6 +1144,8 @@ priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
             use_sudo = true
         } else if a == "--role" {
             sudo_role = need_val(args, mut i, "--role")?
+        } else if a == "-n" || a == "--no-stdin" {
+            no_stdin = true
         } else if a == "--json" {
             as_json = true
         } else if raw_addr.is_empty() && !a.starts_with("-") {
@@ -1120,6 +1159,8 @@ priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
     if argv.is_empty() {
         fail BsshError.Config { msg: "exec requires -- CMD [ARGS...]" }
     }
+
+    let stdin_fd = cli_stdin_fd(no_stdin)
 
     // Parallel `@group` fan-out (`bssh exec @vps -- CMD`)
     if raw_addr.starts_with("@") {
@@ -1147,16 +1188,7 @@ priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
     }
 
     let resolved = if fallback_ssh && !raw_addr.is_empty() {
-        ResolvedTarget {
-            input: raw_addr.clone(),
-            alias: raw_addr.clone(),
-            addr: raw_addr.clone(),
-            key_path: raw_key.clone(),
-            mux_sock: "",
-            fallback_ssh: true,
-            matched: true,
-            suggestion: "",
-        }
+        ssh_only_target(raw_addr, raw_key)?
     } else {
         resolve_cli_endpoint(raw_addr, raw_key, ssh_config)?
     }
@@ -1221,7 +1253,7 @@ priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
     }
 
     let exec_res: Result<ExecResult, BsshError> = try {
-        run_exec_command(eff_addr, eff_key, mux_sock, ExecReq { cwd, timeout_ms, argv }, !as_json)?
+        run_exec_command(eff_addr, eff_key, mux_sock, ExecReq { cwd, timeout_ms, argv, stdin_fd }, !as_json)?
     }
     match exec_res {
         .Err(BsshError.Bypassed { reason }) => {
@@ -1275,6 +1307,7 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
     let as_json = false
     let argv: Vec<str> = Vec.new()
     let in_cmd = false
+    let no_stdin = false
 
     let i: u64 = 1
     while i < args.len() {
@@ -1319,6 +1352,8 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
             ssh_config = need_val(args, mut i, "--ssh-config")?
         } else if a == "--fallback-ssh" {
             fallback_ssh = true
+        } else if a == "-n" || a == "--no-stdin" {
+            no_stdin = true
         } else if a == "--json" {
             as_json = true
         } else if raw_addr.is_empty() && !a.starts_with("-") {
@@ -1332,6 +1367,8 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
     if argv.is_empty() {
         fail BsshError.Config { msg: "run requires -- CMD [ARGS...]" }
     }
+
+    let stdin_fd = cli_stdin_fd(no_stdin)
 
     // Parallel `@group` fan-out (`bssh run @linux --filter -- CMD`)
     if raw_addr.starts_with("@") && !auto_pick {
@@ -1356,16 +1393,7 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
             suggestion: "",
         }
     } else if fallback_ssh && !raw_addr.is_empty() {
-        ResolvedTarget {
-            input: raw_addr.clone(),
-            alias: raw_addr.clone(),
-            addr: raw_addr.clone(),
-            key_path: raw_key.clone(),
-            mux_sock: "",
-            fallback_ssh: true,
-            matched: true,
-            suggestion: "",
-        }
+        ssh_only_target(raw_addr, raw_key)?
     } else {
         resolve_cli_endpoint(raw_addr, raw_key, ssh_config)?
     }
@@ -1410,6 +1438,7 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
                 mux_sock,
                 ssh_config,
                 fallback_ssh: eff_fb,
+                stdin_fd,
             },
             argv,
             !as_json,
@@ -1530,6 +1559,11 @@ priv fn cmd_shell_or_attach(args: [str], attach_only: bool) -> u8 needs { std.sy
 
     let resolved = resolve_cli_endpoint(raw_addr, raw_key, "")?
     let eff_session = if session.is_empty() { "main" } else { session }
+    let fence = Fence.from_env()?
+    fence.check_command(["bssh", "shell"])?
+    if !attach_only {
+        fence.check_dir(cwd)?
+    }
 
     let res: Result<u8, BsshError> = try {
         run_pty_interactive(ShellOptions {
@@ -1943,6 +1977,7 @@ priv fn cmd_host_shorthand(
     let as_json = false
     let argv: Vec<str> = Vec.new()
     let in_cmd = false
+    let no_stdin = false
 
     let i: u64 = 1
     while i < args.len() {
@@ -1967,6 +2002,8 @@ priv fn cmd_host_shorthand(
             timeout_ms = parse_timeout_ms_value(a[13..a.len()].clone(), "--timeout-ms")?
         } else if a == "--session" {
             session = need_val(args, mut i, "--session")?
+        } else if a == "-n" || a == "--no-stdin" {
+            no_stdin = true
         } else if a == "--json" {
             as_json = true
         } else if !a.starts_with("-") {
@@ -1978,7 +2015,11 @@ priv fn cmd_host_shorthand(
         i = i + 1
     }
 
+    let fence = Fence.from_env()?
+    fence.check_host(resolved.input, resolved.alias, resolved.addr)?
     if argv.is_empty() {
+        fence.check_command(["bssh", "shell"])?
+        fence.check_dir(cwd)?
         if fallback_ssh {
             fail BsshError.Config { msg: "host '${resolved.alias}' has no bssh daemon configured (pass `-- CMD` for ssh fallback or add addr in hosts.toml)" }
         }
@@ -1998,7 +2039,7 @@ priv fn cmd_host_shorthand(
                 resolved.addr,
                 resolved.key_path,
                 resolved.mux_sock,
-                ExecReq { cwd: cwd.clone(), timeout_ms, argv: argv.clone() },
+                ExecReq { cwd: cwd.clone(), timeout_ms, argv: argv.clone(), stdin_fd: cli_stdin_fd(no_stdin) },
                 !as_json,
             )?
         }
@@ -2028,6 +2069,9 @@ priv fn cmd_host_shorthand(
                 std.sys.Stdio.eprintln("bssh: bypassed ($reason)")
             }
             return 78u8
+        }
+        if exec_res is .Err(BsshError.Policy { rule, msg }) {
+            fail BsshError.Policy { rule: rule.clone(), msg: msg.clone() }
         }
         // An untrusted daemon must stop here, not fall through to another transport.
         if exec_res is .Err(BsshError.HostKey { msg }) {
@@ -2177,6 +2221,14 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
         cmd_ping(args)?
     } else if sub == "sync" {
         cmd_sync(args)?
+    } else if sub == "agent-connect" {
+        cmd_agent_connect(args)?
+    } else if sub == "passkeys" {
+        cmd_passkeys(args)?
+    } else if sub == "pair-phone" {
+        cmd_pair_phone(args)?
+    } else if sub == "mirror" {
+        cmd_mirror(args)?
     } else if sub == "cp" {
         cmd_copy(args, false)?
     } else if sub == "pull" {
@@ -2215,6 +2267,30 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
     }
 }
 
+/// Whether the caller asked for JSON; words after `--` belong to the remote command.
+priv fn wants_json(args: [str]) -> bool {
+    for a in args {
+        if a == "--" {
+            return false
+        }
+        if a == "--json" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn report_denied(rule: str, msg: str, as_json: bool) -> u8 needs { std.sys.Stdio } {
+    if as_json {
+        let j = std.json.encode(PolicyDeniedJson { ok: false, denied: true, rule: rule.clone(), error: msg.clone(), exit_code: EXIT_POLICY_DENIED })
+        try { std.sys.Stdio.write_out("$j\n")? } catch {
+            e => std.sys.Stdio.eprintln("bssh: cannot write to stdout: ${error_text(io_err(e))}"),
+        }
+    }
+    std.sys.Stdio.eprintln("bssh: denied by $msg")
+    EXIT_POLICY_DENIED
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
         std.sys.Process.ignore_sigpipe()
@@ -2226,6 +2302,7 @@ pub fn main() -> u8 {
         }
         match res {
             .Ok(code) => code,
+            .Err(BsshError.Policy { rule, msg }) => report_denied(rule, msg, wants_json(std.os.args())),
             .Err(BsshError.Config { msg }) => {
                 std.sys.Stdio.eprintln("bssh: error: $msg")
                 2u8

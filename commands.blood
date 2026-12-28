@@ -7,9 +7,11 @@ pub struct TrustFlags {
     pub strict: bool = false,
     pub accept_new: bool = false,
     pub via_ssh: str = "",
+    /// `--policy FILE`, enforced on top of `BSSH_POLICY`.
+    pub policy: str = "",
 }
 
-/// Takes `--strict-host-key`, `--accept-new-host-key` and `--via-ssh DEST` out of `args`.
+/// Takes `--strict-host-key`, `--accept-new-host-key`, `--via-ssh DEST` and `--policy FILE` out of `args`.
 /// Everything after `--` belongs to the remote command and stays untouched.
 pub fn split_trust_flags(args: [str]) -> (TrustFlags, Vec<str>) fails { BsshError } {
     let flags = TrustFlags {}
@@ -32,6 +34,12 @@ pub fn split_trust_flags(args: [str]) -> (TrustFlags, Vec<str>) fails { BsshErro
             flags.via_ssh = need_val(args, mut i, "--via-ssh")?
         } else if a.starts_with("--via-ssh=") {
             flags.via_ssh = a[10..a.len()].clone()
+        } else if a == "--policy" || a.starts_with("--policy=") {
+            let path = if a == "--policy" { need_val(args, mut i, "--policy")? } else { a[9..a.len()].clone() }
+            if path.trim().is_empty() || !flags.policy.is_empty() {
+                fail BsshError.Config { msg: "--policy needs exactly one file" }
+            }
+            flags.policy = path
         } else {
             rest.push(a.clone())
         }
@@ -52,6 +60,9 @@ pub layer TrustFlagEnv(flags: view TrustFlags): std.sys.Env needs { std.sys.Env 
         }
         if name == "BSSH_VIA_SSH" && !flags.via_ssh.is_empty() {
             return .Some(flags.via_ssh.clone())
+        }
+        if name == "BSSH_POLICY_FLAG" {
+            return if flags.policy.is_empty() { .None } else { .Some(flags.policy.clone()) }
         }
         std.sys.Env.var(name)
     }
@@ -206,6 +217,7 @@ priv fn cmd_copy(args: [str], pull_only: bool) -> u8 needs { std.sys.Env, std.sy
     }
     match res {
         .Err(BsshError.Bypassed { reason }) => report_bypassed(reason, as_json)?,
+        .Err(BsshError.Policy { rule, msg }) => fail BsshError.Policy { rule, msg },
         .Err(e) => {
             if as_json {
                 write_stdout("${std.json.encode(ErrorJson { ok: false, error: error_text(e) })}\n")?
@@ -277,6 +289,8 @@ priv fn cmd_offload(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys
             opts.cmd = need_val(args, mut i, "--cmd")?
         } else if a == "--pull" {
             opts.pulls.push(need_val(args, mut i, "--pull")?)
+        } else if a == "--back" {
+            opts.backs.push(need_val(args, mut i, "--back")?)
         } else if a == "--timeout" {
             opts.timeout_ms = parse_timeout_duration_ms(need_val(args, mut i, "--timeout")?)?
         } else if a == "--filter" {
@@ -311,6 +325,7 @@ priv fn cmd_offload(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys
     let res: Result<OffloadReport, BsshError> = try { run_offload_command(target, opts, !as_json)? }
     match res {
         .Err(BsshError.Bypassed { reason }) => report_bypassed(reason, as_json)?,
+        .Err(BsshError.Policy { rule, msg }) => fail BsshError.Policy { rule, msg },
         .Err(e) => {
             if as_json {
                 write_stdout("${std.json.encode(ErrorJson { ok: false, error: error_text(e) })}\n")?
@@ -327,6 +342,9 @@ priv fn cmd_offload(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys
                 std.sys.Stdio.eprintln(
                     if p.verified { "bssh: pulled ${p.remote} -> ${p.local} (${p.bytes} bytes, sha256 ${p.sha256})" } else { "bssh: could not pull ${p.remote}: ${p.error}" }
                 )
+            }
+            if !r.dep_cache_key.is_empty() {
+                std.sys.Stdio.eprintln("bssh: dependency cache ${r.dep_cache_key} is ${if r.dep_cache_warm { "warm" } else { "cold" }} on ${r.host}")
             }
             if !r.error.is_empty() {
                 std.sys.Stdio.eprintln("bssh: ${r.error}")
@@ -373,6 +391,7 @@ priv fn cmd_upgrade(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys
     let res: Result<UpgradeReport, BsshError> = try { run_upgrade_command(target, opts)? }
     match res {
         .Err(BsshError.Bypassed { reason }) => report_bypassed(reason, as_json)?,
+        .Err(BsshError.Policy { rule, msg }) => fail BsshError.Policy { rule, msg },
         .Err(e) => {
             if as_json {
                 write_stdout("${std.json.encode(ErrorJson { ok: false, error: error_text(e) })}\n")?

@@ -1,0 +1,472 @@
+namespace bssh
+
+// --- Web App Logic: Connection and Input, Then the Drawer ---
+
+/// API access, the WebSocket to the shell, keyboard, touch keys and the machine pills.
+pub fn web_ui_link_js() -> str {
+    r##"
+const $=id=>document.getElementById(id);
+const store={get(k){try{return localStorage.getItem(k);}catch(_){return null;}},set(k,v){try{localStorage.setItem(k,v);}catch(_){}}};
+const app=$('app'),termEl=$('term'),input=$('kbd-input'),strip=$('fleet-strip'),gate=$('gate'),drawer=$('drawer');
+const term=new Term(80,24),echo=new Echo(term),view=new View(termEl,term,echo);
+let ws=null,host=store.get('bssh_last_host')||'local',session=store.get('bssh_last_session')||'';
+let fleet=[],linkState='',retryTimer=0,retryMs=250,retries=0,follow=true,drawing=false,ctrl=false,toastTimer=0;
+let decoder=new TextDecoder();
+
+function toast(msg){
+  $('toast').textContent=msg;$('toast').classList.add('show');
+  clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').classList.remove('show'),2200);
+}
+async function api(method,path,body){
+  const res=await fetch(path,{method,credentials:'same-origin',headers:body===undefined?{}:{'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});
+  let data={};
+  try{data=await res.json();}catch(_){}
+  if(res.status===401&&!path.startsWith('/api/webauthn/auth')&&path!=='/api/auth'){showGate();throw new Error('locked');}
+  if(!res.ok)throw new Error(data.error||data.err_msg||'HTTP '+res.status);
+  return data;
+}
+const hostApi=h=>'/api/hosts/'+encodeURIComponent(h);
+
+function draw(){
+  if(drawing)return;
+  drawing=true;
+  requestAnimationFrame(()=>{
+    drawing=false;view.draw();
+    if(follow)termEl.scrollTop=termEl.scrollHeight;
+  });
+}
+termEl.addEventListener('scroll',()=>{
+  follow=termEl.scrollHeight-termEl.scrollTop-termEl.clientHeight<24;
+  $('btn-live').hidden=follow;
+},{passive:true});
+$('btn-live').addEventListener('click',()=>{follow=true;$('btn-live').hidden=true;draw();focusTerm();});
+
+function grid(){
+  const probe=document.createElement('span');
+  probe.textContent='M'.repeat(40);probe.style.cssText='position:absolute;visibility:hidden;white-space:pre';
+  termEl.appendChild(probe);
+  const w=probe.getBoundingClientRect().width/40;
+  probe.remove();term.moved=true;
+  const px=parseFloat(getComputedStyle(termEl).fontSize)||13;
+  return {cols:Math.max(20,Math.floor((termEl.clientWidth-16)/(w||8))),rows:Math.max(4,Math.floor((termEl.clientHeight-12)/(px*1.3)))};
+}
+function fit(){
+  const v=window.visualViewport;
+  if(v){
+    // The iPhone keyboard shrinks only the visual viewport.
+    app.style.height=v.height+'px';app.style.top=v.offsetTop+'px';app.style.bottom='auto';
+    document.body.classList.toggle('kbd',window.innerHeight-v.height>120);
+  }
+  const g=grid();
+  if(g.cols!==term.cols||g.rows!==term.rows){term.resize(g.cols,g.rows);echo.drop();sendSize();}
+  draw();
+}
+function sendSize(){if(ws&&ws.readyState===1)ws.send(JSON.stringify({type:'resize',cols:term.cols,rows:term.rows}));}
+function setFont(px){px=Math.max(10,Math.min(24,px));document.documentElement.style.setProperty('--px',px+'px');store.set('bssh_font_px',String(px));fit();}
+
+function send(text){
+  if(!text||!ws||ws.readyState!==1)return false;
+  ws.send(new TextEncoder().encode(text));
+  follow=true;
+  return true;
+}
+function typeText(text){
+  if(ctrl&&text){
+    setCtrl(false);
+    const c=text.toUpperCase().charCodeAt(0);
+    if(c>=64&&c<=95){echo.key();send(String.fromCharCode(c-64)+text.slice(1));return;}
+  }
+  if(!send(text))return;
+  echo.type(text);draw();
+  setTimeout(()=>{if(echo.expire())draw();},Math.max(620,4*echo.rtt+20));
+}
+function sendKey(seq){if(seq==='\x7f')echo.backspace();else echo.key();if(send(seq))draw();}
+function paste(text){
+  if(!text)return;
+  text=text.replace(/\r?\n/g,'\r');
+  echo.key();
+  // The end marker inside the text would let it break out of the bracketed paste.
+  send(term.bracketed?'\x1b[200~'+text.split('\x1b[201~').join('')+'\x1b[201~':text);
+}
+const cursorKey=c=>(term.appCursor?'\x1bO':'\x1b[')+c;
+const KEYS={esc:()=>'\x1b',tab:()=>'\t',up:()=>cursorKey('A'),down:()=>cursorKey('B'),c:()=>'\x03',d:()=>'\x04',r:()=>'\x12',l:()=>'\x0c'};
+const NAV={Enter:()=>'\r',Backspace:()=>'\x7f',Tab:()=>'\t',Escape:()=>'\x1b',ArrowUp:()=>cursorKey('A'),ArrowDown:()=>cursorKey('B'),ArrowRight:()=>cursorKey('C'),ArrowLeft:()=>cursorKey('D'),
+  Home:()=>cursorKey('H'),End:()=>cursorKey('F'),PageUp:()=>'\x1b[5~',PageDown:()=>'\x1b[6~',Delete:()=>'\x1b[3~',Insert:()=>'\x1b[2~',
+  F1:()=>'\x1bOP',F2:()=>'\x1bOQ',F3:()=>'\x1bOR',F4:()=>'\x1bOS',F5:()=>'\x1b[15~',F6:()=>'\x1b[17~',F7:()=>'\x1b[18~',F8:()=>'\x1b[19~',F9:()=>'\x1b[20~',F10:()=>'\x1b[21~'};
+function setCtrl(on){ctrl=on;$('key-ctrl').setAttribute('aria-pressed',String(on));}
+function focusTerm(){input.focus({preventScroll:true});}
+
+input.addEventListener('keydown',e=>{
+  if(e.isComposing||e.metaKey)return;
+  if(e.key==='Tab'&&e.shiftKey){e.preventDefault();sendKey('\x1b[Z');return;}
+  if(NAV[e.key]&&!e.ctrlKey){e.preventDefault();sendKey((e.altKey?'\x1b':'')+NAV[e.key]());return;}
+  if(e.ctrlKey&&!e.altKey&&e.key.length===1){
+    const c=e.key.toUpperCase().charCodeAt(0);
+    if(e.key===' '||(c>=64&&c<=95)){e.preventDefault();sendKey(e.key===' '?'\0':String.fromCharCode(c-64));}
+  }
+});
+input.addEventListener('input',e=>{
+  if(e.isComposing)return;
+  const text=input.value.replace(/\n/g,'\r');
+  input.value='';
+  typeText(text);
+});
+input.addEventListener('compositionend',()=>{const text=input.value;input.value='';typeText(text);});
+input.addEventListener('paste',e=>{e.preventDefault();paste(e.clipboardData.getData('text'));});
+termEl.addEventListener('click',()=>{if(!String(getSelection()))focusTerm();});
+termEl.addEventListener('keydown',e=>{if(!e.metaKey&&!e.ctrlKey&&e.key!=='Tab')focusTerm();});
+document.addEventListener('click',e=>{
+  const b=e.target.closest('[data-k],[data-t]');
+  if(!b)return;
+  if(b.dataset.k)sendKey(KEYS[b.dataset.k]());else typeText(b.dataset.t);
+  if(!drawer.contains(b))focusTerm();
+});
+$('key-ctrl').addEventListener('click',()=>{setCtrl(!ctrl);focusTerm();});
+// Keeps the on-screen keyboard open while its helper keys are tapped.
+$('keys').addEventListener('mousedown',e=>e.preventDefault());
+
+function setLink(state){linkState=state;renderPills();}
+function renderPills(){
+  const list=fleet.length?fleet:[{name:host,reachable:true}];
+  while(strip.children.length>list.length)strip.lastChild.remove();
+  list.forEach((h,i)=>{
+    let b=strip.children[i];
+    if(!b){
+      b=document.createElement('button');b.type='button';b.append(document.createElement('i'),document.createElement('span'));
+      b.addEventListener('click',()=>openHost(b.dataset.host));strip.appendChild(b);
+    }
+    const on=h.name===host,label=on&&session&&session!=='main'?h.name+':'+session:h.name;
+    b.dataset.host=h.name;
+    b.className='host-pill'+(on?' active':'')+(h.reachable?'':' down')+(on&&linkState==='wait'?' wait':'');
+    if(b.lastChild.textContent!==label)b.lastChild.textContent=label;
+    b.setAttribute('aria-current',String(on));
+    b.setAttribute('aria-label',label+(h.reachable?'':', offline')+(on&&linkState==='wait'?', reconnecting':''));
+  });
+}
+async function refreshFleet(){
+  const data=await api('GET','/api/fleet');
+  if(Array.isArray(data.hosts))fleet=data.hosts;
+  if(!fleet.some(h=>h.name===host)&&fleet.length&&!ws){host=fleet[0].name;session='';}
+  renderPills();
+}
+
+function connect(name,again){
+  clearTimeout(retryTimer);
+  if(ws){const old=ws;ws=null;old.onclose=old.onmessage=null;old.close();}
+  session=name;
+  store.set('bssh_last_host',host);store.set('bssh_last_session',session);
+  setLink('wait');
+  const g=grid();term.resize(g.cols,g.rows);
+  const sock=new WebSocket((location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/ws/pty/'+encodeURIComponent(host)+'/'+encodeURIComponent(name)+'?rows='+term.rows+'&cols='+term.cols,'bssh.v1');
+  sock.binaryType='arraybuffer';ws=sock;
+  let opened=false;
+  sock.onopen=()=>{
+    opened=true;retryMs=250;retries=0;
+    decoder=new TextDecoder();term.reset();echo.drop();echo.hold=false;follow=true;
+    setLink('ok');sendSize();draw();
+    if(!again&&!drawer.classList.contains('open'))focusTerm();
+  };
+  sock.onmessage=e=>{
+    if(typeof e.data==='string'){
+      let m={};
+      try{m=JSON.parse(e.data);}catch(_){}
+      if(m.type==='exit'){term.write('\r\n[session ended with code '+m.code+']\r\n');session='';setLink('');draw();}
+      return;
+    }
+    term.write(decoder.decode(e.data,{stream:true}));echo.settle();draw();
+  };
+  sock.onclose=e=>{
+    if(ws!==sock)return;
+    ws=null;
+    if(e.code===1000||!session){setLink('');return;}
+    setLink('wait');retries++;
+    if(retries===3)toast('Reconnecting to '+host);
+    // A socket that never opened may mean the session is gone or the page is locked.
+    retryTimer=setTimeout(()=>{if(opened||retries<3)connect(session,true);else openHost(host,true).catch(()=>{});},retryMs);
+    retryMs=Math.min(4000,Math.round(retryMs*1.7));
+  };
+}
+async function sessionsOf(h){return (await api('GET',hostApi(h)+'/sessions')).sessions||[];}
+async function newSession(name){
+  if(!name){
+    const taken=(await sessionsOf(host)).map(s=>s.name);
+    name='main';
+    for(let i=2;taken.includes(name);i++)name='main-'+i;
+  }
+  try{await api('POST',hostApi(host)+'/sessions',{name,rows:term.rows,cols:term.cols});}
+  // Another device created the same session a moment ago: share it.
+  catch(err){if(!/already exists/.test(err.message))throw err;}
+  connect(name);
+}
+// Opens a machine: its last session if that still runs, else any live one, else a new one.
+async function openHost(name,again){
+  if(name===host&&ws&&ws.readyState===1){focusTerm();return;}
+  const wanted=name===host?session:'';
+  host=name;
+  if(!again&&wanted===''&&ws){const old=ws;ws=null;old.onclose=old.onmessage=null;old.close();}
+  setLink('wait');
+  try{
+    const live=(await sessionsOf(name)).filter(s=>s.alive);
+    if(host!==name)return;
+    const pick=live.find(s=>s.name===wanted)||live.find(s=>s.name==='main')||live[0];
+    if(pick)connect(pick.name,again);else await newSession('');
+  }catch(err){
+    if(err.message==='locked'||host!==name)return;
+    setLink('');toast(name+': '+err.message);
+    if(again)retryTimer=setTimeout(()=>openHost(name,true),4000);
+  }
+}
+$('btn-new').addEventListener('click',()=>newSession('').catch(e=>toast(e.message)));
+function wake(){
+  if(document.hidden||!gate.hidden)return;
+  if(session&&(!ws||ws.readyState>1)){retryMs=250;retries=0;connect(session,true);}
+}
+addEventListener('online',wake);addEventListener('pageshow',wake);document.addEventListener('visibilitychange',wake);
+addEventListener('resize',fit);
+if(window.visualViewport){visualViewport.addEventListener('resize',fit);visualViewport.addEventListener('scroll',fit);}
+"##
+}
+
+/// Drawer (jobs, machines, sessions, snippets, clipboard), pairing, passkeys and start-up.
+pub fn web_ui_drawer_js() -> str {
+    r##"
+const text=(tag,cls,val)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(val!==undefined)e.textContent=val;return e;};
+const setText=(e,val)=>{if(e.textContent!==val)e.textContent=val;};
+const button=(label,fn,cls)=>{const b=text('button','btn'+(cls?' '+cls:''),label);b.type='button';b.addEventListener('click',fn);return b;};
+
+// Updates rows in place: a rebuilt list would swallow a tap that is under way.
+function rows(box,list,key,make,update){
+  const old=new Map([...box.children].map(e=>[e.dataset.key,e]));
+  list.forEach((v,i)=>{
+    const k=key(v);
+    let e=old.get(k);
+    if(!e){e=make(v);e.dataset.key=k;}
+    old.delete(k);update(e,v);
+    if(box.children[i]!==e)box.insertBefore(e,box.children[i]||null);
+  });
+  for(const e of old.values())e.remove();
+  applyFilter();
+}
+function item(action,label,cls){
+  const e=text('div','item');
+  e.append(text('div','t'),text('div','m'),button(label,()=>action(e.dataset.key,e),cls));
+  return e;
+}
+function applyFilter(){
+  const want=$('filter').value.trim().toLowerCase();
+  for(const e of drawer.querySelectorAll('.item'))e.hidden=!!want&&!e.textContent.toLowerCase().includes(want);
+}
+$('filter').addEventListener('input',applyFilter);
+$('filter').addEventListener('keydown',e=>{
+  if(e.key!=='Enter')return;
+  // Enter runs the first match, but never a kill.
+  const hit=[...drawer.querySelectorAll('.item:not([hidden]) .btn:not(.hot)')][0];
+  if($('filter').value.trim()&&hit)hit.click();
+});
+
+let drawerTimer=0,busy=false;
+function openDrawer(){
+  if(!gate.hidden)return;
+  drawer.inert=false;drawer.classList.add('open');$('shade').hidden=false;$('btn-drawer').setAttribute('aria-expanded','true');
+  // On a phone, focus on a field would pull the keyboard over the drawer.
+  if(matchMedia('(pointer:coarse)').matches){input.blur();$('btn-close').focus();}else $('filter').focus();
+  renderSnips();poll();
+  clearInterval(drawerTimer);drawerTimer=setInterval(poll,2000);
+}
+function closeDrawer(){
+  if(!drawer.classList.contains('open'))return;
+  clearInterval(drawerTimer);
+  drawer.classList.remove('open');drawer.inert=true;$('shade').hidden=true;$('btn-drawer').setAttribute('aria-expanded','false');
+  $('qr').hidden=true;$('dev-note').textContent='';$('filter').value='';applyFilter();
+  focusTerm();
+}
+$('btn-drawer').addEventListener('click',openDrawer);$('key-drawer').addEventListener('click',openDrawer);
+$('btn-close').addEventListener('click',closeDrawer);$('shade').addEventListener('click',closeDrawer);
+addEventListener('keydown',e=>{
+  const mac=/Mac|iP/.test(navigator.platform);
+  if(e.key.toLowerCase()==='k'&&(mac?e.metaKey:e.ctrlKey&&e.shiftKey)){e.preventDefault();e.stopPropagation();drawer.classList.contains('open')?closeDrawer():openDrawer();}
+  else if(e.key==='Escape'&&drawer.classList.contains('open')){e.preventDefault();e.stopPropagation();closeDrawer();}
+},true);
+
+async function poll(){
+  if(busy||document.hidden)return;
+  busy=true;
+  try{await refreshFleet();await Promise.all([refreshJobs(),refreshSessions()]);renderFleet();}
+  catch(_){}
+  busy=false;
+}
+const age=ms=>{const s=Math.floor(ms/1000);return s<60?s+'s':s<3600?Math.floor(s/60)+'m '+s%60+'s':Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m';};
+async function refreshJobs(){
+  const lists=await Promise.all(fleet.filter(h=>h.reachable).map(async h=>{
+    try{
+      const jobs=(await api('GET',hostApi(h.name)+'/jobs')).jobs||[];
+      const running=jobs.filter(j=>j.status==='running'),ended=jobs.filter(j=>j.status!=='running').slice(-4).reverse();
+      return await Promise.all([...running,...ended].map(async j=>{
+        let peek='';
+        if(j.status==='running'){
+          try{const l=await api('GET',hostApi(h.name)+'/jobs/'+encodeURIComponent(j.job_id)+'/logs?tail=800');peek=(l.stdout+l.stderr).trimEnd().split('\n').slice(-4).join('\n');}catch(_){}
+        }
+        return {...j,at:h.name,peek};
+      }));
+    }catch(_){return [];}
+  }));
+  const all=lists.flat().sort((a,b)=>(b.status==='running')-(a.status==='running'));
+  const live=all.filter(j=>j.status==='running').length;
+  setText($('jobs-count'),live?'· '+live+' running':'');
+  $('jobs-none').hidden=all.length>0;
+  rows($('jobs'),all,j=>j.at+'\n'+j.job_id,()=>{
+    const e=item(killJob,'KILL','hot');e.append(text('pre'));
+    return e;
+  },(e,j)=>{
+    const on=j.status==='running';
+    setText(e.children[0],j.cmd);
+    setText(e.children[1],j.at+' · '+j.job_id+' · '+age(j.elapsed_ms)+(on?'':' · '+j.status+(j.exit_code?' ('+j.exit_code+')':'')));
+    e.children[2].hidden=!on;e.children[2].setAttribute('aria-label','Kill '+j.job_id+' on '+j.at);
+    e.children[3].hidden=!j.peek;setText(e.children[3],j.peek);
+  });
+}
+async function killJob(key,e){
+  const [at,id]=key.split('\n');
+  e.children[2].disabled=true;
+  try{await api('POST',hostApi(at)+'/jobs/'+encodeURIComponent(id)+'/cancel',{});toast('Killed '+id+' on '+at);}
+  catch(err){toast(err.message);}
+  e.children[2].disabled=false;
+  refreshJobs().catch(()=>{});
+}
+const ram=mb=>mb>=1024?(mb/1024).toFixed(1)+' GB':mb+' MB';
+function renderFleet(){
+  rows($('fleet'),fleet,h=>h.name,()=>item(name=>{closeDrawer();openHost(name);},'Open shell'),(e,h)=>{
+    e.classList.toggle('now',h.name===host);
+    setText(e.children[0],h.name);
+    setText(e.children[1],h.reachable?'CPU '+Math.round((h.cpu_pct_x10||0)/10)+'% · '+ram(h.mem_free_mb||0)+' free · '+(h.rtt_us<1000?'<1':Math.round(h.rtt_us/1000))+' ms':'offline');
+    e.children[2].disabled=!h.reachable;e.children[2].setAttribute('aria-label','Open shell on '+h.name);
+  });
+}
+async function refreshSessions(){
+  setText($('sess-host'),host);
+  const at=host,list=await sessionsOf(at);
+  if(at!==host)return;
+  rows($('sessions'),list,s=>s.name,()=>{
+    const e=item(name=>{closeDrawer();connect(name);},'Open');
+    const kill=button('End',async()=>{try{await api('DELETE',hostApi(host)+'/sessions/'+encodeURIComponent(e.dataset.key));refreshSessions();}catch(err){toast(err.message);}});
+    const pair=text('div','row');pair.style.margin='0';pair.style.gridArea='1/2/span 2/3';pair.append(e.children[2],kill);e.append(pair);
+    return e;
+  },(e,s)=>{
+    e.classList.toggle('now',s.name===session);
+    setText(e.children[0],s.name);
+    setText(e.children[1],(s.alive?'pid '+s.pid:'ended ('+s.exit_code+')')+' · '+s.attached_clients+' attached');
+    e.querySelectorAll('.btn').forEach(b=>b.setAttribute('aria-label',b.textContent+' session '+s.name));
+  });
+}
+$('new-form').addEventListener('submit',e=>{
+  e.preventDefault();
+  const name=$('new-name').value.trim();
+  newSession(name).then(()=>{$('new-name').value='';closeDrawer();}).catch(err=>toast(err.message));
+});
+
+function snips(){try{const v=JSON.parse(store.get('bssh_snippets'));if(Array.isArray(v))return v.filter(s=>typeof s==='string');}catch(_){}return ['git status','git diff --stat','ls -la'];}
+function saveSnips(list){store.set('bssh_snippets',JSON.stringify(list));renderSnips();}
+function renderSnips(){
+  rows($('snips'),snips(),s=>s,()=>{
+    const e=item(cmd=>{closeDrawer();echo.key();send(cmd+'\r');},'Run');
+    const pair=text('div','row');pair.style.margin='0';pair.style.gridArea='1/2/span 2/3';
+    pair.append(e.children[2],button('Remove',()=>saveSnips(snips().filter(s=>s!==e.dataset.key))));e.append(pair);
+    return e;
+  },(e,s)=>{setText(e.children[0],s);e.children[1].hidden=true;e.querySelectorAll('.btn').forEach(b=>b.setAttribute('aria-label',b.textContent+' '+s));});
+}
+$('snip-form').addEventListener('submit',e=>{
+  e.preventDefault();
+  const cmd=$('snip-new').value.trim();
+  if(cmd&&!snips().includes(cmd))saveSnips([...snips(),cmd]);
+  $('snip-new').value='';
+});
+
+const run=(id,fn)=>$(id).addEventListener('click',()=>Promise.resolve().then(fn).catch(err=>toast(err.message)));
+run('clip-load',async()=>{const c=await api('GET','/api/clip?host='+encodeURIComponent(host));$('clip-text').value=c.text;toast(c.text?'Loaded from '+host:'Clipboard on '+host+' is empty');});
+run('clip-save',async()=>{await api('POST','/api/clip',{text:$('clip-text').value,host});toast('Shared with '+host);});
+run('clip-send',()=>{const v=$('clip-text').value;closeDrawer();paste(v);});
+run('font-dec',()=>setFont(parseFloat(getComputedStyle(termEl).fontSize)-1));
+run('font-inc',()=>setFont(parseFloat(getComputedStyle(termEl).fontSize)+1));
+run('do-copy',async()=>{const v=String(getSelection())||term.tailText(40);await navigator.clipboard.writeText(v);toast('Copied');});
+run('do-paste',async()=>{const v=await navigator.clipboard.readText();closeDrawer();paste(v);});
+run('do-lock',async()=>{await api('POST','/api/logout',{});location.reload();});
+run('qr-show',async()=>{
+  const p=await api('POST','/api/pair',{});
+  if(!p.qr)throw new Error('This address is too long for a QR code');
+  const c=$('qr'),n=p.qr.length,g=c.getContext('2d');
+  c.width=c.height=n+8;g.fillStyle='#fff';g.fillRect(0,0,n+8,n+8);g.fillStyle='#09090B';
+  p.qr.forEach((line,y)=>{for(let x=0;x<n;x++)if(line[x]==='1')g.fillRect(x+4,y+4,1,1);});
+  c.hidden=false;setText($('dev-note'),'Scan within 5 minutes. Works once.');
+  c.scrollIntoView({block:'nearest'});
+});
+
+const toB64=buf=>btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+const fromB64=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
+run('pk-add',async()=>{
+  if(!window.PublicKeyCredential||!isSecureContext)throw new Error('Passkeys need https or localhost');
+  const {publicKey:o}=await api('POST','/api/webauthn/register/options',{});
+  o.challenge=fromB64(o.challenge);o.user.id=fromB64(o.user.id);
+  o.excludeCredentials.forEach(c=>{c.id=fromB64(c.id);});
+  let made;
+  try{made=await navigator.credentials.create({publicKey:o});}
+  catch(err){throw new Error(err.name==='InvalidStateError'?'This device already has a passkey':'Passkey was not added');}
+  await api('POST','/api/webauthn/register/verify',{id:made.id,client_data:toB64(made.response.clientDataJSON),attestation:toB64(made.response.attestationObject),label:navigator.platform||''});
+  setText($('dev-note'),'Passkey added. Next time, unlock with Face ID or Touch ID.');
+});
+// The challenge is fetched before the tap: Safari only opens Face ID directly from a gesture.
+let unlockOptions=null;
+async function loadUnlock(){
+  unlockOptions=null;
+  // Browsers refuse passkeys on plain http and on IP addresses.
+  if(!window.PublicKeyCredential||!isSecureContext||/^[\d.]+$|:/.test(location.hostname))return;
+  try{const r=await api('POST','/api/webauthn/auth/options',{});if(r.enrolled)unlockOptions=r.publicKey;}catch(_){}
+  $('pk-unlock').hidden=!unlockOptions;
+}
+$('pk-unlock').addEventListener('click',async()=>{
+  const o=unlockOptions;
+  if(!o)return;
+  $('gate-err').textContent='';
+  try{
+    const got=await navigator.credentials.get({publicKey:{...o,challenge:fromB64(o.challenge)}});
+    await api('POST','/api/webauthn/auth/verify',{id:got.id,client_data:toB64(got.response.clientDataJSON),auth_data:toB64(got.response.authenticatorData),signature:toB64(got.response.signature)});
+    start();
+  }catch(err){
+    $('gate-err').textContent=err.name==='NotAllowedError'?'Face ID was cancelled.':err.message;
+    loadUnlock();
+  }
+});
+
+function showGate(){
+  if(!gate.hidden)return;
+  closeDrawer();clearTimeout(retryTimer);
+  gate.hidden=false;app.inert=true;loadUnlock();
+}
+async function signIn(body,failure){
+  try{await api('POST','/api/auth',body);start();}
+  catch(_){showGate();$('gate-err').textContent=failure;}
+}
+$('gate-form').addEventListener('submit',e=>{
+  e.preventDefault();
+  const token=$('token').value.trim();
+  $('token').value='';$('gate-err').textContent='';
+  signIn({token},'That token is not valid.');
+});
+
+let fleetTimer=0;
+async function start(){
+  gate.hidden=true;app.inert=false;
+  try{await refreshFleet();}catch(err){if(err.message==='locked')return;}
+  clearInterval(fleetTimer);
+  fleetTimer=setInterval(()=>{if(!document.hidden&&gate.hidden&&!drawer.classList.contains('open'))refreshFleet().catch(()=>{});},8000);
+  fit();openHost(host);
+}
+if(matchMedia('(pointer:coarse),(max-width:760px)').matches||!/Mac/.test(navigator.platform))$('drawer-key').textContent='\u2261';
+$('btn-drawer').title=/Mac/.test(navigator.platform)?'\u2318K':'Ctrl+Shift+K';
+document.documentElement.style.setProperty('--px',(parseInt(store.get('bssh_font_px'),10)||13)+'px');
+renderPills();fit();
+const params=new URLSearchParams(location.search);
+const pair=params.get('pair');
+if(pair){history.replaceState({},'','/');signIn({pair},'This QR code expired or was already used. Make a new one.');}
+else api('GET','/api/unlocked').then(r=>r.unlocked?start():showGate(),()=>start());
+"##
+}

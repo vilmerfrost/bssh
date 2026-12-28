@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -18,6 +19,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -326,6 +328,11 @@ int32_t bssh_pty_kill(int32_t child_pid, int32_t master_fd) {
         r = waitpid((pid_t)child_pid, &status, 0);
     } while (r < 0 && errno == EINTR);
     return 0;
+}
+
+/* Ends both directions of a socket, which wakes threads blocked in recv or send on it. */
+int32_t bssh_pty_shutdown_both(int32_t fd) {
+    return shutdown(fd, SHUT_RDWR);
 }
 
 int32_t bssh_pty_close_fd(int32_t fd) {
@@ -796,4 +803,128 @@ int32_t bssh_pty_socket_limit(int32_t fd, uint32_t limit_ms) {
     if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) return -errno;
     if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) return -errno;
     return 0;
+}
+
+static int bssh_is_symlink_at(int dir, const char *name) {
+    struct stat st;
+    return fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode);
+}
+
+// Puts the regular file `src` at `base/rel` without ever following a symlink below `base`: every
+// directory is opened relative to its parent with O_NOFOLLOW, and the file is written to a fresh
+// temp name and renamed inside that directory. With `src` NULL nothing is written; the call only
+// tells whether `rel` could be placed. Returns 0 or -errno (-ELOOP: a symlink is in the way).
+int32_t bssh_pty_place_beneath(const char *base, const char *rel, const char *src, uint32_t mode) {
+    char name[256];
+    char tmp[300];
+    int rc = 0;
+    if (!base || !rel || !rel[0] || rel[0] == '/') return -EINVAL;
+    int dir = open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return -errno;
+
+    const char *p = rel;
+    for (;;) {
+        const char *end = strchr(p, '/');
+        size_t n = end ? (size_t)(end - p) : strlen(p);
+        if (n == 0 || n >= sizeof(name) || (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) {
+            (void)close(dir);
+            return -EINVAL;
+        }
+        memcpy(name, p, n);
+        name[n] = 0;
+        if (!end) break;
+        int next = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next < 0 && errno == ENOENT) {
+            if (!src) {
+                (void)close(dir);
+                return 0;
+            }
+            if (mkdirat(dir, name, 0755) == 0 || errno == EEXIST) {
+                next = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            }
+        }
+        if (next < 0) {
+            rc = bssh_is_symlink_at(dir, name) ? -ELOOP : -errno;
+            (void)close(dir);
+            return rc;
+        }
+        (void)close(dir);
+        dir = next;
+        p = end + 1;
+    }
+
+    struct stat st;
+    if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISLNK(st.st_mode)) rc = -ELOOP;
+        else if (S_ISDIR(st.st_mode)) rc = -EISDIR;
+        else if (!S_ISREG(st.st_mode)) rc = -EINVAL;
+    } else if (errno != ENOENT) {
+        rc = -errno;
+    }
+    if (rc != 0 || !src) {
+        (void)close(dir);
+        return rc;
+    }
+
+    int in = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (in < 0) {
+        rc = -errno;
+        (void)close(dir);
+        return rc;
+    }
+    struct timespec now;
+    (void)clock_gettime(CLOCK_REALTIME, &now);
+    (void)snprintf(tmp, sizeof(tmp), ".bssh-back.%ld.%ld%09ld", (long)getpid(), (long)now.tv_sec, (long)now.tv_nsec);
+    int out = openat(dir, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, (mode_t)(mode & 0777));
+    if (out < 0) {
+        rc = -errno;
+    } else {
+        char buf[65536];
+        for (;;) {
+            ssize_t got = read(in, buf, sizeof(buf));
+            if (got < 0 && errno == EINTR) continue;
+            if (got < 0) rc = -errno;
+            if (got <= 0) break;
+            ssize_t off = 0;
+            while (off < got) {
+                ssize_t put = write(out, buf + off, (size_t)(got - off));
+                if (put < 0 && errno == EINTR) continue;
+                if (put < 0) {
+                    rc = -errno;
+                    break;
+                }
+                off += put;
+            }
+            if (rc != 0) break;
+        }
+        if (rc == 0 && fsync(out) != 0) rc = -errno;
+        if (close(out) != 0 && rc == 0) rc = -errno;
+        // renameat replaces a symlink that appeared meanwhile; it never follows one.
+        if (rc == 0 && renameat(dir, tmp, dir, name) != 0) rc = -errno;
+        if (rc != 0) (void)unlinkat(dir, tmp, 0);
+    }
+    (void)close(in);
+    (void)close(dir);
+    return rc;
+}
+
+int32_t bssh_pty_check_beneath(const char *base, const char *rel) {
+    return bssh_pty_place_beneath(base, rel, NULL, 0);
+}
+
+// Writes the first address of `host` as text into `out`. Returns its length or a negative value.
+int32_t bssh_pty_resolve_host(const char *host, uint8_t *out, uint32_t cap) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_STREAM;
+    if (!host || !out || cap < NI_MAXHOST) return -EINVAL;
+    // IPv4 first: hubs usually listen there, and `localhost` often resolves to ::1 first.
+    hints.ai_family = AF_INET;
+    if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) {
+        hints.ai_family = AF_UNSPEC;
+        if (getaddrinfo(host, NULL, &hints, &res) != 0 || !res) return -ENOENT;
+    }
+    int rc = getnameinfo(res->ai_addr, res->ai_addrlen, (char *)out, cap, NULL, 0, NI_NUMERICHOST);
+    freeaddrinfo(res);
+    return rc == 0 ? (int32_t)strlen((char *)out) : -EINVAL;
 }

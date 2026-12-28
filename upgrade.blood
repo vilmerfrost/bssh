@@ -465,7 +465,8 @@ pub fn run_upgrade_command(
     target: str,
     opts: UpgradeOptions,
 ) -> UpgradeReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks, PtyShim } fails { BsshError } {
-    check_killswitch()?
+    let fence = enter_fenced()?
+    fence.check_command(["bssh", "upgrade"])?
     let targets: Vec<UpgradeTarget> = Vec.new()
     if target.starts_with("@") {
         let paths = resolve_bssh_paths()
@@ -476,6 +477,7 @@ pub fn run_upgrade_command(
         if targets.is_empty() {
             fail BsshError.Config { msg: "no hosts found in fleet group '$target'" }
         }
+        fence.check_members(resolve_fleet_group(load_fleet_config(""), target))?
     } else {
         let r = resolve_cli_endpoint(target, opts.key, "")?
         targets.push(UpgradeTarget { name: r.alias.clone(), addr: if r.fallback_ssh { "" } else { r.addr.clone() }, key_path: r.key_path })

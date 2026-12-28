@@ -9,6 +9,8 @@ pub struct FilteredExecReq {
     pub timeout_ms: u64,
     pub save_raw_log: bool,
     pub argv: Vec<str>,
+    /// Client only, never on the wire: descriptor to forward as stdin (`-1` = none).
+    pub stdin_fd: i32 = -1i32,
 }
 
 pub struct FilteredExecExit {
@@ -426,7 +428,7 @@ priv fn save_remote_redacted_log(raw_stdout: [u8], raw_stderr: [u8]) -> str need
         write_file_atomic_mode(path, redacted, 0o600u32)?
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } | BsshError.Policy { .. } => false,
     }
     if wr_ok { path } else { "" }
 }
@@ -450,6 +452,7 @@ pub fn execute_filtered_stream_request(
     tx_lock: view Mutex<CipherState>,
     stream_id: u32,
     payload: [u8],
+    stdin_ch: Option<std.sync.Channel<Vec<u8>>>,
 ) needs { std.sys.Net, std.sys.Process, std.sys.Fs, PtyShim } {
     let start_ns = std.perf.now_ns()
     let req_res: Result<FilteredExecReq, BsshError> = try { decode_filtered_exec_req(payload)? }
@@ -482,7 +485,7 @@ pub fn execute_filtered_stream_request(
         timeout_ns: tmo_ns,
     }
     let spawn_opts = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null,
+        stdin: if stdin_ch.is_some() { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
         own_group: true,
@@ -515,8 +518,27 @@ pub fn execute_filtered_stream_request(
     let out_chunk = std.bytes.Bytes.with_capacity(16384)
     let err_chunk = std.bytes.Bytes.with_capacity(4096)
     let timed_out = false
+    let client_gone = false
+    if stdin_ch is .Some(ch) {
+        let end = feed_child_stdin(
+            mut child,
+            ch,
+            deadline_ns,
+            { n => send_stdin_ack(fd, tx_lock, stream_id, n) },
+            { is_err, data =>
+                if is_err {
+                    append_bounded(mut raw_err, data, MAX_REMOTE_CAPTURE_BYTES)
+                } else {
+                    append_bounded(mut raw_out, data, MAX_REMOTE_CAPTURE_BYTES)
+                }
+                true
+            },
+        )
+        timed_out = end.timed_out
+        client_gone = end.broken
+    }
 
-    while true {
+    while !timed_out && !client_gone {
         out_chunk.clear()
         let rd_res: Result<u64, std.sys.IoError> = if deadline_ns > 0 {
             let now = std.perf.now_ns()
@@ -551,7 +573,7 @@ pub fn execute_filtered_stream_request(
         }
     }
 
-    if !timed_out {
+    if !timed_out && !client_gone {
         while true {
             err_chunk.clear()
             let erd_res: Result<u64, std.sys.IoError> = if deadline_ns > 0 {
@@ -581,7 +603,7 @@ pub fn execute_filtered_stream_request(
         }
     }
 
-    if !timed_out && deadline_ns > 0 {
+    if !timed_out && !client_gone && deadline_ns > 0 {
         let now = std.perf.now_ns()
         if now >= deadline_ns {
             timed_out = true
@@ -603,9 +625,9 @@ pub fn execute_filtered_stream_request(
         }
     }
 
-    let exit_code: u8 = if timed_out {
+    let exit_code: u8 = if timed_out || client_gone {
         terminate_io_child_pgid(move child)
-        124u8
+        if timed_out { 124u8 } else { 1u8 }
     } else {
         let ex_res: Result<std.sys.Exit, std.sys.IoError> = try {
             std.sys.IoChild.close_exit(move child)?
@@ -679,6 +701,7 @@ pub struct RunOptions {
     pub mux_sock: str = "",
     pub ssh_config: str = "",
     pub fallback_ssh: bool = false,
+    pub stdin_fd: i32 = -1i32,
 }
 
 pub struct RunResult {
@@ -1046,6 +1069,19 @@ pub fn exec_filtered_via_mux_fd(
     fail BsshError.Proto { msg: "mux filtered exec stream ended without exit frame" }
 }
 
+/// Where a run starts, before a lane moves it below that directory.
+priv fn effective_run_dir(opts: RunOptions) -> str {
+    if !opts.cwd.is_empty() {
+        opts.cwd.clone()
+    } else if !opts.sync_remote.is_empty() {
+        opts.sync_remote.clone()
+    } else if !opts.workspace_lane.is_empty() {
+        "/tmp/bssh_lanes"
+    } else {
+        ""
+    }
+}
+
 /// High-level single-flight `bssh run`:
 /// In ONE authenticated encrypted session: optionally delta-syncs `--sync` -> executes `<cmd>` remotely
 /// -> optionally compresses output on the daemon before crossing the wire -> returns exact exit code + stats!
@@ -1056,7 +1092,11 @@ pub fn run_single_flight(
     argv: Vec<str>,
     stream_to_stdio: bool,
 ) -> RunResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
-    check_killswitch()?
+    let fence = enter_fenced()?
+    fence.check_exec(effective_run_dir(opts), argv, opts.timeout_ms)?
+    if !opts.sync_remote.is_empty() {
+        fence.check_dir(opts.sync_remote)?
+    }
     let total_t0 = std.perf.now_ns()
 
     // Optional explicit SSH ControlMaster fallback
@@ -1117,7 +1157,7 @@ pub fn run_single_flight(
     }
 
     // Fast path: no sync + no lane + mux socket specified -> reuse local mux agent directly
-    if !do_sync && !has_lane && !opts.mux_sock.is_empty() {
+    if !do_sync && !has_lane && !opts.mux_sock.is_empty() && opts.stdin_fd < 0i32 {
         if connect_or_spawn_mux(addr_str, key_path, opts.mux_sock, HostTrust.from_env("")) is .Some(mfd) {
             let exec_t0 = std.perf.now_ns()
             if opts.filter {
@@ -1253,8 +1293,8 @@ pub fn run_single_flight(
 
         let et0 = std.perf.now_ns()
         if opts.filter {
-            let (out_v, err_v, ex) = conn.exec_filtered_direct(
-                FilteredExecReq { cwd: run_cwd, timeout_ms: opts.timeout_ms, save_raw_log: true, argv: argv.clone() },
+            let (out_v, err_v, ex) = conn.exec_filtered_stdin(
+                FilteredExecReq { cwd: run_cwd, timeout_ms: opts.timeout_ms, save_raw_log: true, argv: argv.clone(), stdin_fd: opts.stdin_fd },
                 stream_to_stdio,
             )?
             let exec_ms = (std.perf.now_ns() - et0) / 1_000_000u64
@@ -1283,9 +1323,10 @@ pub fn run_single_flight(
                 workspace_dir: ws_dir,
             }
         } else {
-            let er = conn.exec_direct(
-                ExecReq { cwd: run_cwd, timeout_ms: opts.timeout_ms, argv: argv.clone() },
+            let er = conn.exec_direct_stdin(
+                ExecReq { cwd: run_cwd, timeout_ms: opts.timeout_ms, argv: argv.clone(), stdin_fd: opts.stdin_fd },
                 stream_to_stdio,
+                0u64,
             )?
             let exec_ms = (std.perf.now_ns() - et0) / 1_000_000u64
             let total_ms = (std.perf.now_ns() - total_t0) / 1_000_000u64

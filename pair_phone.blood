@@ -1,0 +1,114 @@
+namespace bssh
+
+// --- `bssh pair-phone`: Put the Web Terminal on a Phone Without a VPN or DNS Setup ---
+//
+// Passkeys and home-screen apps need https with a host name. `sslip.io` answers
+// `1-2-3-4.sslip.io` with 1.2.3.4, so a machine with a public IP gets one without anyone editing
+// DNS, and Caddy obtains the certificate by itself. This command only prints; it changes nothing.
+
+@derive(std.Json)
+pub struct PairPhoneResult {
+    pub ok: bool,
+    pub url: str,
+    /// `url` without the one-time token.
+    pub public_url: str,
+    pub expires_s: u64,
+    pub caddyfile: str,
+    pub qr: str,
+}
+
+/// `1.2.3.4` -> `https://1-2-3-4.sslip.io`
+pub fn sslip_url(ip_text: str) -> str fails { BsshError } {
+    let addr = try { std.sys.SocketAddr.parse("${ip_text.trim()}:443")? } catch {
+        std.Malformed { .. } => fail BsshError.Config { msg: "--host-ip needs an IPv4 address, got '$ip_text'" }
+    }
+    let ip = addr.ip().text()
+    if ip.contains(":") || ip == "0.0.0.0" {
+        fail BsshError.Config { msg: "--host-ip needs an IPv4 address, got '$ip_text'" }
+    }
+    "https://${ip.replace(".", "-")}.sslip.io"
+}
+
+/// Accepts `https://host[:port]` and returns it without a trailing slash.
+pub fn clean_public_url(raw: str) -> str fails { BsshError } {
+    let u = raw.trim()
+    if u.ends_with("/") {
+        u = u[0..(u.len() - 1)].clone()
+    }
+    let host = if u.starts_with("https://") { u[8..u.len()].clone() } else { "" }
+    let good = !host.is_empty() && !host.starts_with(".") && !host.starts_with("-")
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        // Only host characters: the name is pasted into a Caddyfile.
+        good = good && ((c >= 48u8 && c <= 58u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 46u8)
+    }
+    if !good {
+        fail BsshError.Config { msg: "--public-url must look like https://bssh.example.com" }
+    }
+    u
+}
+
+/// The reverse-proxy block; Caddy forwards WebSockets and the Host header by default.
+pub fn caddy_block(public_url: str, web_addr: str) -> str {
+    "${public_url[8..public_url.len()]} {\n    reverse_proxy $web_addr\n}\n"
+}
+
+pub fn run_pair_phone(public_url: str, host_ip: str) -> PairPhoneResult needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs } fails { BsshError } {
+    let base = if !public_url.is_empty() {
+        clean_public_url(public_url)?
+    } else if !host_ip.is_empty() {
+        sslip_url(host_ip)?
+    } else {
+        fail BsshError.Config { msg: "pair-phone needs --public-url https://NAME or --host-ip PUBLIC_IPV4" }
+    }
+    let paths = resolve_bssh_paths()
+    let web_addr = default_web_addr(paths)
+    if !fs_exists_quiet(paths.web_token_path) {
+        fail BsshError.Config { msg: "no web token in ${paths.config_dir}; start `bssh up` or `bssh hub` first" }
+    }
+    let web_token = try { std.sys.Fs.read_text(paths.web_token_path)?.trim() } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail BsshError.Config { msg: "cannot read ${paths.web_token_path}" }
+    }
+    let (token, _) = issue_or_derive_pair_token(web_addr, web_token)?
+    let url = "$base/?pair=$token"
+    PairPhoneResult {
+        ok: true,
+        url,
+        public_url: base,
+        expires_s: PAIR_TOKEN_TTL_NS / 1_000_000_000u64,
+        caddyfile: caddy_block(base, web_addr),
+        qr: render_qr_utf8(generate_qr_code(url)?),
+    }
+}
+
+priv fn cmd_pair_phone(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { BsshError } {
+    let public_url = ""
+    let host_ip = ""
+    let as_json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--public-url" {
+            public_url = need_val(args, mut i, "--public-url")?
+        } else if a == "--host-ip" {
+            host_ip = need_val(args, mut i, "--host-ip")?
+        } else if a == "--json" {
+            as_json = true
+        } else {
+            fail BsshError.Config { msg: "unknown pair-phone argument: $a" }
+        }
+        i = i + 1
+    }
+    if !public_url.is_empty() && !host_ip.is_empty() {
+        fail BsshError.Config { msg: "give either --public-url or --host-ip, not both" }
+    }
+    let r = run_pair_phone(public_url, host_ip)?
+    if as_json {
+        write_stdout("${std.json.encode(r)}\n")?
+        return 0u8
+    }
+    write_stdout("1. On the machine with the public address, add this to /etc/caddy/Caddyfile and reload Caddy:\n\n${r.caddyfile}\n")?
+    write_stdout("2. Scan with the phone (works once, within ${r.expires_s / 60} minutes):\n\n${r.qr}\n${r.url}\n\n")?
+    write_stdout("3. In the drawer, tap Passkey to unlock with Face ID from then on.\n")?
+    0u8
+}

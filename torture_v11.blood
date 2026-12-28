@@ -100,7 +100,7 @@ priv fn with_v11_daemon(
                     serve_daemon_full(move lfd, .None, "", ctx.auth_keys, 0, pol, stop, conns)?
                     true
                 } catch {
-                    BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
+                    BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } | BsshError.Policy { .. } => false,
                 }
             }
         }

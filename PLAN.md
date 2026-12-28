@@ -60,4 +60,4 @@
 
 ## v1.1 — Transport Reliability, Offload & Self-Upgrade
 - **v1.1 Slice 1 (done):** host-key pinning, byte-exact PTY resume with auto-reconnect, ssh tunnels, `bssh offload` + `bssh_offload`, `bssh cp` / `bssh pull`, `bssh upgrade`. Results: [STATUS.md](STATUS.md).
-- **v1.1 Slice 2 (next):** PWA updates, predictive echo, reverse relay, mission control.
+- **v1.1 Slice 2 (done):** stdin forwarding, `--policy` fence, contained `offload --back`, `bssh mirror`, reverse relay (`agent-connect`), `pair-phone`, passkeys, new web app with local echo and mission control. Results: [STATUS.md](STATUS.md).

@@ -21,14 +21,17 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bcomp run -- blood test` to compress verbose test/build output before reading it (compresses by default even in non-TTY agent shells; `--raw`/`--verbatim` for raw; `--boundary tool-result` still supported)
 - `bsynth scan --repo . --json` for `< 100 ms` race/lock/crash hazard checks before commit
 - `bdiff-live claim-check --files <paths> --repo . --json` when checking parallel worktrees
-- `bview check <url> --viewports desktop,iphone15 --a11y --json` when modifying the zero-CDN mobile PWA (`web_ui.blood`)
+- `bview check <url> --viewports desktop,iphone15 --a11y --json` when modifying the zero-CDN mobile PWA (`web_ui*.blood`)
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`bssh`)
-- The isolated C PTY shim lives in `pty_shim.c` (`Ffi { symbols: ["bssh_pty_*"] }` in `package.blood`); keep macOS and Linux PTY behavior intact and run `./bssh torture-check --all --json` (`27/27` torture checks).
+- The isolated C PTY shim lives in `pty_shim.c` (`Ffi { symbols: ["bssh_pty_*"] }` in `package.blood`); keep macOS and Linux PTY behavior intact and run `./bssh torture-check --all --json` (`31/31` torture checks).
 - Connections: production code dials through `dial_host*` / `dial_from_env` (`known_hosts.blood`), which check the pinned host key. `ClientConn.connect` skips that check and is for the loopback test harness only.
 - The wire protocol stays compatible with 0.1 in both directions: new frames need a capability bit from the signed handshake (`CAP_*` in `proto.blood`), and new fields go at the end of a message.
-- Tests that start a daemon process must pass `--config-dir` (or `BSSH_CONFIG_DIR`) below a temp directory; otherwise the daemon writes a host key into the real config. `./bssh torture-check` needs a fresh `./bssh`: under `blood test`, check 27 skips its live part when no current binary exists.
+- Tests that start a daemon process must pass `--config-dir` (or `BSSH_CONFIG_DIR`) below a temp directory; otherwise the daemon writes a host key into the real config. `./bssh torture-check` needs a fresh `./bssh`: under `blood test`, checks 27 to 30 skip their command-line parts when no current binary exists.
+- Every command that reaches a machine calls the policy fence (`enter_fenced()` in `policy.blood`) before it dials. A new command must do the same, and `BsshError.Policy` must reach `main` so the exit code is `77`.
+- Files that `offload --back` writes go through `place_back_file` (`back.blood`), which opens each path component without following symlinks. Never write a remote-named file any other way.
+- The web app is `web_ui.blood` (markup), `web_ui_style.blood`, `web_ui_term.blood` (terminal and local echo) and `web_ui_app.blood`. No external requests: torture check 31 enforces it.
 - `BSSH_VERSION` (`auth.blood`) and `version` in `package.blood` must match.
-- When running commands on non-login remote shells, normalize `PATH` (`sh -c 'export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; ...'`). Preserve `BSSH_OFF=1` scoping (`exec`, `up`, `run`, `ping`, `offload`, `cp`, `pull`, `upgrade` exit `78`; `status` and `doctor` still run).
+- When running commands on non-login remote shells, normalize `PATH` (`sh -c 'export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; ...'`). Preserve `BSSH_OFF=1` scoping (`exec`, `up`, `run`, `ping`, `offload`, `cp`, `pull`, `upgrade`, `mirror`, `agent-connect` exit `78`; `status` and `doctor` still run).
 - Stay 100% public-repo safe: never commit personal usernames, private hostnames, IP addresses, SSH private keys, tokens, or client names. Never touch `logo/` or `LICENSE`.

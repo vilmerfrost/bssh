@@ -653,7 +653,11 @@ pub struct CopyRequest {
 pub fn run_copy_command(
     req: CopyRequest,
 ) -> FileTransferReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } fails { BsshError } {
-    check_killswitch()?
+    let fence = enter_fenced()?
+    fence.check_dir(req.remote)?
+    if !req.upload {
+        fence.check_back_pull()?
+    }
     let t0 = std.perf.now_ns()
     let conn = dial_from_env(req.addr, req.key_path)?
     let res: Result<FileCopy, BsshError> = if req.upload {

@@ -9,6 +9,8 @@ pub const FLAG_ENCRYPTED: u16 = 0x0001u16
 pub const FLAG_COMPRESSED: u16 = 0x0002u16
 /// Set by v1.1 clients on `CLIENT_HELLO`; v1 daemons ignore it and answer the 64-byte challenge.
 pub const FLAG_WANT_HOST_KEY: u16 = 0x0004u16
+/// On an exec request: the client streams stdin (`CAP_EXEC_STDIN` daemons only).
+pub const FLAG_EXEC_STDIN: u16 = 0x0008u16
 
 /// `s_ephem_pub || s_challenge`, all a v1 daemon sends.
 pub const CHALLENGE_LEN_V1: u64 = 64
@@ -19,7 +21,9 @@ pub const CHALLENGE_LEN_HOST_KEY: u64 = 164
 pub const CAP_FILE_TRANSFER: u32 = 0x0001u32
 pub const CAP_NODE_CONTROL: u32 = 0x0002u32
 pub const CAP_PTY_RESUME: u32 = 0x0004u32
-pub const DAEMON_CAPS: u32 = 0x0007u32
+pub const CAP_EXEC_STDIN: u32 = 0x0008u32
+pub const CAP_RELAY: u32 = 0x0010u32
+pub const DAEMON_CAPS: u32 = 0x001Fu32
 
 // Handshake frames (unencrypted, stream_id = 0)
 pub const FT_CLIENT_HELLO: u8 = 0x01u8
@@ -40,6 +44,10 @@ pub const FT_EXEC_STDERR: u8 = 0x22u8
 pub const FT_EXEC_EXIT: u8 = 0x23u8
 pub const FT_EXEC_FILTERED_REQ: u8 = 0x24u8
 pub const FT_EXEC_FILTERED_EXIT: u8 = 0x25u8
+pub const FT_EXEC_STDIN: u8 = 0x26u8
+pub const FT_EXEC_STDIN_EOF: u8 = 0x27u8
+/// Daemon -> client: `u32` bytes the child accepted, or `STDIN_ACK_CLOSED`.
+pub const FT_EXEC_STDIN_ACK: u8 = 0x28u8
 
 pub const FT_SYNC_MANIFEST_REQ: u8 = 0x30u8
 pub const FT_SYNC_MANIFEST_RESP: u8 = 0x31u8
@@ -93,6 +101,10 @@ pub const FT_PORT_OPEN_REQ: u8 = 0x64u8
 pub const FT_PORT_OPEN_RESP: u8 = 0x65u8
 pub const FT_PORT_DATA: u8 = 0x66u8
 pub const FT_PORT_CLOSE: u8 = 0x67u8
+
+// Reverse relay (`CAP_RELAY`): after a successful registration the daemon side opens FT_PORT_* streams
+pub const FT_RELAY_REGISTER_REQ: u8 = 0x68u8
+pub const FT_RELAY_REGISTER_RESP: u8 = 0x69u8
 
 // Daemon identity, in-place reload (v1.1)
 pub const FT_NODE_INFO_REQ: u8 = 0x70u8
@@ -693,7 +705,7 @@ priv fn try_send_auth_err(fd: std.os.Fd, mut tx: CipherState, msg: str) -> bool 
         write_encrypted_frame(fd, mut tx, FT_AUTH_ERR, 0u16, 0u32, msg)?
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } | BsshError.Policy { .. } => false,
     }
 }
 
@@ -852,6 +864,8 @@ pub struct ExecReq {
     pub cwd: str,
     pub timeout_ms: u64,
     pub argv: Vec<str>,
+    /// Client only, never on the wire: descriptor to forward as stdin (`-1` = none).
+    pub stdin_fd: i32 = -1i32,
 }
 
 pub struct ExecExit {

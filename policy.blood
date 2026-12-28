@@ -1,0 +1,482 @@
+namespace bssh
+
+// --- Policy Fence (`--policy FILE`, `BSSH_POLICY=FILE`) ---
+//
+// A policy file limits what one caller (usually an agent) may ask other machines to do. Checks run
+// before anything is dialed. Everything fails closed: an unreadable file, an unknown key or a
+// request the rules cannot judge is refused with exit code 77. With both the flag and the variable
+// set, both files must allow the request, so `--policy` can never widen `BSSH_POLICY`.
+//
+// The fence runs in the client: it stops mistakes and stray agents, not someone who controls the
+// environment and holds the key.
+
+pub const EXIT_POLICY_DENIED: u8 = 77u8
+
+pub struct Policy {
+    pub source: str,
+    /// `.None` = no restriction; an empty list allows nothing.
+    pub allowed_hosts: Option<Vec<str>> = .None,
+    pub denied_hosts: Vec<str> = Vec.new(),
+    pub allowed_cwd_prefixes: Option<Vec<str>> = .None,
+    pub allowed_cmd_prefixes: Option<Vec<str>> = .None,
+    pub denied_cmd_prefixes: Vec<str> = Vec.new(),
+    /// `0` = no limit. With a limit, a request without any timeout is refused.
+    pub max_timeout_ms: u64 = 0,
+    pub allow_back_pull: bool = true,
+}
+
+/// All policies in force for this process.
+pub struct Fence {
+    pub policies: Vec<Policy>,
+}
+
+@derive(std.Json)
+pub struct PolicyDeniedJson {
+    pub ok: bool,
+    pub denied: bool,
+    pub rule: str,
+    pub error: str,
+    pub exit_code: u8,
+}
+
+priv fn deny(p: Policy, rule: str, why: str) fails { BsshError } {
+    fail BsshError.Policy { rule: rule.clone(), msg: "policy ${p.source}: $why ($rule)" }
+}
+
+// --- Strict TOML Subset ---
+
+priv fn policy_syntax(source: str, line_no: u64, why: str) -> BsshError {
+    BsshError.Policy { rule: "policy_file", msg: "policy $source line $line_no: $why; refusing everything" }
+}
+
+/// Parses `["a", 'b', ...]` or one string; `.None` for anything else.
+priv fn parse_policy_strings(raw: str) -> Option<Vec<str>> {
+    let t = raw.trim()
+    let is_list = t.starts_with("[")
+    let out: Vec<str> = Vec.new()
+    let i: u64 = if is_list { 1 } else { 0 }
+    let want_value = true
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 {
+            i = i + 1
+        } else if is_list && c == 93u8 {
+            return if t[(i + 1)..t.len()].trim().is_empty() { .Some(out) } else { .None }
+        } else if is_list && c == 44u8 && !want_value {
+            want_value = true
+            i = i + 1
+        } else if (c == 34u8 || c == 39u8) && want_value {
+            let b = std.bytes.Bytes.new()
+            i = i + 1
+            while i < t.len() && t.byte(i) != c {
+                if c == 34u8 && t.byte(i) == 92u8 {
+                    // Only the two escapes that need no table; others are refused, not guessed.
+                    if i + 1 >= t.len() || (t.byte(i + 1) != 34u8 && t.byte(i + 1) != 92u8) {
+                        return .None
+                    }
+                    i = i + 1
+                }
+                b.push_byte(t.byte(i))
+                i = i + 1
+            }
+            if i >= t.len() {
+                return .None
+            }
+            i = i + 1
+            out.push(std.text.from_utf8_lossy(b))
+            want_value = false
+            if !is_list {
+                return if t[i..t.len()].trim().is_empty() { .Some(out) } else { .None }
+            }
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn policy_list(source: str, line_no: u64, key: str, raw: str) -> Vec<str> fails { BsshError } {
+    let parsed: Option<Vec<str>> = if raw.trim().starts_with("[") { parse_policy_strings(raw) } else { .None }
+    let .Some(items) = parsed else {
+        fail policy_syntax(source, line_no, "$key must be a list of strings")
+    }
+    for s in items {
+        if s.trim().is_empty() {
+            fail policy_syntax(source, line_no, "$key holds an empty string")
+        }
+    }
+    items
+}
+
+pub fn parse_policy_toml(text: str, source: str) -> Policy fails { BsshError } {
+    let p = Policy { source: source.clone() }
+    let lines = text.lines()
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = fleet_strip_comment(lines[i])
+        let line_no = i + 1
+        i = i + 1
+        if line.is_empty() || line == "[policy]" {
+            continue
+        }
+        let eq: Result<u64, std.NotFound> = try { line.find("=")? }
+        let .Ok(at) = eq else {
+            fail policy_syntax(source, line_no, "expected KEY = VALUE")
+        }
+        let key = line[0..at].trim()
+        let value = line[(at + 1)..line.len()].trim()
+        while value.starts_with("[") && !value.ends_with("]") && i < lines.len() {
+            value = "$value\n${fleet_strip_comment(lines[i])}".trim()
+            i = i + 1
+        }
+        if !seen.insert(key.clone()) {
+            fail policy_syntax(source, line_no, "$key appears twice")
+        }
+        if key == "allowed_hosts" {
+            p.allowed_hosts = .Some(policy_list(source, line_no, key, value)?)
+        } else if key == "denied_hosts" {
+            p.denied_hosts = policy_list(source, line_no, key, value)?
+        } else if key == "allowed_cwd_prefixes" {
+            p.allowed_cwd_prefixes = .Some(policy_list(source, line_no, key, value)?)
+        } else if key == "allowed_cmd_prefixes" {
+            p.allowed_cmd_prefixes = .Some(policy_list(source, line_no, key, value)?)
+        } else if key == "denied_cmd_prefixes" {
+            p.denied_cmd_prefixes = policy_list(source, line_no, key, value)?
+        } else if key == "max_timeout_ms" {
+            p.max_timeout_ms = try { std.num.parse_u64(value.replace("_", ""))? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail policy_syntax(source, line_no, "max_timeout_ms must be a whole number"),
+            }
+            if p.max_timeout_ms == 0 {
+                fail policy_syntax(source, line_no, "max_timeout_ms must be above 0")
+            }
+        } else if key == "allow_back_pull" {
+            if value != "true" && value != "false" {
+                fail policy_syntax(source, line_no, "allow_back_pull must be true or false")
+            }
+            p.allow_back_pull = value == "true"
+        } else {
+            fail policy_syntax(source, line_no, "unknown key '$key'")
+        }
+    }
+    p
+}
+
+// --- Rules ---
+
+/// `host` without its port, for `ip:port` and `[v6]:port`.
+priv fn strip_port(host: str) -> str {
+    match (try { std.sys.SocketAddr.parse(host)? }) {
+        .Ok(a) => a.ip().text(),
+        .Err(_) => host.clone(),
+    }
+}
+
+priv fn host_listed(list: [str], names: [str]) -> Option<str> {
+    for pat in list {
+        for n in names {
+            if !n.is_empty() && (glob_match(pat, n) || glob_match(pat, strip_port(n))) {
+                return .Some(pat.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Checks a host by every name it goes by: what the user typed, its alias and its address.
+/// `denied_names` may hold more names, for the deny list only.
+pub fn Policy.check_host(p: Policy, names: [str], denied_names: [str]) fails { BsshError } {
+    let shown = if names.is_empty() { "this host" } else { names[0].clone() }
+    if host_listed(p.denied_hosts, names) is .Some(_) || host_listed(p.denied_hosts, denied_names) is .Some(_) {
+        deny(p, "denied_hosts", "host '$shown' is denied")?
+    }
+    if p.allowed_hosts is .Some(list) && host_listed(list, names) is .None {
+        deny(p, "allowed_hosts", "host '$shown' is not on the allow list")?
+    }
+}
+
+/// Whether `path` is `prefix` or lies below it. Paths with `..` never match.
+pub fn path_within(path: str, prefix: str) -> bool {
+    for seg in path.split("/") {
+        if seg == ".." {
+            return false
+        }
+    }
+    let a = std.path.normalize(path)
+    let b = std.path.normalize(prefix)
+    a == b || b == "/" || a.starts_with(if b.ends_with("/") { b } else { "$b/" })
+}
+
+/// Checks a working directory or a remote path.
+pub fn Policy.check_dir(p: Policy, dir: str) fails { BsshError } {
+    let .Some(prefixes) = p.allowed_cwd_prefixes else { return }
+    if dir.is_empty() {
+        deny(p, "allowed_cwd_prefixes", "no working directory given; pass --cwd inside an allowed directory")?
+    }
+    for pre in prefixes {
+        if path_within(dir, pre) {
+            return
+        }
+    }
+    deny(p, "allowed_cwd_prefixes", "directory '$dir' is outside the allowed directories")?
+}
+
+/// Whether the words of `prefix` are the first words of `words`.
+priv fn words_start_with(words: [str], prefix: str) -> bool {
+    let want = split_ascii_ws(prefix)
+    if want.is_empty() || want.len() > words.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if want[i] != words[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_shell_name(prog: str) -> bool {
+    let b = basename_of(prog)
+    b == "sh" || b == "bash" || b == "zsh" || b == "dash" || b == "ksh" || b == "fish"
+}
+
+/// The script of `sh -c SCRIPT` (also `-lc`, `-ec`, ...), if `argv` is one.
+priv fn shell_script_of(argv: [str]) -> Option<str> {
+    if argv.len() < 3 || !is_shell_name(argv[0]) {
+        return .None
+    }
+    for i in 1..(argv.len() - 1) {
+        if argv[i].starts_with("-") && !argv[i].starts_with("--") && argv[i].contains("c") {
+            return .Some(argv[i + 1].clone())
+        }
+        if !argv[i].starts_with("-") {
+            break
+        }
+    }
+    .None
+}
+
+/// Splits a script at every byte that can start another command. Quotes are ignored on purpose:
+/// a separator inside quotes yields an extra, stricter check.
+priv fn script_commands(script: str) -> Vec<Vec<str>> {
+    let b = std.bytes.Bytes.with_capacity(script.len())
+    for i in 0..script.len() {
+        let c = script.byte(i)
+        let sep = c == 59u8 || c == 38u8 || c == 124u8 || c == 10u8 || c == 13u8 || c == 40u8 || c == 41u8 || c == 96u8 || c == 123u8 || c == 125u8
+        b.push_byte(if sep { 10u8 } else { c })
+    }
+    let out: Vec<Vec<str>> = Vec.new()
+    for part in std.text.from_utf8_lossy(b).lines() {
+        let words = split_ascii_ws(part)
+        if !words.is_empty() {
+            out.push(move words)
+        }
+    }
+    out
+}
+
+/// Drops quotes and backslashes, so `r\m` and `"rm"` read as `rm`.
+priv fn unquoted_word(w: str) -> str {
+    w.replace("\"", "").replace("'", "").replace("\\", "")
+}
+
+/// Every way `words` could name a command: from its start and, behind wrappers such as `env`,
+/// `sudo` or `VAR=x`, from each later word; with the program as written and by its file name.
+priv fn denied_match(words: [str], denied: [str]) -> Option<str> {
+    let clean: Vec<str> = Vec.with_capacity(words.len())
+    for w in words {
+        clean.push(unquoted_word(w))
+    }
+    let start: u64 = 0
+    while start < clean.len() {
+        let here = clean.slice(start, clean.len())
+        for pat in denied {
+            if words_start_with(here, pat) {
+                return .Some(pat.clone())
+            }
+        }
+        let prog = basename_of(here[0])
+        if prog != here[0] {
+            here[0] = prog.clone()
+            for pat in denied {
+                if words_start_with(here, pat) {
+                    return .Some(pat.clone())
+                }
+            }
+        }
+        let is_wrapper = prog == "env" || prog == "sudo" || prog == "doas" || prog == "exec" || prog == "command" || prog == "builtin"
+            || prog == "eval" || prog == "nohup" || prog == "nice" || prog == "time" || prog == "timeout" || prog == "xargs" || prog == "setsid"
+            || prog == "stdbuf" || prog == "then" || prog == "do" || prog == "else" || prog == "if" || prog == "while" || prog == "!"
+        let passes_on = is_wrapper || prog.contains("=") || (start > 0 && (prog.starts_with("-") || prog.is_empty() || is_ascii_digits(prog)))
+        if !passes_on {
+            break
+        }
+        start = start + 1
+    }
+    .None
+}
+
+priv fn any_prefix(words: [str], list: [str]) -> bool {
+    for pat in list {
+        if words_start_with(words, pat) {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks a command line. `allowed_cmd_prefixes` is the strong rule: every command of a shell
+/// script must be listed, and substitutions are refused. The deny list is a guard rail that looks
+/// through shells and common wrappers but cannot see through every trick.
+pub fn Policy.check_command(p: Policy, argv: [str]) fails { BsshError } {
+    if argv.is_empty() {
+        return
+    }
+    let shown = std.text.join(argv[0..std.num.min(argv.len(), 4u64)].to_vec(), " ")
+    let script = shell_script_of(argv)
+    if !p.denied_cmd_prefixes.is_empty() {
+        let hit = denied_match(argv, p.denied_cmd_prefixes)
+        if script is .Some(s) && hit is .None {
+            for cmd in script_commands(s) {
+                hit = denied_match(cmd, p.denied_cmd_prefixes)
+                if hit is .Some(_) {
+                    break
+                }
+            }
+        }
+        if hit is .Some(pat) {
+            deny(p, "denied_cmd_prefixes", "command '$shown' matches '$pat'")?
+        }
+    }
+    let .Some(allowed) = p.allowed_cmd_prefixes else { return }
+    if any_prefix(argv, allowed) {
+        return
+    }
+    let .Some(s) = script else {
+        deny(p, "allowed_cmd_prefixes", "command '$shown' is not on the allow list")?
+        return
+    }
+    if s.contains("$$(") || s.contains("`") || s.contains("<(") || s.contains(">(") {
+        deny(p, "allowed_cmd_prefixes", "shell substitutions cannot be checked")?
+    }
+    let cmds = script_commands(s)
+    if cmds.is_empty() {
+        deny(p, "allowed_cmd_prefixes", "the script holds no command")?
+    }
+    for cmd in cmds {
+        if !any_prefix(cmd, allowed) {
+            deny(p, "allowed_cmd_prefixes", "script command '${cmd[0]}' is not on the allow list")?
+        }
+    }
+}
+
+pub fn Policy.check_timeout(p: Policy, timeout_ms: u64) fails { BsshError } {
+    if p.max_timeout_ms == 0 || (timeout_ms > 0 && timeout_ms <= p.max_timeout_ms) {
+        return
+    }
+    deny(p, "max_timeout_ms", if timeout_ms == 0 { "no timeout given; pass --timeout of at most ${p.max_timeout_ms}ms" } else { "timeout ${timeout_ms}ms is above ${p.max_timeout_ms}ms" })?
+}
+
+// --- Fence: All Policies Together ---
+
+priv fn load_policy_file(path: str) -> Policy needs { std.sys.Fs } fails { BsshError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail BsshError.Policy { rule: "policy_file", msg: "cannot read policy $path; refusing everything" },
+    }
+    parse_policy_toml(text, path)?
+}
+
+pub fn Fence.from_env() -> Fence needs { std.sys.Env, std.sys.Fs } fails { BsshError } {
+    let policies: Vec<Policy> = Vec.new()
+    let names: Vec<str> = ["BSSH_POLICY", "BSSH_POLICY_FLAG"]
+    for name in names {
+        let path = (std.sys.Env.var(name) ?? "").trim()
+        if !path.is_empty() {
+            policies.push(load_policy_file(path)?)
+        }
+    }
+    Fence { policies }
+}
+
+/// Every configured name of the machine at `addr`, so a denied alias also covers its raw address.
+priv fn aliases_of_addr(addr: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    if addr.is_empty() {
+        return out
+    }
+    let paths = resolve_bssh_paths()
+    if addr == default_daemon_addr(paths) {
+        out.push("local")
+    }
+    for h in load_all_hosts(paths, "") {
+        if h.addr == addr {
+            out.push(h.alias.clone())
+        }
+    }
+    for h in load_fleet_config("").hosts {
+        if h.addr == addr {
+            out.push(h.name.clone())
+        }
+    }
+    out
+}
+
+pub fn Fence.check_host(f: Fence, input: str, alias: str, addr: str) needs { std.sys.Env, std.sys.Fs } fails { BsshError } {
+    if f.policies.is_empty() {
+        return
+    }
+    let names: Vec<str> = [input.clone(), alias.clone(), addr.clone()]
+    // `--via-ssh` sends any name to another machine: then only the route itself identifies it.
+    if !(std.sys.Env.var("BSSH_VIA_SSH") ?? "").trim().is_empty() {
+        let dest = try { match parse_tunnel_addr(addr)? { .Some(t) => t.dest, .None => "" } } catch { _ => ? }
+        names = [addr.clone(), dest]
+    }
+    let more = aliases_of_addr(addr)
+    more.push(input.clone())
+    more.push(alias.clone())
+    for p in f.policies {
+        p.check_host(names, more)?
+    }
+}
+
+pub fn Fence.check_members(f: Fence, members: [FleetHostConfig]) needs { std.sys.Env, std.sys.Fs } fails { BsshError } {
+    for h in members {
+        f.check_host(h.name, h.name, if h.addr.is_empty() { h.hostname } else { h.addr })?
+    }
+}
+
+pub fn Fence.check_dir(f: Fence, dir: str) fails { BsshError } {
+    for p in f.policies {
+        p.check_dir(dir)?
+    }
+}
+
+pub fn Fence.check_command(f: Fence, argv: [str]) fails { BsshError } {
+    for p in f.policies {
+        p.check_command(argv)?
+    }
+}
+
+/// Directory, command and timeout of one remote execution.
+pub fn Fence.check_exec(f: Fence, cwd: str, argv: [str], timeout_ms: u64) fails { BsshError } {
+    for p in f.policies {
+        p.check_command(argv)?
+        p.check_dir(cwd)?
+        p.check_timeout(timeout_ms)?
+    }
+}
+
+/// Bringing remote files back to this machine.
+pub fn Fence.check_back_pull(f: Fence) fails { BsshError } {
+    for p in f.policies {
+        if !p.allow_back_pull {
+            deny(p, "allow_back_pull", "copying files back from remote hosts is off")?
+        }
+    }
+}
+
+/// Kill switch first, then the fence: the start of every networked operation.
+pub fn enter_fenced() -> Fence needs { std.sys.Env, std.sys.Fs } fails { BsshError } {
+    check_killswitch()?
+    Fence.from_env()?
+}

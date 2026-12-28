@@ -501,7 +501,7 @@ pub fn run_ssh_fallback_exec(
     req: SshFallbackRequest,
     argv: [str],
 ) -> SshFallbackResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BsshError } {
-    check_killswitch()?
+    enter_fenced()?.check_exec(req.cwd, argv, req.timeout_ms)?
     let cfg = load_ssh_config_readonly(req.ssh_config_path)?
     let host = resolve_ssh_host(cfg, req.target)
     let eff_mux = if req.mux_dir.is_empty() { "/tmp/bssh_ssh_mux" } else { req.mux_dir.clone() }

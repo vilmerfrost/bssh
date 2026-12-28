@@ -136,7 +136,7 @@ pub fn pick_best_host_on(
     key_override: str,
     want: Platform,
 ) -> PickHostResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
-    check_killswitch()?
+    let fence = enter_fenced()?
     let paths = resolve_bssh_paths_for(config_dir_override)
     let fleet = load_fleet_config(config_dir_override)
     let eff_group = if group_spec.trim().is_empty() { "all" } else { group_spec.trim() }
@@ -144,6 +144,7 @@ pub fn pick_best_host_on(
     if members.is_empty() {
         fail BsshError.Config { msg: "no hosts found for group '$eff_group'" }
     }
+    fence.check_members(members)?
     let def_key = if !key_override.is_empty() { key_override } else { paths.key_path }
     let telems = probe_fleet_telemetry(members, def_key, HostTrust.from_env(config_dir_override))
 
@@ -567,6 +568,22 @@ priv fn job_mgr_finish(
     }
 }
 
+/// Bytes per stream a running job shows before it ends.
+const LIVE_LOG_BYTES: u64 = 8_192
+const LIVE_LOG_EVERY_NS: u64 = 250_000_000u64
+
+/// Shows the newest output of a job that is still running; `job_mgr_finish` stores the full log.
+priv fn job_mgr_set_live(mgr: view Mutex<JobManager>, job_id: str, out: [u8], err: [u8]) {
+    mgr.with { mut m =>
+        for i in 0..m.records.len() {
+            if m.records[i].info.job_id == job_id && m.records[i].info.status == "running" {
+                m.records[i].stdout_log = out[(out.len() - std.num.min(out.len(), LIVE_LOG_BYTES))..out.len()].to_vec()
+                m.records[i].stderr_log = err[(err.len() - std.num.min(err.len(), LIVE_LOG_BYTES))..err.len()].to_vec()
+            }
+        }
+    }
+}
+
 pub struct SpawnedJobHandle {
     pub job_id: str,
     pub host_name: str,
@@ -650,6 +667,8 @@ pub fn job_mgr_drive_to_exit(
     let timed_out = false
     let exited = false
     let exit_code_i: i32 = 0i32
+    let shown_bytes: u64 = 0
+    let shown_ns: u64 = 0
 
     while true {
         if job_mgr_is_cancelled(mgr, h.job_id) {
@@ -704,6 +723,13 @@ pub fn job_mgr_drive_to_exit(
                 let _ = PtyShim.close_fd(h.err_fd)
                 err_open = false
             }
+        }
+
+        let have_bytes = raw_out.len() + raw_err.len()
+        if have_bytes != shown_bytes && std.perf.now_ns() - shown_ns >= LIVE_LOG_EVERY_NS {
+            job_mgr_set_live(mgr, h.job_id, raw_out, raw_err)
+            shown_bytes = have_bytes
+            shown_ns = std.perf.now_ns()
         }
 
         if !exited {
@@ -904,7 +930,7 @@ pub fn run_job_submit_command(
     key_path: str,
     req: JobSubmitReq,
 ) -> JobSubmitResp needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
-    check_killswitch()?
+    enter_fenced()?.check_exec(req.cwd, req.argv, req.timeout_ms)?
     let conn = dial_from_env(addr_str, key_path)?
     let res: Result<JobSubmitResp, BsshError> = try { conn.submit_job(req)? }
     ClientConn.close(move conn)
@@ -1390,7 +1416,11 @@ pub fn run_sudo_command(
     key_path: str,
     req: SudoReq,
 ) -> SudoResp needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
-    check_killswitch()?
+    let sudo_line: Vec<str> = ["sudo"]
+    for a in req.argv {
+        sudo_line.push(a.clone())
+    }
+    enter_fenced()?.check_exec(req.cwd, sudo_line, req.timeout_ms)?
     let conn = dial_from_env(addr_str, key_path)?
     let res: Result<SudoResp, BsshError> = try { conn.run_sudo(req)? }
     ClientConn.close(move conn)

@@ -1,0 +1,253 @@
+namespace bssh
+
+// --- `bssh offload --back`: Contained Copy-Back, and the Lockfile-Keyed Dependency Cache ---
+//
+// `--back` writes files named by a remote machine into the local project, so every name is
+// checked twice: as text (no `..`, no absolute path, no `.git`, no secret names) and by the
+// kernel, which opens each directory below `--dir` with `O_NOFOLLOW`. Symlinks are refused on
+// both sides. All names are checked before the first byte is written.
+
+/// Most files one `--back` may bring home.
+const BACK_MAX_FILES: u64 = 20_000
+
+@derive(std.Json)
+pub struct LockfileHash {
+    pub name: str,
+    pub sha256: str,
+}
+
+/// Splits `--back a,b/c` values into clean relative paths.
+pub fn parse_back_specs(specs: [str]) -> Vec<str> fails { BsshError } {
+    let out: Vec<str> = Vec.new()
+    for spec in specs {
+        for raw in spec.split(",") {
+            let p = raw.trim()
+            if p.starts_with("./") {
+                p = p[2..p.len()].clone()
+            }
+            if p.ends_with("/") && p.len() > 1 {
+                p = p[0..(p.len() - 1)].clone()
+            }
+            check_back_name(p)?
+            if !out.contains(p) {
+                out.push(p)
+            }
+        }
+    }
+    out
+}
+
+/// The text half of the containment check.
+pub fn check_back_name(rel: str) fails { BsshError } {
+    let res: Result<(), BsshError> = try { validate_rel_path(rel)? }
+    if res is .Err(e) {
+        fail BsshError.Sync { msg: "security: --back refused: ${error_text(e)}" }
+    }
+    // macOS file systems ignore case, so `.GIT/hooks` would reach the real `.git`.
+    for seg in rel.split("/") {
+        if ascii_lower(seg) == ".git" {
+            fail BsshError.Sync { msg: "security: --back refused: forbidden path segment in: $rel" }
+        }
+    }
+}
+
+priv fn back_failure(rc: i32, rel: str) -> BsshError {
+    let code = 0i32 - rc
+    if code == std.os.ELOOP {
+        return BsshError.Sync { msg: "security: --back refused: a symlink is in the way of $rel" }
+    }
+    let why = if code == std.os.ENOTDIR {
+        "a file is where a directory is needed"
+    } else if code == std.os.EISDIR {
+        "a directory is in the way"
+    } else {
+        "cannot write there (errno $code)"
+    }
+    BsshError.Sync { msg: "--back $rel: $why" }
+}
+
+/// The kernel half: `base/rel` must be reachable without following any symlink below `base`.
+/// `dir_ok` accepts an existing directory, for a `--back` that names one.
+pub fn check_back_destination(base: str, rel: str, dir_ok: bool) needs { PtyShim } fails { BsshError } {
+    check_back_name(rel)?
+    let rc: i32 = provide { std.mem.Arena } {
+        try {
+            PtyShim.check_beneath(std.ffi.CStr.from_str(base)?, std.ffi.CStr.from_str(rel)?)
+        } catch {
+            std.Malformed { .. } => 0i32 - std.os.EINVAL,
+        }
+    }
+    if rc != 0i32 && !(dir_ok && rc == 0i32 - std.os.EISDIR) {
+        fail back_failure(rc, rel)
+    }
+}
+
+/// Moves a finished download to `base/rel` through directory descriptors only.
+pub fn place_back_file(base: str, rel: str, src: str, is_exec: bool) needs { PtyShim } fails { BsshError } {
+    check_back_name(rel)?
+    let mode = if is_exec { 0o755u32 } else { 0o644u32 }
+    let rc: i32 = provide { std.mem.Arena } {
+        try {
+            PtyShim.place_beneath(std.ffi.CStr.from_str(base)?, std.ffi.CStr.from_str(rel)?, std.ffi.CStr.from_str(src)?, mode)
+        } catch {
+            std.Malformed { .. } => 0i32 - std.os.EINVAL,
+        }
+    }
+    if rc != 0i32 {
+        fail back_failure(rc, rel)
+    }
+}
+
+/// Prints `F<path>` or `M<path>` (missing) records, NUL-terminated; exits 3 on any symlink.
+const BACK_LIST_SCRIPT: str = "cd \"$$1\" || exit 1; shift; for p; do q=; r=$$p; while [ -n \"$$r\" ]; do case $$r in */*) c=$${r%%/*}; r=$${r#*/};; *) c=$$r; r=;; esac; q=$${q:+$$q/}$$c; if [ -L \"$$q\" ]; then echo \"remote symlink: $$q\" >&2; exit 3; fi; done; if [ -d \"$$p\" ]; then l=$$(find \"./$$p\" -type l | head -n 1); if [ -n \"$$l\" ]; then echo \"remote symlink: $${l#./}\" >&2; exit 3; fi; find \"./$$p\" -type f -exec printf 'F%s\\000' {} +; elif [ -f \"$$p\" ]; then printf 'F./%s\\000' \"$$p\"; else printf 'M./%s\\000' \"$$p\"; fi; done"
+
+priv fn back_error_entry(rel: str, why: str) -> PulledArtifact {
+    PulledArtifact { remote: rel.clone(), local: "", bytes: 0, sha256: "", verified: false, error: why.clone() }
+}
+
+/// Whether the remote's answer `rel` is something the caller asked for.
+priv fn back_was_asked(rel: str, asked: [str]) -> bool {
+    for a in asked {
+        if rel == a || rel.starts_with("$a/") {
+            return true
+        }
+    }
+    false
+}
+
+/// `false` leaves a stage directory behind, which holds only copies of remote files.
+priv fn remove_stage_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn ClientConn.copy_back_files(
+    mut c: ClientConn,
+    lane_dir: str,
+    base: str,
+    asked: [str],
+    mut rep: OffloadReport,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, PtyShim } fails { BsshError } {
+    let args: Vec<str> = [lane_dir.clone()]
+    for a in asked {
+        args.push(a.clone())
+    }
+    let listing = c.remote_script(BACK_LIST_SCRIPT, args)?
+    let files: Vec<str> = Vec.new()
+    let start: u64 = 0
+    for i in 0..listing.len() {
+        if listing[i] != 0u8 {
+            continue
+        }
+        let rec = std.text.from_utf8_lossy(listing[start..i])
+        start = i + 1
+        if rec.len() < 4 || rec[1..3] != "./" {
+            fail BsshError.Proto { msg: "unexpected --back listing" }
+        }
+        let rel = rec[3..rec.len()].clone()
+        if !back_was_asked(rel, asked) {
+            fail BsshError.Sync { msg: "security: --back refused: the remote offered $rel, which was not requested" }
+        }
+        if rec.starts_with("M") {
+            rep.pulled_artifacts.push(back_error_entry(rel, "not found in the remote workspace"))
+            continue
+        }
+        // Checked for every file first, so a refusal leaves nothing half copied.
+        check_back_destination(base, rel, false)?
+        files.push(rel)
+    }
+    if files.len() > BACK_MAX_FILES {
+        fail BsshError.Sync { msg: "--back would copy ${files.len()} files (limit $BACK_MAX_FILES); pack them into one archive" }
+    }
+    let stage = "/tmp/bssh-back-${std.enc.hex_32(random_bytes_32()?)[0..24]}"
+    try { std.sys.Fs.create_dir_mode(stage, 0o700u32)? } catch { e => fail io_err(e) }
+    defer remove_stage_dir(stage)
+    for n in 0..files.len() {
+        let rel = files[n]
+        let tmp = std.path.join(stage, "f$n")
+        let res: Result<FileCopy, BsshError> = try {
+            let fc = c.get_file(std.path.join(lane_dir, rel), tmp)?
+            place_back_file(base, rel, tmp, fc.is_exec)?
+            fc
+        }
+        let _ = try_remove_file(tmp)
+        rep.pulled_artifacts.push(match res {
+            .Ok(fc) => PulledArtifact { remote: rel.clone(), local: std.path.join(base, rel), bytes: fc.bytes, sha256: fc.sha256, verified: true, error: "" },
+            .Err(e) => back_error_entry(rel, error_text(e)),
+        })
+        c.check_deadline()?
+    }
+}
+
+/// Copies the allowlisted paths back. The command already ran, so a refusal is reported next to
+/// its result instead of hiding it.
+pub fn ClientConn.bring_back(
+    mut c: ClientConn,
+    lane_dir: str,
+    base: str,
+    asked: [str],
+    mut rep: OffloadReport,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, PtyShim } fails { BsshError } {
+    let res: Result<(), BsshError> = try { c.copy_back_files(lane_dir, base, asked, mut rep)? }
+    if res is .Err(e) {
+        c.check_deadline()?
+        let why = error_text(e)
+        if why.starts_with("remote symlink: ") {
+            why = "security: --back refused: $why"
+        }
+        rep.pulled_artifacts.push(back_error_entry(std.text.join(asked.to_vec(), ","), why))
+        rep.error = why
+    }
+}
+
+// --- Dependency Cache Key ---
+
+/// Hashes the lockfiles at the top of a project. One lockfile keeps its plain SHA-256; several are
+/// combined in a fixed order.
+pub fn hash_lockfiles(dir: str) -> (str, Vec<LockfileHash>) needs { std.sys.Fs } fails { BsshError } {
+    let names: Vec<str> = ["package-lock.json", "pnpm-lock.yaml", "uv.lock"]
+    let found: Vec<LockfileHash> = Vec.new()
+    for name in names {
+        let path = std.path.join(dir, name)
+        let is_file = try { std.sys.Fs.stat(path)?.kind is .File } catch { std.sys.IoError { .. } => false }
+        if is_file {
+            found.push(LockfileHash { name: name.clone(), sha256: sha256_file(path)? })
+        }
+    }
+    if found.is_empty() {
+        return ("", found)
+    }
+    if found.len() == 1 {
+        return (found[0].sha256.clone(), found)
+    }
+    let h = std.crypto.Sha256.new()
+    for f in found {
+        h.update("${f.name} ${f.sha256}\n")
+    }
+    (std.enc.hex_32(h.finish()), found)
+}
+
+/// Fills the lockfile fields and creates the matching cache directory on the peer. Projects,
+/// lanes and worktrees with the same platform and lockfile share it.
+pub fn ClientConn.prepare_dep_cache(
+    mut c: ClientConn,
+    workspace_root: str,
+    dir: str,
+    mut rep: OffloadReport,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, PtyShim } fails { BsshError } {
+    let (sha, files) = hash_lockfiles(dir)?
+    if sha.is_empty() {
+        return
+    }
+    rep.dep_cache_key = "${rep.os}-${rep.arch}-${sha[0..16]}"
+    let parent = try { std.path.parent(workspace_root)? } catch { std.NotFound { .. } => workspace_root.clone() }
+    rep.dep_cache_dir = std.path.join(std.path.join(parent, ".deps"), rep.dep_cache_key)
+    let state = c.remote_script("umask 077; mkdir -p \"$$1\" && cd \"$$1\" && ls -A | head -n 1", [rep.dep_cache_dir.clone()])?
+    rep.dep_cache_warm = !state.is_empty()
+    rep.lockfile_sha256 = sha
+    rep.lockfiles = files
+}

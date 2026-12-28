@@ -41,3 +41,17 @@
 5. **Upgrade and reload (`upgrade.blood`, `node.blood`):** The daemon replaces its own process image with `execv`. The process ID stays the same and no service manager is involved. Each process image has a random boot ID, which tells the client that the new one answers.
 
 6. **SSH tunnels (`known_hosts.blood`):** A tunnelled address is written `ssh+user@host#port/ip:port`. It passes through all code as a normal address and is also the name of the pin. The tunnel is a background `ssh -L` on a loopback port that ends by itself when unused.
+
+7. **Stdin (`exec_stdin.blood`):** The client streams stdin in its own frames and keeps at most 1 MiB unacknowledged. The daemon acknowledges what the child has read, so a slow reader slows the client down. The frames need a capability bit; older daemons see the same exec request as before.
+
+8. **Policy fence (`policy.blood`):** A TOML file is read once per process and checked in every command before it dials. Everything fails closed. It runs in the client, so it guards against mistakes, not against a stolen key.
+
+9. **Contained `--back` (`back.blood`, `pty_shim.c`):** Files arrive in a private stage directory first. Each one is then moved into the project by walking the path with `openat` and `O_NOFOLLOW`, so a symlink planted locally or remotely cannot redirect a write.
+
+10. **Mirror (`mirror.blood`):** Polling with `lstat` only, comparing inode, size, mtime and ctime. An idle pass reads no file content. Only files this process mirrored are ever deleted.
+
+11. **Reverse relay (`relay.blood`):** A machine registers on a normal bssh connection that it opened itself. The hub gets a loopback port for it and sends whole bssh connections back through the link as byte streams, so every feature works unchanged and the hub still proves its key end to end. The machine ignores any address the hub names and always connects to its own daemon. Slow receivers are not throttled per stream: a stalled reader makes the hub buffer in memory.
+
+12. **Passkeys (`p256.blood`, `webauthn.blood`):** ES256 verification only, in pure Blood, because the standard library has no P-256. Challenges work once, the origin must match the host, and user verification is required. A passkey opens the same session cookie as the web token.
+
+13. **Web app (`web_ui*.blood`, `mission.blood`):** Typed characters are drawn at once and replaced by what the machine echoes. Prediction stops at password prompts and in full-screen programs.

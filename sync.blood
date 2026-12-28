@@ -318,6 +318,8 @@ priv struct ScannedFileMeta {
     full_path: str,
     size: u64,
     is_exec: bool,
+    /// Changes whenever the file does (inode, mtime, ctime); `bssh mirror` compares it.
+    stamp: (u64, i64, i64),
 }
 
 priv fn walk_dir_collect(
@@ -403,6 +405,7 @@ priv fn walk_entries(
                 full_path: full,
                 size: st.len,
                 is_exec,
+                stamp: (st.inode, st.modified.ns, st.changed.ns),
             })
         }
     }

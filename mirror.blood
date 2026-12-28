@@ -1,0 +1,367 @@
+namespace bssh
+
+// --- `bssh mirror`: Keep a Remote Directory Equal to a Local One While You Edit ---
+//
+// Each pass walks the tree with `lstat` only and compares inode, size, mtime and ctime with the
+// last pass, so an idle pass reads no file content. Only files that changed are hashed and offered
+// to the remote side, which asks for the ones it does not already hold.
+//
+// While watching, a file deleted here is deleted there if this process mirrored it. Everything
+// else in the remote directory (build output, caches) is left alone.
+
+const MIRROR_MIN_INTERVAL_MS: u64 = 50
+const MIRROR_MAX_INTERVAL_MS: u64 = 60_000
+/// An idle connection is checked this often, so a dead link is noticed before the next edit.
+const MIRROR_PING_MS: u64 = 15_000
+/// Paths per remote `rm`, well below any argument-list limit.
+const MIRROR_DELETE_BATCH: u64 = 200
+
+pub struct MirrorOptions {
+    pub local_dir: str,
+    pub host: str,
+    pub addr: str,
+    pub key_path: str,
+    pub remote_dir: str,
+    pub interval_ms: u64 = 250,
+    pub once: bool = false,
+}
+
+/// One pass that changed something (and always the first one).
+@derive(std.Json)
+pub struct MirrorPass {
+    pub ok: bool,
+    pub event: str,
+    pub pass: u64,
+    pub host: str,
+    pub remote_dir: str,
+    /// Files in the tree / new or changed since the last pass / actually sent.
+    pub files_scanned: u64,
+    pub files_changed: u64,
+    pub files_sent: u64,
+    pub files_deleted: u64,
+    pub secret_fenced: u64,
+    pub ignored: u64,
+    pub bytes_sent: u64,
+    pub elapsed_ms: u64,
+    pub error: str,
+}
+
+@derive(Copy)
+priv struct MirrorSeen {
+    size: u64,
+    is_exec: bool,
+    stamp: (u64, i64, i64),
+}
+
+pub struct MirrorState {
+    seen: Map<str, MirrorSeen>,
+    passes: u64,
+}
+
+pub fn MirrorState.new() -> MirrorState {
+    MirrorState { seen: Map.new(), passes: 0 }
+}
+
+priv fn mirror_unchanged(old: MirrorSeen, m: ScannedFileMeta) -> bool {
+    old.size == m.size && old.is_exec == m.is_exec && old.stamp.0 == m.stamp.0 && old.stamp.1 == m.stamp.1 && old.stamp.2 == m.stamp.2
+}
+
+/// Expands `~`, creates the directory and returns its real path.
+priv fn ClientConn.open_mirror_root(mut c: ClientConn, dir: str) -> str needs { std.sys.Net, std.sys.Poll, PtyShim } fails { BsshError } {
+    let out = c.remote_script(
+        "case \"$$1\" in \"~\") d=$$HOME;; \"~/\"*) d=$$HOME/$${1#\"~/\"};; /*) d=$$1;; *) d=$$HOME/$$1;; esac; mkdir -p \"$$d\" && cd \"$$d\" && pwd -P",
+        [dir.clone()],
+    )?
+    let real = std.text.from_utf8_lossy(out).trim()
+    if !real.starts_with("/") {
+        fail BsshError.Proto { msg: "unexpected mirror directory reply" }
+    }
+    real
+}
+
+/// Files that were mirrored and no longer exist here. A file that is merely ignored now stays.
+priv fn mirror_gone(state: MirrorState, present: Set<str>, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    for p in state.seen.keys_view() {
+        if present.contains(p) {
+            continue
+        }
+        let still_there = try { std.sys.Fs.exists(std.path.join(dir, p))? } catch { std.sys.IoError { .. } => true }
+        if !still_there {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn ClientConn.mirror_delete(mut c: ClientConn, remote_root: str, gone: [str]) needs { std.sys.Net, std.sys.Poll, PtyShim } fails { BsshError } {
+    let at: u64 = 0
+    while at < gone.len() {
+        let end = std.num.min(at + MIRROR_DELETE_BATCH, gone.len())
+        let args: Vec<str> = [remote_root.clone()]
+        for p in gone[at..end] {
+            validate_rel_path(p)?
+            args.push(p.clone())
+        }
+        let _ = c.remote_script("cd \"$$1\" || exit 1; shift; for p; do rm -f -- \"$$p\" || exit 1; case $$p in */*) rmdir -- \"$${p%/*}\" 2>/dev/null;; esac; done; exit 0", args)?
+        at = end
+    }
+}
+
+/// One pass. `state` only advances once the remote side confirmed everything.
+pub fn ClientConn.mirror_pass(
+    mut c: ClientConn,
+    dir: str,
+    remote_root: str,
+    mut state: MirrorState,
+) -> MirrorPass needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let t0 = std.perf.now_ns()
+    let metas: Vec<ScannedFileMeta> = Vec.new()
+    let fenced: u64 = 0
+    let ignored: u64 = 0
+    walk_dir_collect(dir, "", offload_rules(dir), true, mut metas, mut fenced, mut ignored)?
+    let scanned = metas.len()
+
+    let present: Set<str> = Set.new()
+    let changed: Vec<ScannedFileMeta> = Vec.new()
+    for m in move metas {
+        present.insert(m.rel_path.clone())
+        let same = match state.seen.lookup(m.rel_path) {
+            .Some(old) => mirror_unchanged(old, m),
+            .None => false,
+        }
+        if !same {
+            changed.push(move m)
+        }
+    }
+    let gone = mirror_gone(state, present, dir)
+
+    let entries: Vec<SyncEntry> = Vec.with_capacity(changed.len())
+    let confirmed: Vec<(str, MirrorSeen)> = Vec.with_capacity(changed.len())
+    let hashes = std.tasks.par_map(changed) { m => hash_one_file(m) }
+    let n: u64 = 0
+    for h in move hashes {
+        // A file that vanished or is locked right now is simply seen again on the next pass.
+        if h is .Ok(e) {
+            entries.push(e.clone())
+            confirmed.push((changed[n].rel_path.clone(), MirrorSeen { size: changed[n].size, is_exec: changed[n].is_exec, stamp: changed[n].stamp }))
+        }
+        n = n + 1
+    }
+    let sent: u64 = 0
+    let wire: u64 = 0
+    if !entries.is_empty() {
+        let rep = c.sync_scanned(dir, LocalScanResult { entries, secret_fenced: fenced, ignored }, remote_root, SyncOptions {})?
+        sent = rep.files_transferred
+        wire = rep.bytes_transferred
+    }
+    if !gone.is_empty() {
+        c.mirror_delete(remote_root, gone)?
+    }
+    for item in move confirmed {
+        let (path, seen) = move item
+        state.seen.insert(path, seen)
+    }
+    for p in gone {
+        state.seen.remove(p)
+    }
+    state.passes = state.passes + 1
+    MirrorPass {
+        ok: true,
+        event: "sync",
+        pass: state.passes,
+        host: "",
+        remote_dir: remote_root.clone(),
+        files_scanned: scanned,
+        files_changed: changed.len(),
+        files_sent: sent,
+        files_deleted: gone.len(),
+        secret_fenced: fenced,
+        ignored,
+        bytes_sent: wire,
+        elapsed_ms: (std.perf.now_ns() - t0) / 1_000_000u64,
+        error: "",
+    }
+}
+
+priv fn print_mirror_pass(p: MirrorPass, as_json: bool) needs { std.sys.Stdio } fails { BsshError } {
+    if as_json {
+        write_stdout("${std.json.encode(p)}\n")?
+    } else if !p.ok {
+        std.sys.Stdio.eprintln("bssh mirror: ${p.error}; retrying")
+    } else {
+        write_stdout(
+            "-> ${p.host}:${p.remote_dir}  ${p.files_changed} changed, ${p.files_sent} sent, ${p.files_deleted} deleted of ${p.files_scanned} files  ${p.bytes_sent} bytes  ${p.elapsed_ms}ms\n"
+        )?
+    }
+}
+
+/// Connects and mirrors until an error; `.None` means `--once` is done.
+priv fn mirror_session(
+    opts: MirrorOptions,
+    dir: str,
+    mut state: MirrorState,
+    as_json: bool,
+) -> Option<BsshError> needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
+    let conn_res: Result<ClientConn, BsshError> = try { dial_from_env(opts.addr, opts.key_path)? }
+    let conn = match move conn_res {
+        .Ok(c) => move c,
+        .Err(e) => return .Some(e),
+    }
+    let res: Result<(), BsshError> = try {
+        let root = conn.open_mirror_root(opts.remote_dir)?
+        let first = true
+        let last_net = std.perf.now_ns()
+        while true {
+            // `BSSH_OFF=1` has no effect on a running process, but the policy file may change.
+            enter_fenced()?.check_dir(opts.remote_dir)?
+            let t0 = std.perf.now_ns()
+            let pass = conn.mirror_pass(dir, root, mut state)?
+            pass.host = opts.host.clone()
+            let busy = pass.files_changed > 0 || pass.files_deleted > 0
+            if first || busy {
+                print_mirror_pass(pass, as_json)?
+                last_net = std.perf.now_ns()
+            }
+            if opts.once {
+                break
+            }
+            first = false
+            if std.perf.now_ns() - last_net > MIRROR_PING_MS * 1_000_000u64 {
+                let _ = conn.ping_once()?
+                last_net = std.perf.now_ns()
+            }
+            // A walk that takes long gets an equally long rest.
+            let walk_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            let _ = pause_ms(std.num.max(opts.interval_ms, walk_ms))
+        }
+    }
+    ClientConn.close(move conn)
+    match res {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+/// `false` when the task was cancelled while it slept.
+priv fn pause_ms(ms: u64) -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(ms.to_i64()))?
+        true
+    } catch {
+        std.tasks.Cancelled => false,
+    }
+}
+
+pub fn run_mirror(
+    opts: MirrorOptions,
+    as_json: bool,
+) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    enter_fenced()?.check_dir(opts.remote_dir)?
+    let dir = try { std.sys.Fs.resolve(opts.local_dir)? } catch { e => fail io_err(e) }
+    if !(try { std.sys.Fs.stat(dir)?.kind is .Dir } catch { std.sys.IoError { .. } => false }) {
+        fail BsshError.Config { msg: "not a directory: ${opts.local_dir}" }
+    }
+    let state = MirrorState.new()
+    let backoff: u64 = 250
+    let last_error = ""
+    while true {
+        let done_before = state.passes
+        let .Some(e) = mirror_session(opts, dir, mut state, as_json) else { return }
+        // Before the first good pass, an error is a wrong setup, not a flaky link.
+        if opts.once || state.passes == 0 || e is .Policy { .. } || e is .HostKey { .. } || e is .Config { .. } {
+            fail e
+        }
+        if state.passes > done_before {
+            backoff = 250
+            last_error = ""
+        }
+        let why = error_text(e)
+        if why != last_error {
+            print_mirror_pass(
+                MirrorPass {
+                    ok: false,
+                    event: "error",
+                    pass: state.passes,
+                    host: opts.host.clone(),
+                    remote_dir: opts.remote_dir.clone(),
+                    files_scanned: 0,
+                    files_changed: 0,
+                    files_sent: 0,
+                    files_deleted: 0,
+                    secret_fenced: 0,
+                    ignored: 0,
+                    bytes_sent: 0,
+                    elapsed_ms: 0,
+                    error: why.clone(),
+                },
+                as_json,
+            )?
+            last_error = why
+        }
+        let _ = pause_ms(backoff)
+        backoff = std.num.min(backoff * 2, 5_000u64)
+    }
+}
+
+priv fn cmd_mirror(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let pos: Vec<str> = Vec.new()
+    let key = ""
+    let as_json = false
+    let once = false
+    let interval_ms: u64 = 250
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--key" {
+            key = need_val(args, mut i, "--key")?
+        } else if a == "--interval-ms" {
+            interval_ms = parse_u64_flag(need_val(args, mut i, "--interval-ms")?, "--interval-ms")?
+            if interval_ms < MIRROR_MIN_INTERVAL_MS || interval_ms > MIRROR_MAX_INTERVAL_MS {
+                fail BsshError.Config { msg: "--interval-ms must be $MIRROR_MIN_INTERVAL_MS..$MIRROR_MAX_INTERVAL_MS" }
+            }
+        } else if a == "--once" {
+            once = true
+        } else if a == "--json" {
+            as_json = true
+        } else if a.starts_with("-") {
+            fail BsshError.Config { msg: "unknown mirror flag: $a" }
+        } else {
+            pos.push(a.clone())
+        }
+        i = i + 1
+    }
+    if pos.len() != 2 {
+        fail BsshError.Config { msg: "usage: bssh mirror LOCAL_DIR HOST:REMOTE_DIR [--interval-ms 250] [--once] [--json]" }
+    }
+    let spec = parse_copy_spec(pos[1])?
+    if spec.host.is_empty() {
+        fail BsshError.Config { msg: "invalid mirror target (expected HOST:REMOTE_DIR): ${pos[1]}" }
+    }
+    let target = resolve_cli_endpoint(spec.host, key, "")?
+    if target.fallback_ssh {
+        fail BsshError.Config { msg: "host '${target.alias}' has no bssh daemon configured (set addr or tunnel_ssh)" }
+    }
+    let opts = MirrorOptions {
+        local_dir: pos[0].clone(),
+        host: target.alias,
+        addr: target.addr,
+        key_path: target.key_path,
+        remote_dir: spec.path,
+        interval_ms,
+        once,
+    }
+    let res: Result<(), BsshError> = try { run_mirror(opts, as_json)? }
+    match res {
+        .Ok(_) => 0u8,
+        .Err(BsshError.Bypassed { reason }) => report_bypassed(reason, as_json)?,
+        .Err(BsshError.Policy { rule, msg }) => fail BsshError.Policy { rule, msg },
+        .Err(e) => {
+            if as_json {
+                write_stdout("${std.json.encode(ErrorJson { ok: false, error: error_text(e) })}\n")?
+                return 1u8
+            }
+            fail e
+        }
+    }
+}

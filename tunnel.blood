@@ -233,7 +233,7 @@ pub fn daemon_run_port_bridge(
     remote_addr_str: str,
     move rx_ch: std.sync.Channel<Vec<u8>>,
     last_activity_ns: Atomic<u64>,
-) needs { std.sys.Net, std.tasks.Tasks } {
+) needs { std.sys.Net, std.tasks.Tasks, PtyShim } {
     defer {
         daemon_port_close_slot(port_slots, stream_id)
         std.sync.Channel.release(move rx_ch)
@@ -285,10 +285,14 @@ pub fn daemon_run_port_bridge(
         let writer = fork {
             while !done.load(std.sync.Ordering.Acquire) {
                 let chunk_res: Result<Vec<u8>, std.sync.ChannelClosed> = try { rx_ch.recv()? }
-                let .Ok(chunk) = chunk_res else { break }
+                let .Ok(chunk) = chunk_res else {
+                    // The client or its link is gone: also wake the reader below.
+                    let _ = PtyShim.shutdown_both(rfd.borrow().raw_fd())
+                    break
+                }
                 if chunk.is_empty() {
                     let _ = try_shutdown_write(rfd)
-                    break
+                    continue
                 }
                 last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
                 let wres: Result<(), std.sys.IoError> = try { std.sys.Net.send(rfd, chunk)? }
@@ -296,7 +300,6 @@ pub fn daemon_run_port_bridge(
                     break
                 }
             }
-            let _ = try_shutdown_write(rfd)
         }
 
         // Task 2: Read target TCP socket -> encrypted FT_PORT_DATA -> client
@@ -320,6 +323,7 @@ pub fn daemon_run_port_bridge(
         done.store(true, std.sync.Ordering.Release)
         let _ = send_best_effort(client_fd, tx_lock, FT_PORT_CLOSE, 0u16, stream_id, "")
         daemon_port_close_slot(port_slots, stream_id)
+        let _ = PtyShim.shutdown_both(rfd.borrow().raw_fd())
         std.tasks.Task.join_ok(move writer)
     }
 }
@@ -331,7 +335,7 @@ priv fn handle_local_port_client(
     slots: view Mutex<Vec<StreamSlot>>,
     next_stream_id: Atomic<u64>,
     remote_addr: str,
-) needs { std.sys.Net, std.tasks.Tasks } {
+) needs { std.sys.Net, std.tasks.Tasks, PtyShim } {
     defer std.sys.Net.close_quiet(move local_fd)
     let nb_ok = try {
         std.sys.Net.set_nonblocking(local_fd, false)?
@@ -391,7 +395,8 @@ priv fn handle_local_port_client(
                 }
             }
             done.store(true, std.sync.Ordering.Release)
-            let _ = try_shutdown_write(local_fd)
+            // Both directions: a client that keeps its end open must not hold a dead stream.
+            let _ = PtyShim.shutdown_both(local_fd.borrow().raw_fd())
         }
 
         // Local TCP socket -> encrypted FT_PORT_DATA -> upstream daemon
@@ -454,7 +459,7 @@ pub fn run_port_tunnel_core(
     stop_flag: Atomic<bool>,
     ready: std.sync.WaitFlag,
     bound_port_out: Atomic<u64>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let local_sa = parse_listen_addr(cfg.local_addr, cfg.allow_public)?
     let _ = parse_remote_addr(cfg.remote_addr)?
 
@@ -472,8 +477,40 @@ pub fn run_port_tunnel_core(
 
     let bound_port = try { std.sys.Net.local_port(listener)? } catch { e => fail io_err(e) }
     bound_port_out.store(bound_port.to_u64(), std.sync.Ordering.Release)
-    try { std.sys.Net.set_nonblocking(listener, true)? } catch { e => fail io_err(e) }
+    ready.notify_all()
+    let upstream_tx = Mutex.new(up_tx)
+    defer { let _ = Mutex.into_inner(move upstream_tx) }
+    forward_port_listener(
+        listener,
+        upstream_fd,
+        upstream_tx,
+        move up_rbuf,
+        up_rx,
+        PortForwardPlan { remote_addr: cfg.remote_addr.clone(), workers: PORT_TUNNEL_WORKERS },
+        stop_flag,
+    )?
+}
 
+pub struct PortForwardPlan {
+    pub remote_addr: str,
+    /// Connections carried at the same time; more wait for a free worker.
+    pub workers: u64,
+    /// Give the upstream up after this much silence (`0` = never).
+    pub silence_ms: u64 = 0,
+}
+
+/// Forwards every connection accepted on `listener` as a stream over an authenticated upstream
+/// connection. Works in both roles: `bssh port` runs it as the client, a relay hub as the daemon.
+pub fn forward_port_listener(
+    listener: std.os.Fd,
+    upstream_fd: std.os.Fd,
+    upstream_tx: view Mutex<CipherState>,
+    move up_rbuf: std.bytes.Bytes,
+    up_rx: CipherState,
+    plan: PortForwardPlan,
+    stop_flag: Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    try { std.sys.Net.set_nonblocking(listener, true)? } catch { e => fail io_err(e) }
     let poller = try { std.sys.Poll.open()? } catch { e => fail io_err(e) }
     defer { let _ = tunnel_close_poller(mut poller) }
     try {
@@ -481,10 +518,7 @@ pub fn run_port_tunnel_core(
     } catch {
         e => fail io_err(e)
     }
-    ready.notify_all()
 
-    let upstream_tx = Mutex.new(up_tx)
-    defer { let _ = Mutex.into_inner(move upstream_tx) }
     let up_rbuf_box = Mutex.new(move up_rbuf)
     defer { let _ = Mutex.into_inner(move up_rbuf_box) }
     let slots = Mutex.new(Vec.new<StreamSlot>())
@@ -505,10 +539,24 @@ pub fn run_port_tunnel_core(
             let rx = up_rx
             while true {
                 let fr_res: Result<Frame, BsshError> = try {
-                    read_encrypted_frame(upstream_fd, mut rbuf, mut rx)?
+                    if plan.silence_ms == 0 {
+                        read_encrypted_frame(upstream_fd, mut rbuf, mut rx)?
+                    } else {
+                        let .Some(f) = read_encrypted_frame_within(upstream_fd, mut rbuf, mut rx, plan.silence_ms)? else {
+                            fail BsshError.Io { msg: "link silent" }
+                        }
+                        move f
+                    }
                 }
                 let .Ok(frame) = fr_res else {
                     break
+                }
+                if frame.frame_type == FT_CLOSE {
+                    break
+                }
+                if frame.frame_type == FT_PING {
+                    let _ = send_best_effort(upstream_fd, upstream_tx, FT_PONG, 0u16, frame.stream_id, frame.payload)
+                    continue
                 }
                 dispatch_demux_frame(slots, move frame)
             }
@@ -516,13 +564,13 @@ pub fn run_port_tunnel_core(
             close_all_demux_streams(slots)
         }
 
-        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(PORT_TUNNEL_WORKERS)
-        for _ in 0..PORT_TUNNEL_WORKERS {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(plan.workers)
+        for _ in 0..plan.workers {
             let t = fork {
                 while true {
                     let got: Result<std.os.Fd, std.sync.ChannelClosed> = try { local_ch.recv()? }
                     let .Ok(lfd) = got else { break }
-                    handle_local_port_client(move lfd, upstream_fd, upstream_tx, slots, next_stream_id, cfg.remote_addr)
+                    handle_local_port_client(move lfd, upstream_fd, upstream_tx, slots, next_stream_id, plan.remote_addr)
                 }
             }
             workers.push(move t)
@@ -568,7 +616,7 @@ pub fn run_port_tunnel_signaled(
     stop_flag: Atomic<bool>,
     ready: std.sync.WaitFlag,
     bound_port_out: Atomic<u64>,
-) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
     check_killswitch()?
     run_port_tunnel_core(cfg, stop_flag, ready, bound_port_out)?
 }

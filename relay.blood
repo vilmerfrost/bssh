@@ -1,0 +1,531 @@
+namespace bssh
+
+// --- Reverse Relay: Reach a Machine That Cannot Accept Connections (`bssh agent-connect`) ---
+//
+// A machine behind NAT dials OUT to a hub and registers under an alias. The hub then sends its
+// own connections back through that link as byte streams, using the frames of `bssh port`. Each
+// stream carries a complete bssh connection, so exec, shells, jobs, sync and the web UI work
+// unchanged, and the hub still proves its key to the machine end to end.
+//
+//   phone/CLI -> hub -> [loopback port] -> relay link -> embedded daemon on the machine
+//
+// The machine opens no port to the network. Its embedded daemon listens on loopback and
+// authorizes one key: the hub's.
+
+/// Address prefix of a relayed host: `relay+<alias>`.
+pub const RELAY_ADDR_PREFIX: str = "relay+"
+/// Relay links one hub accepts; each uses one connection worker.
+pub const RELAY_MAX_LINKS: u64 = DAEMON_CONN_WORKERS / 2
+/// Connections one relayed host carries at the same time.
+const RELAY_STREAMS: u64 = 16
+const RELAY_PING_MS: u64 = 10_000
+/// A link without any frame for this long is dead.
+const RELAY_SILENCE_MS: u64 = 35_000
+
+@derive(std.Json)
+pub struct RelayRegisterReq {
+    pub name: str,
+    /// Host key of the machine's embedded daemon (`ssh-ed25519 ...`); the hub pins it.
+    pub host_key: str,
+}
+
+@derive(std.Json)
+pub struct RelayRegisterResp {
+    pub ok: bool,
+    pub err_msg: str,
+    /// Client key the hub will use; the only key the machine authorizes.
+    pub hub_key: str = "",
+}
+
+/// `<config_dir>/relays/<alias>.json` (0600) while a link is up.
+@derive(std.Json)
+priv struct RelayStateJson {
+    pub alias: str,
+    pub port: u16,
+}
+
+pub fn relay_dir(config_dir: str) -> str {
+    std.path.join(config_dir, "relays")
+}
+
+priv fn relay_state_path(dir: str, alias: str) -> str {
+    std.path.join(dir, "${alias}.json")
+}
+
+/// The alias in `relay+<alias>`; `.None` for every other address.
+pub fn parse_relay_addr(addr: str) -> Option<str> fails { BsshError } {
+    if !addr.starts_with(RELAY_ADDR_PREFIX) {
+        return .None
+    }
+    let alias = addr[RELAY_ADDR_PREFIX.len()..addr.len()].clone()
+    validate_relay_alias(alias)?
+    .Some(alias)
+}
+
+pub fn validate_relay_alias(alias: str) fails { BsshError } {
+    let shape: Result<(), BsshError> = try { validate_lane_name(alias)? }
+    if shape is .Err(_) || alias != alias.trim() || alias == "local" || alias == "localhost" {
+        fail BsshError.Config { msg: "invalid relay name '$alias' (1..48 letters, digits, - or _; not local)" }
+    }
+}
+
+priv fn read_relay_port(dir: str, alias: str) -> Option<u16> needs { std.sys.Fs } {
+    try {
+        .Some(std.json.decode<RelayStateJson>(std.sys.Fs.read_text(relay_state_path(dir, alias))?)?.port)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => .None,
+    }
+}
+
+/// Aliases of the machines connected to this hub right now.
+pub fn list_relayed_hosts(config_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(relay_dir(config_dir))? } catch { std.sys.IoError { .. } => Vec.new() }
+    for e in entries {
+        if e.name.ends_with(".json") {
+            let alias = e.name[0..(e.name.len() - 5)].clone()
+            let valid: Result<(), BsshError> = try { validate_relay_alias(alias)? }
+            if valid is .Ok(_) {
+                out.push(alias)
+            }
+        }
+    }
+    out
+}
+
+/// Loopback address that currently leads to `alias`.
+pub fn relay_loopback_addr(dir: str, alias: str) -> str needs { std.sys.Fs } fails { BsshError } {
+    let .Some(port) = read_relay_port(dir, alias) else {
+        fail BsshError.Io { msg: "relayed host '$alias' is not connected to this hub" }
+    }
+    "127.0.0.1:$port"
+}
+
+/// Forgets links of an earlier hub process on the same config directory.
+pub fn clear_relay_state(config_dir: str) needs { std.sys.Fs } {
+    for alias in list_relayed_hosts(config_dir) {
+        let _ = try_remove_file(relay_state_path(relay_dir(config_dir), alias))
+    }
+}
+
+// --- Hub Side ---
+
+/// Checks a registration and pins the machine's key. Returns the hub's client key line.
+priv fn accept_relay_registration(req: RelayRegisterReq, policy: DaemonPolicy) -> str needs { std.sys.Fs } fails { BsshError } {
+    if !policy.accept_relays {
+        fail BsshError.Config { msg: "this daemon does not accept relays (start it with `bssh hub` or --accept-relays)" }
+    }
+    validate_relay_alias(req.name)?
+    let config_dir = hub_config_dir(policy)
+    for h in load_fleet_config_with_home(config_dir, policy.home_dir).hosts {
+        if h.name == req.name && !h.addr.starts_with(RELAY_ADDR_PREFIX) {
+            fail BsshError.Config { msg: "'${req.name}' is already a configured host on the hub; choose another --name" }
+        }
+    }
+    let live = list_relayed_hosts(config_dir)
+    if !live.contains(req.name) && live.len() >= RELAY_MAX_LINKS {
+        fail BsshError.Config { msg: "the hub already carries $RELAY_MAX_LINKS relayed hosts" }
+    }
+    let .Some(key) = parse_openssh_pubkey_line(req.host_key)? else {
+        fail BsshError.Config { msg: "relay registration without an ed25519 host key" }
+    }
+    let pin_name = "${RELAY_ADDR_PREFIX}${req.name}"
+    let pin: Result<(), BsshError> = try { pin_known_host(hub_trust(policy).known_hosts_path, pin_name, key.pubkey, false)? }
+    if pin is .Err(BsshError.HostKey { .. }) {
+        fail BsshError.HostKey { msg: "the name '${req.name}' belongs to another machine; run `bssh known-hosts remove $pin_name` on the hub if it was replaced" }
+    }
+    if pin is .Err(e) {
+        fail e
+    }
+    encode_openssh_pubkey_line(load_ed25519_keypair(hub_default_key_path(policy))?.pubkey, "bssh-hub").trim()
+}
+
+priv fn open_relay_listener() -> std.os.Fd needs { std.sys.Net } fails { BsshError } {
+    try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { reuse_addr: true, backlog: 64 })?
+    } catch {
+        e => fail io_err(e)
+    }
+}
+
+/// Takes over a connection whose peer sent `FT_RELAY_REGISTER_REQ` until the link ends.
+pub fn serve_relay_link(
+    fd: std.os.Fd,
+    tx_lock: view Mutex<CipherState>,
+    move rbuf: std.bytes.Bytes,
+    rx: CipherState,
+    frame: Frame,
+    policy: DaemonPolicy,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks, PtyShim } {
+    let reg: Result<(str, str), BsshError> = try {
+        let req = try { std.json.decode<RelayRegisterReq>(std.text.from_utf8_lossy(frame.payload))? } catch {
+            std.json.Bad { .. } => fail BsshError.Proto { msg: "invalid relay registration" },
+        }
+        (req.name.clone(), accept_relay_registration(req, policy)?)
+    }
+    let (alias, hub_key) = match reg {
+        .Ok(r) => r,
+        .Err(e) => {
+            let _ = send_best_effort(fd, tx_lock, FT_RELAY_REGISTER_RESP, 0u16, frame.stream_id, std.json.encode(RelayRegisterResp { ok: false, err_msg: error_text(e) }))
+            return
+        }
+    }
+    let dir = relay_dir(hub_config_dir(policy))
+    let state_path = relay_state_path(dir, alias)
+    let res: Result<(), BsshError> = try {
+        let listener = open_relay_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = try { std.sys.Net.local_port(listener)? } catch { e => fail io_err(e) }
+        try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io_err(e) }
+        write_file_atomic_mode(state_path, std.json.encode(RelayStateJson { alias: alias.clone(), port }), 0o600u32)?
+        // A reconnect may already have replaced this link; then its state file must stay.
+        defer {
+            if read_relay_port(dir, alias) is .Some(now) && now == port {
+                let _ = try_remove_file(state_path)
+            }
+        }
+        let hello = std.json.encode(RelayRegisterResp { ok: true, err_msg: "", hub_key })
+        if send_best_effort(fd, tx_lock, FT_RELAY_REGISTER_RESP, 0u16, frame.stream_id, hello) {
+            let never = Atomic.new(false)
+            forward_port_listener(listener, fd, tx_lock, move rbuf, rx, PortForwardPlan { remote_addr: "relay", workers: RELAY_STREAMS, silence_ms: RELAY_SILENCE_MS }, never)?
+        }
+    }
+    if res is .Err(e) {
+        let _ = send_best_effort(fd, tx_lock, FT_ERROR, 0u16, 0u32, error_text(e))
+    }
+}
+
+// --- Machine Side ---
+
+pub struct RelayAgentOptions {
+    pub hub_addr: str,
+    pub name: str,
+    pub key_path: str,
+    pub config_dir: str,
+    pub max_jobs: u32 = 4u32,
+    pub allow_sudo: bool = false,
+    pub as_json: bool = false,
+}
+
+@derive(std.Json)
+priv struct RelayEventJson {
+    pub ok: bool,
+    pub event: str,
+    pub name: str,
+    pub hub: str,
+    pub error: str,
+}
+
+priv struct RelayWork {
+    stream_id: u32,
+    rx_ch: std.sync.Channel<Vec<u8>>,
+}
+
+/// Registers on a fresh hub connection and returns the hub's client key.
+priv fn ClientConn.register_relay(mut c: ClientConn, name: str, host_key: [u8; 32]) -> [u8; 32] needs { std.sys.Net, PtyShim } fails { BsshError } {
+    if (c.caps & CAP_RELAY) == 0u32 {
+        fail BsshError.Config { msg: "the hub's bssh is too old for relays; upgrade it first" }
+    }
+    let sid = c.next_stream
+    c.next_stream = c.next_stream + 1u32
+    let req = RelayRegisterReq { name: name.clone(), host_key: encode_openssh_pubkey_line(host_key, "").trim() }
+    write_encrypted_frame(c.fd, mut c.tx, FT_RELAY_REGISTER_REQ, 0u16, sid, std.json.encode(req))?
+    let .Some(f) = read_encrypted_frame_within(c.fd, mut c.rbuf, mut c.rx, RELAY_SILENCE_MS)? else {
+        fail BsshError.Io { msg: "the hub did not answer the registration" }
+    }
+    let resp = try { std.json.decode<RelayRegisterResp>(std.text.from_utf8_lossy(f.payload))? } catch {
+        std.json.Bad { .. } => fail BsshError.Proto { msg: "invalid registration reply" },
+    }
+    if !resp.ok {
+        fail BsshError.Config { msg: "hub refused: ${resp.err_msg}" }
+    }
+    let .Some(key) = parse_openssh_pubkey_line(resp.hub_key)? else {
+        fail BsshError.Proto { msg: "the hub sent no client key" }
+    }
+    key.pubkey
+}
+
+/// Serves one link: every stream the hub opens is bridged to `daemon_addr`, whatever address the
+/// hub names, so the link never becomes a way into the machine's network. Ends with the link or
+/// when `stop` becomes true.
+pub fn run_relay_streams(
+    move conn: ClientConn,
+    daemon_addr: str,
+    stop: Atomic<bool>,
+) needs { std.sys.Net, std.tasks.Tasks, PtyShim } {
+    let ClientConn { fd, rbuf, tx, rx, .. } = move conn
+    defer std.sys.Net.close_quiet(move fd)
+    let tx_lock = Mutex.new(tx)
+    defer { let _ = Mutex.into_inner(move tx_lock) }
+    let slots = Mutex.new(Vec.new<DaemonPortSlot>())
+    defer {
+        for slot in move Mutex.into_inner(move slots) {
+            let DaemonPortSlot { stream_id: _, sink } = move slot
+            std.sync.Sink.release(move sink)
+        }
+    }
+    let work_ch = std.sync.Channel.new<RelayWork>(0)
+    let activity = Atomic.new(0u64)
+    let done = Atomic.new(false)
+    scope {
+        let pinger = fork {
+            let waited: u64 = 0
+            while !done.load(std.sync.Ordering.Acquire) {
+                let _ = pause_ms(250)
+                if stop.load(std.sync.Ordering.Acquire) {
+                    // The hub closes its side in turn, which ends the reader below.
+                    let _ = send_best_effort(fd, tx_lock, FT_CLOSE, 0u16, 0u32, "")
+                    let _ = try_shutdown_write(fd)
+                    break
+                }
+                waited = waited + 250
+                if waited >= RELAY_PING_MS {
+                    waited = 0
+                    if !send_best_effort(fd, tx_lock, FT_PING, 0u16, 0u32, "") {
+                        break
+                    }
+                }
+            }
+        }
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(RELAY_STREAMS)
+        for _ in 0..RELAY_STREAMS {
+            let t = fork {
+                while true {
+                    let got: Result<RelayWork, std.sync.ChannelClosed> = try { work_ch.recv()? }
+                    let .Ok(w) = got else { break }
+                    let RelayWork { stream_id, rx_ch } = move w
+                    daemon_run_port_bridge(fd, tx_lock, slots, stream_id, daemon_addr, move rx_ch, activity)
+                }
+            }
+            workers.push(move t)
+        }
+        while true {
+            let got: Result<Option<Frame>, BsshError> = try { read_encrypted_frame_within(fd, mut rbuf, mut rx, RELAY_SILENCE_MS)? }
+            let .Ok(.Some(f)) = got else { break }
+            if f.frame_type == FT_PORT_OPEN_REQ {
+                let ch = std.sync.Channel.new<Vec<u8>>(0)
+                let sink = ch.sink()
+                slots.with { mut v => v.push(DaemonPortSlot { stream_id: f.stream_id, sink: move sink }) }
+                match work_ch.try_send(RelayWork { stream_id: f.stream_id, rx_ch: move ch }) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => drop_relay_work(move item),
+                }
+            } else if f.frame_type == FT_PORT_DATA {
+                daemon_port_dispatch(slots, f.stream_id, move f.payload)
+            } else if f.frame_type == FT_PORT_CLOSE {
+                daemon_port_close_slot(slots, f.stream_id)
+            } else if f.frame_type == FT_CLOSE || f.frame_type == FT_ERROR {
+                break
+            }
+        }
+        done.store(true, std.sync.Ordering.Release)
+        let _ = try_shutdown_write(fd)
+        daemon_port_close_all(slots)
+        std.sync.Channel.close(work_ch)
+        for w in move workers {
+            std.tasks.Task.join_ok(move w)
+        }
+        std.tasks.Task.join_ok(move pinger)
+    }
+    std.sync.Channel.close_drain(move work_ch) { move item => drop_relay_work(move item) }
+}
+
+priv fn drop_relay_work(move w: RelayWork) {
+    let RelayWork { stream_id: _, rx_ch } = move w
+    std.sync.Channel.release(move rx_ch)
+}
+
+/// Replaces a host name in `host:port` by its address.
+pub fn resolve_host_port(spec: str) -> str needs { PtyShim } fails { BsshError } {
+    if (try { std.sys.SocketAddr.parse(spec)? }) is .Ok(_) {
+        return spec.clone()
+    }
+    let cut: Result<u64, std.NotFound> = try { spec.find(":")? }
+    let .Ok(at) = cut else {
+        fail BsshError.Config { msg: "invalid address '$spec' (expected HOST:PORT)" }
+    }
+    let host = spec[0..at].clone()
+    let port = spec[(at + 1)..spec.len()].clone()
+    let buf: Vec<u8> = Vec.with_capacity(1025)
+    for _ in 0..1025 {
+        buf.push(0u8)
+    }
+    let n: i32 = provide { std.mem.Arena } {
+        try { PtyShim.resolve_host(std.ffi.CStr.from_str(host)?, mut buf, 1025u32) } catch { std.Malformed { .. } => -1i32 }
+    }
+    if n <= 0i32 {
+        fail BsshError.Config { msg: "cannot resolve host '$host'" }
+    }
+    let ip = std.text.from_utf8_lossy(buf[0..n.to_u64()])
+    let addr = if ip.contains(":") { "[$ip]:$port" } else { "$ip:$port" }
+    let _ = parse_remote_addr(addr)?
+    addr
+}
+
+priv fn report_relay(opts: RelayAgentOptions, ok: bool, event: str, error: str) needs { std.sys.Stdio } {
+    if opts.as_json {
+        let line = "${std.json.encode(RelayEventJson { ok, event: event.clone(), name: opts.name.clone(), hub: opts.hub_addr.clone(), error: error.clone() })}\n"
+        // A closed stdout must not end the relay.
+        try { std.sys.Stdio.write_out(line)? } catch {
+            e => std.sys.Stdio.eprintln("bssh relay: cannot write to stdout: ${error_text(io_err(e))}"),
+        }
+    } else if ok {
+        std.sys.Stdio.eprintln("bssh relay: '${opts.name}' is $event through ${opts.hub_addr}")
+    } else {
+        std.sys.Stdio.eprintln("bssh relay: $error; reconnecting")
+    }
+}
+
+/// Dials and registers until it works; only errors that retrying cannot fix are returned.
+priv fn connect_relay(
+    opts: RelayAgentOptions,
+    host_key: [u8; 32],
+    trust: HostTrust,
+    first: bool,
+) -> (ClientConn, [u8; 32]) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let kp = load_ed25519_keypair(opts.key_path)?
+    let backoff: u64 = 500
+    let last = ""
+    while true {
+        let conn_res: Result<ClientConn, BsshError> = try { dial_host(resolve_host_port(opts.hub_addr)?, kp, trust)? }
+        let failure = match move conn_res {
+            .Ok(conn) => {
+                let reg: Result<[u8; 32], BsshError> = try { conn.register_relay(opts.name, host_key)? }
+                if reg is .Ok(k) {
+                    return (move conn, k)
+                }
+                ClientConn.close(move conn)
+                match reg {
+                    .Err(e) => e,
+                    .Ok(_) => BsshError.Proto { msg: "unreachable" },
+                }
+            }
+            .Err(e) => e,
+        }
+        // Names fail to resolve while a laptop wakes up, so that is retried after the first time.
+        let fatal = first || failure is .HostKey { .. } || failure is .Auth { .. } || (failure is .Config { .. } && !error_text(failure).starts_with("cannot resolve"))
+        if fatal {
+            fail failure
+        }
+        let why = error_text(failure)
+        if why != last {
+            report_relay(opts, false, "error", why)
+            last = why
+        }
+        let _ = pause_ms(backoff)
+        backoff = std.num.min(backoff * 2, 15_000u64)
+    }
+    fail BsshError.Io { msg: "relay stopped" }
+}
+
+/// Runs until interrupted. The embedded daemon outlives single links, so shells and jobs survive
+/// a network change.
+pub fn run_agent_connect(
+    opts: RelayAgentOptions,
+) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    enter_fenced()?.check_host(opts.hub_addr, "", "")?
+    validate_relay_alias(opts.name)?
+    let trust = HostTrust.from_env(opts.config_dir)
+    let host_key = load_or_create_host_key(resolve_bssh_paths_for(opts.config_dir).config_dir)?
+    let (conn, hub_key) = connect_relay(opts, host_key.pubkey, trust, true)?
+    let opened: Result<std.os.Fd, BsshError> = try { open_relay_listener()? }
+    let listener = match move opened {
+        .Ok(l) => move l,
+        .Err(e) => {
+            ClientConn.close(move conn)
+            fail e
+        }
+    }
+    let port = (try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => 0u16 })
+    let policy = DaemonPolicy {
+        host_name: opts.name.clone(),
+        max_jobs: opts.max_jobs,
+        allow_sudo: opts.allow_sudo,
+        config_dir: opts.config_dir.clone(),
+        home_dir: std.sys.Env.var("HOME") ?? "",
+        started_ns: std.perf.now_ns(),
+        host_key: .Some(host_key),
+        strict_host_key: trust.strict,
+    }
+    let keys: Vec<AuthorizedKey> = [AuthorizedKey { pubkey: hub_key, comment: "relay-hub" }]
+    let stop = Atomic.new(false)
+    let count = Atomic.new(0u64)
+    let handoff = std.sync.Channel.new<std.os.Fd>(1)
+    match handoff.try_send(move listener) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+    }
+    let end: Result<(), BsshError> = scope {
+        let daemon = fork {
+            let res: Result<(), BsshError> = try {
+                let got: Result<std.os.Fd, std.sync.ChannelClosed> = try { handoff.recv()? }
+                if move got is .Ok(l) {
+                    serve_daemon_full(move l, Option<std.os.Fd>.None, "", keys, 0, policy, stop, count)?
+                }
+            }
+            res
+        }
+        let r: Result<(), BsshError> = try {
+            report_relay(opts, true, "connected", "")
+            run_relay_streams(move conn, "127.0.0.1:$port", stop)
+            while true {
+                report_relay(opts, false, "disconnected", "link lost")
+                let (next, key) = connect_relay(opts, host_key.pubkey, trust, false)?
+                if !std.crypto.ed_key_equal(key, hub_key) {
+                    ClientConn.close(move next)
+                    fail BsshError.HostKey { msg: "the hub changed its client key; restart agent-connect to accept it" }
+                }
+                report_relay(opts, true, "connected", "")
+                run_relay_streams(move next, "127.0.0.1:$port", stop)
+            }
+        }
+        stop.store(true, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join_ok(move daemon)
+        r
+    }
+    std.sync.Channel.close_drain(move handoff) { move l => std.sys.Net.close_quiet(move l) }
+    if end is .Err(e) {
+        fail e
+    }
+}
+
+priv fn cmd_agent_connect(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let opts = RelayAgentOptions { hub_addr: "", name: "", key_path: "", config_dir: "" }
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--relay" {
+            opts.hub_addr = need_val(args, mut i, "--relay")?
+        } else if a == "--name" {
+            opts.name = need_val(args, mut i, "--name")?
+        } else if a == "--key" {
+            opts.key_path = need_val(args, mut i, "--key")?
+        } else if a == "--config-dir" {
+            opts.config_dir = need_val(args, mut i, "--config-dir")?
+        } else if a == "--max-jobs" {
+            opts.max_jobs = std.num.min(std.num.max(parse_u64_flag(need_val(args, mut i, "--max-jobs")?, "--max-jobs")?, 1u64), 1024u64).to_u32()
+        } else if a == "--allow-sudo" {
+            opts.allow_sudo = true
+        } else if a == "--json" {
+            opts.as_json = true
+        } else {
+            fail BsshError.Config { msg: "unknown agent-connect argument: $a" }
+        }
+        i = i + 1
+    }
+    if opts.hub_addr.is_empty() || opts.name.is_empty() {
+        fail BsshError.Config { msg: "usage: bssh agent-connect --relay HUB:PORT --name ALIAS [--key PATH] [--max-jobs N] [--allow-sudo] [--json]" }
+    }
+    let paths = resolve_bssh_paths_for(opts.config_dir)
+    opts.config_dir = paths.config_dir.clone()
+    if opts.key_path.is_empty() {
+        let _ = bootstrap_config_dir(paths, false)?
+        opts.key_path = paths.key_path
+    }
+    let res: Result<(), BsshError> = try { run_agent_connect(opts)? }
+    match res {
+        .Ok(_) => 0u8,
+        .Err(BsshError.Bypassed { reason }) => report_bypassed(reason, opts.as_json)?,
+        .Err(e) => fail e,
+    }
+}

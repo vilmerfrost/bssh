@@ -1,0 +1,367 @@
+namespace bssh
+
+// --- ECDSA P-256 Verification (WebAuthn `ES256`) ---
+//
+// The standard library has no P-256, and passkeys on phones use nothing else. Only verification
+// lives here: every input is public, so the code may branch on values. Numbers are eight 32-bit
+// limbs, least significant first, in Montgomery form with R = 2^256.
+
+const LIMB_MASK: u64 = 0xFFFF_FFFFu64
+
+/// A modulus with the constants Montgomery multiplication needs.
+pub struct Modulus {
+    m: [u64; 8],
+    /// -m^-1 mod 2^32
+    n0: u64,
+    /// R^2 mod m
+    rr: [u64; 8],
+    /// R mod m, which is 1 in Montgomery form
+    one: [u64; 8],
+}
+
+/// Jacobian point in Montgomery form; `z` = 0 is the point at infinity.
+pub struct P256Point {
+    x: [u64; 8],
+    y: [u64; 8],
+    z: [u64; 8],
+}
+
+pub struct P256Curve {
+    p: Modulus,
+    n: Modulus,
+    b: [u64; 8],
+    g: P256Point,
+}
+
+const P256_P: str = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
+const P256_N: str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+const P256_B: str = "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"
+const P256_GX: str = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+const P256_GY: str = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+
+pub fn limbs_from_be(b: [u8; 32]) -> [u64; 8] {
+    let out: [u64; 8] = [0u64; 8]
+    for i in 0..32 {
+        let limb = 7 - i / 4
+        out[limb] = (out[limb] << 8u64) | b[i].to_u64()
+    }
+    out
+}
+
+priv fn limbs_from_hex(h: str) -> [u64; 8] {
+    let b: [u8; 32] = [0u8; 32]
+    for i in 0..64 {
+        let c = h.byte(i)
+        let v = if c >= 97u8 { c - 87u8 } else { c - 48u8 }
+        b[i / 2] = (b[i / 2] << 4u8) | v
+    }
+    limbs_from_be(b)
+}
+
+priv fn limbs_is_zero(a: [u64; 8]) -> bool {
+    for i in 0..8 {
+        if a[i] != 0u64 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn limbs_eq(a: [u64; 8], b: [u64; 8]) -> bool {
+    for i in 0..8 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn limbs_less(a: [u64; 8], b: [u64; 8]) -> bool {
+    for k in 0..8 {
+        let i = 7 - k
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    false
+}
+
+/// `a - b mod 2^256`
+pub fn limbs_sub(a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
+    let out: [u64; 8] = [0u64; 8]
+    let borrow = 0u64
+    for i in 0..8 {
+        let s = a[i] + 0x1_0000_0000u64 - b[i] - borrow
+        out[i] = s & LIMB_MASK
+        borrow = if s > LIMB_MASK { 0u64 } else { 1u64 }
+    }
+    out
+}
+
+pub fn Modulus.add(md: Modulus, a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
+    let out: [u64; 8] = [0u64; 8]
+    let carry = 0u64
+    for i in 0..8 {
+        let s = a[i] + b[i] + carry
+        out[i] = s & LIMB_MASK
+        carry = s >> 32u64
+    }
+    if carry != 0u64 || !limbs_less(out, md.m) { limbs_sub(out, md.m) } else { out }
+}
+
+priv fn Modulus.sub(md: Modulus, a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
+    if limbs_less(a, b) {
+        // a - b + m, computed as m - (b - a)
+        limbs_sub(md.m, limbs_sub(b, a))
+    } else {
+        limbs_sub(a, b)
+    }
+}
+
+/// Montgomery product `a * b / R mod m`.
+pub fn Modulus.mul(md: Modulus, a: [u64; 8], b: [u64; 8]) -> [u64; 8] {
+    let t: [u64; 10] = [0u64; 10]
+    for i in 0..8 {
+        let c = 0u64
+        for j in 0..8 {
+            let s = t[j] + a[j] * b[i] + c
+            t[j] = s & LIMB_MASK
+            c = s >> 32u64
+        }
+        let hi = t[8] + c
+        t[8] = hi & LIMB_MASK
+        t[9] = hi >> 32u64
+        let q = (t[0] * md.n0) & LIMB_MASK
+        c = (t[0] + q * md.m[0]) >> 32u64
+        for j in 1..8 {
+            let s = t[j] + q * md.m[j] + c
+            t[j - 1] = s & LIMB_MASK
+            c = s >> 32u64
+        }
+        let top = t[8] + c
+        t[7] = top & LIMB_MASK
+        t[8] = t[9] + (top >> 32u64)
+    }
+    let out: [u64; 8] = [0u64; 8]
+    for i in 0..8 {
+        out[i] = t[i]
+    }
+    if t[8] != 0u64 || !limbs_less(out, md.m) { limbs_sub(out, md.m) } else { out }
+}
+
+priv fn Modulus.new(hex: str) -> Modulus {
+    let m = limbs_from_hex(hex)
+    // Newton iteration for m^-1 mod 2^32.
+    let inv = 1u64
+    for _ in 0..5 {
+        let e = (0x1_0000_0002u64 - ((m[0] * inv) & LIMB_MASK)) & LIMB_MASK
+        inv = (inv * e) & LIMB_MASK
+    }
+    let zero: [u64; 8] = [0u64; 8]
+    let md = Modulus { m, n0: (0x1_0000_0000u64 - inv) & LIMB_MASK, rr: zero, one: zero }
+    let r = zero
+    r[0] = 1u64
+    for i in 0..512 {
+        if i == 256 {
+            md.one = r
+        }
+        r = md.add(r, r)
+    }
+    md.rr = r
+    md
+}
+
+pub fn Modulus.enter(md: Modulus, a: [u64; 8]) -> [u64; 8] {
+    md.mul(a, md.rr)
+}
+
+pub fn Modulus.leave(md: Modulus, a: [u64; 8]) -> [u64; 8] {
+    let one: [u64; 8] = [0u64; 8]
+    one[0] = 1u64
+    md.mul(a, one)
+}
+
+/// Inverse by Fermat's little theorem (`m` is prime).
+pub fn Modulus.invert(md: Modulus, a: [u64; 8]) -> [u64; 8] {
+    let two: [u64; 8] = [0u64; 8]
+    two[0] = 2u64
+    let e = limbs_sub(md.m, two)
+    let out = md.one
+    for k in 0..256 {
+        let bit = 255 - k
+        out = md.mul(out, out)
+        if (e[bit / 32] >> (bit % 32)) & 1u64 == 1u64 {
+            out = md.mul(out, a)
+        }
+    }
+    out
+}
+
+pub fn P256Curve.new() -> P256Curve {
+    let p = Modulus.new(P256_P)
+    let g = P256Point { x: p.enter(limbs_from_hex(P256_GX)), y: p.enter(limbs_from_hex(P256_GY)), z: p.one }
+    let b = p.enter(limbs_from_hex(P256_B))
+    P256Curve { p, n: Modulus.new(P256_N), b, g }
+}
+
+priv fn P256Curve.double(c: P256Curve, a: P256Point) -> P256Point {
+    let f = c.p
+    if limbs_is_zero(a.z) || limbs_is_zero(a.y) {
+        let zero: [u64; 8] = [0u64; 8]
+        return P256Point { x: f.one, y: f.one, z: zero }
+    }
+    // dbl-2001-b for a = -3
+    let delta = f.mul(a.z, a.z)
+    let gamma = f.mul(a.y, a.y)
+    let beta = f.mul(a.x, gamma)
+    let t = f.mul(f.sub(a.x, delta), f.add(a.x, delta))
+    let alpha = f.add(f.add(t, t), t)
+    let beta2 = f.add(beta, beta)
+    let beta4 = f.add(beta2, beta2)
+    let x = f.sub(f.mul(alpha, alpha), f.add(beta4, beta4))
+    let yz = f.mul(a.y, a.z)
+    let g2 = f.mul(gamma, gamma)
+    let g4 = f.add(f.add(g2, g2), f.add(g2, g2))
+    P256Point { x, y: f.sub(f.mul(alpha, f.sub(beta4, x)), f.add(g4, g4)), z: f.add(yz, yz) }
+}
+
+priv fn P256Curve.add(c: P256Curve, a: P256Point, b: P256Point) -> P256Point {
+    let f = c.p
+    if limbs_is_zero(a.z) {
+        return b
+    }
+    if limbs_is_zero(b.z) {
+        return a
+    }
+    let za2 = f.mul(a.z, a.z)
+    let zb2 = f.mul(b.z, b.z)
+    let u1 = f.mul(a.x, zb2)
+    let u2 = f.mul(b.x, za2)
+    let s1 = f.mul(a.y, f.mul(b.z, zb2))
+    let s2 = f.mul(b.y, f.mul(a.z, za2))
+    if limbs_eq(u1, u2) {
+        if limbs_eq(s1, s2) {
+            return c.double(a)
+        }
+        let zero: [u64; 8] = [0u64; 8]
+        return P256Point { x: f.one, y: f.one, z: zero }
+    }
+    let h = f.sub(u2, u1)
+    let r = f.sub(s2, s1)
+    let h2 = f.mul(h, h)
+    let h3 = f.mul(h, h2)
+    let v = f.mul(u1, h2)
+    let x = f.sub(f.sub(f.mul(r, r), h3), f.add(v, v))
+    P256Point { x, y: f.sub(f.mul(r, f.sub(v, x)), f.mul(s1, h3)), z: f.mul(h, f.mul(a.z, b.z)) }
+}
+
+/// `u1 * G + u2 * q`
+pub fn P256Curve.combine(c: P256Curve, u1: [u64; 8], u2: [u64; 8], q: P256Point) -> P256Point {
+    let both = c.add(c.g, q)
+    let zero: [u64; 8] = [0u64; 8]
+    let acc = P256Point { x: c.p.one, y: c.p.one, z: zero }
+    for k in 0..256 {
+        let bit = 255 - k
+        acc = c.double(acc)
+        let b1 = (u1[bit / 32] >> (bit % 32)) & 1u64
+        let b2 = (u2[bit / 32] >> (bit % 32)) & 1u64
+        if b1 == 1u64 && b2 == 1u64 {
+            acc = c.add(acc, both)
+        } else if b1 == 1u64 {
+            acc = c.add(acc, c.g)
+        } else if b2 == 1u64 {
+            acc = c.add(acc, q)
+        }
+    }
+    acc
+}
+
+/// Affine x coordinate reduced mod n; `.None` for the point at infinity.
+pub fn P256Curve.x_mod_n(c: P256Curve, a: P256Point) -> Option<[u64; 8]> {
+    if limbs_is_zero(a.z) {
+        return .None
+    }
+    let zi = c.p.invert(a.z)
+    let x = c.p.leave(c.p.mul(a.x, c.p.mul(zi, zi)))
+    .Some(if limbs_less(x, c.n.m) { x } else { limbs_sub(x, c.n.m) })
+}
+
+priv fn P256Curve.load_point(c: P256Curve, x: [u8; 32], y: [u8; 32]) -> Option<P256Point> {
+    let xl = limbs_from_be(x)
+    let yl = limbs_from_be(y)
+    if !limbs_less(xl, c.p.m) || !limbs_less(yl, c.p.m) {
+        return .None
+    }
+    let f = c.p
+    let xm = f.enter(xl)
+    let ym = f.enter(yl)
+    // y^2 = x^3 - 3x + b
+    let rhs = f.add(f.sub(f.mul(xm, f.mul(xm, xm)), f.add(f.add(xm, xm), xm)), c.b)
+    if !limbs_eq(f.mul(ym, ym), rhs) {
+        return .None
+    }
+    .Some(P256Point { x: xm, y: ym, z: f.one })
+}
+
+/// Whether `(x, y)` is a point on the curve, so it may be stored as a public key.
+pub fn p256_valid_key(x: [u8; 32], y: [u8; 32]) -> bool {
+    P256Curve.new().load_point(x, y) is .Some(_)
+}
+
+/// Verifies the raw signature `(r, s)` over a SHA-256 `digest`.
+pub fn p256_verify(x: [u8; 32], y: [u8; 32], digest: [u8; 32], r: [u8; 32], s: [u8; 32]) -> bool {
+    let c = P256Curve.new()
+    let .Some(q) = c.load_point(x, y) else { return false }
+    let rl = limbs_from_be(r)
+    let sl = limbs_from_be(s)
+    if limbs_is_zero(rl) || limbs_is_zero(sl) || !limbs_less(rl, c.n.m) || !limbs_less(sl, c.n.m) {
+        return false
+    }
+    let z = limbs_from_be(digest)
+    if !limbs_less(z, c.n.m) {
+        z = limbs_sub(z, c.n.m)
+    }
+    // Entering s turns the products below into plain numbers again.
+    let w = c.n.invert(c.n.enter(sl))
+    let got = c.x_mod_n(c.combine(c.n.mul(z, w), c.n.mul(rl, w), q))
+    got is .Some(v) && limbs_eq(v, rl)
+}
+
+priv fn der_integer(der: [u8], mut at: u64) -> Option<[u8; 32]> {
+    if at + 2 > der.len() || der[at] != 0x02u8 {
+        return .None
+    }
+    let n = der[at + 1].to_u64()
+    let start = at + 2
+    if n == 0 || n > 33 || start + n > der.len() || der[start] >= 0x80u8 {
+        return .None
+    }
+    at = start + n
+    if der[start] == 0u8 && n > 1 {
+        // A leading zero is only allowed to keep the number positive.
+        if der[start + 1] < 0x80u8 {
+            return .None
+        }
+        start = start + 1
+        n = n - 1
+    }
+    if n > 32 {
+        return .None
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..n {
+        out[32 - n + i] = der[start + i]
+    }
+    .Some(out)
+}
+
+/// Splits a strict DER `SEQUENCE { INTEGER r, INTEGER s }`.
+pub fn parse_ecdsa_der(der: [u8]) -> Option<([u8; 32], [u8; 32])> {
+    if der.len() < 8 || der[0] != 0x30u8 || der[1].to_u64() != der.len() - 2 {
+        return .None
+    }
+    let at: u64 = 2
+    let .Some(r) = der_integer(der, mut at) else { return .None }
+    let .Some(s) = der_integer(der, mut at) else { return .None }
+    if at != der.len() { .None } else { .Some((r, s)) }
+}

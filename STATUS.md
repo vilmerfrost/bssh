@@ -1,8 +1,9 @@
 # bssh Status
 
 - **Version:** `1.1.0`
-- **Toolchain:** Blood `0.0.25` (pure stdlib + portable POSIX `pty_shim.c` for macOS/Linux `openpty`/`TIOCSWINSZ`/native OS telemetry/APFS `clonefile`/process-group teardown, zero external package dependencies, `3.2 MB` release binary)
-- **v1.1 Slice 1 is complete:** host-key pinning, byte-exact PTY resume, ssh tunnels, `offload`, `cp`/`pull` and `upgrade`. Details are below.
+- **Toolchain:** Blood `0.0.25` (pure stdlib + portable POSIX `pty_shim.c` for macOS/Linux `openpty`/`TIOCSWINSZ`/native OS telemetry/APFS `clonefile`/process-group teardown, zero external package dependencies, `3.8 MB` release binary)
+- **v1.1 Slice 1 is complete:** host-key pinning, byte-exact PTY resume, ssh tunnels, `offload`, `cp`/`pull` and `upgrade`.
+- **v1.1 Slice 2 is complete:** stdin forwarding, `--policy` fence, contained `offload --back`, `mirror`, reverse relay, `pair-phone`, passkeys and the new web app. Details are below.
 - **Status:** **Slice 4 Complete (Slices 0 -> 4 Shipped)** — Full Fleet Mesh Hub (`fleet.toml` declarative hosts + `@groups`, `76 µs` native OS `SYSINFO` telemetry with 0 shell spawns, parallel `@group` fan-out via `PoolTasks`), Agent Job Broker (`bssh pick-host` / `bssh run --group ... --auto-pick`, `max_jobs` concurrency caps, `bssh jobs`/`job-logs`/`cancel` with guaranteed 0-zombie process-group teardown, APFS CoW `--workspace-lane` isolated remote workspaces, daemon-enforced `--sudo` policy guard with default-deny/root-only/1-command/0-secret-echo), Federated Web Hub (`bssh hub`, pooled encrypted upstream tunnels, `/api/fleet`, `/api/hosts/:host/sessions`, `/api/hosts/:host/exec`, `/ws/pty/:host/:session`, `/api/clip`), 1-Click iPhone 15 Machine Switcher with Live Fleet Pulse Strip + silent `localStorage` auto-reconnect (`0` CDN URLs), multiplexed encrypted TCP port forwarding (`bssh port`), cross-machine clipboard (`bssh clip`), and expanded MCP (`bssh_pick_host`, `bssh_jobs`, `bssh_cancel`, `bssh_group_run`, `bssh_clip`, plus `group`/`auto_pick`/`workspace_lane` on `bssh_run`) all implemented, verified, and benchmarked on `main`.
 
 ## Milestones
@@ -16,6 +17,28 @@
 | **Slice 3:** Flagship daily-driver UX, iPhone 15 live terminal QOL, QR pairing, completions, service installer & zero-arg MCP | **Done** | `blood check` ok, `0` lint findings, `23/23` tests passing, `16/16` torture suite, `239 µs` dual CLI+WS live fan-out, `1 ms` `bssh doctor`, `0` external CDN URLs, `3.64 MB` idle daemon RSS |
 | **Slice 4:** Fleet Mesh Hub, 1-click multi-host iPhone switcher + auto-reconnect, `@groups` fan-out, live telemetry + `auto_pick` job broker, per-lane workspaces, safe sudo policy, port tunnels & clipboard | **Done** | `blood check` ok, `0` lint findings, **`25/25` tests passing**, **`22/22` torture suite**, **`76 µs` (`0.08 ms`) warm `SYSINFO` telemetry**, **`1.04 ms` (`1,040 µs`) federated hub WS host switch**, **`0` external CDN URLs**, **`3.91 MB` (`4,000 KB`) idle daemon RSS** |
 | **v1.1 Slice 1:** Host-key pinning, PTY byte-offset resume + auto-reconnect, ssh tunnels, `offload`, `cp`/`pull`, `upgrade` | **Done** | `blood check` ok, `0` lint findings, **`40/40` tests passing**, **`27/27` torture suite**, compatible with 0.1 clients and daemons |
+| **v1.1 Slice 2:** stdin forwarding, policy fence, `offload --back`, `mirror`, `agent-connect` relay, `pair-phone`, passkeys, web app with local echo and mission control | **Done** | `blood check` ok, `0` lint findings, **`54/54` tests passing**, **`31/31` torture suite**, compatible with v1.1 Slice 1 clients and daemons |
+
+## v1.1 Slice 2 Verification (Release Build, Loopback on One Mac)
+
+New torture checks:
+
+- **28 `exec_stdin_forwarding_and_eof`:** `wc -l` counts 3 lines from a pipe; a script on stdin runs; 2.5 MB of random bytes come back identical; an empty stdin and a child that stops reading both end cleanly; daemons without stdin support keep working.
+- **29 `policy_fence_and_contained_back`:** denied hosts, directories, commands and timeouts exit `77` and leave no trace, also on an address where nothing listens; an unreadable policy refuses everything; `--back` refuses 6 unsafe names and local, nested and remote symlinks without writing a byte.
+- **30 `mirror_and_reverse_relay`:** passes send 3, 0 and 1 files and delete 1, ignored and secret files stay local, remote build output stays; a relayed machine shows up in `/api/fleet`, runs commands and returns 1.5 MB unchanged; another machine cannot take its name; it leaves the list when the link ends.
+- **31 `web_app_mission_control_and_passkeys`:** no external URL in the page; live output and KILL work and answer `401`, `403` and `404` where they must; a software passkey enrols and unlocks; 6 forged or replayed sign-ins are refused.
+
+Checked by hand:
+
+- **Web app:** `bview` with accessibility rules found `0` unique bugs at 1440×900 and on iPhone 15 (390×844) for the locked page, the terminal and the open drawer, and for the second key page on iPhone 15. With the drawer scrolled, it reports buttons that are cut off under the drawer's header; a hit test showed that the covered part cannot be clicked.
+- **Real Chrome with a virtual authenticator:** passkey enrolment and unlock; a typed character drawn in `3 ms` on a link with `400 ms` delay; nothing drawn at a password prompt; `vi` intact.
+- **Relay:** 30 MB through the relay with the same hash, 20 parallel commands, reconnect after a hub restart.
+- **Versions:** a Slice 2 client with a Slice 1 daemon and the reverse. An older daemon gets no stdin, and the client says so.
+- **Linux:** the new C functions compile without warnings and refuse symlinks in a container.
+
+**Not tested:** a real iPhone with Face ID, a real public address with Caddy, and the full program on a real Linux host.
+
+Also fixed: a port tunnel kept a stream open for good when its connection died while the local program stayed connected; clients that opened the same session name at the same moment could start two shells.
 
 ## v1.1 Slice 1 Verification (Release Build, Loopback on One Mac)
 
@@ -64,8 +87,8 @@ Also fixed: `bssh shell` could report exit code `0` for a shell that ended with 
 
 ## Footprint & Baseline Benchmarks
 
-- **Release binary size:** `3.2 MB` (zero external dependencies, full offline iPhone 15 federated PWA + pure-Blood QR encoder embedded)
-- **Idle daemon RSS (with `--web-listen` + Federated Hub + Job Broker):** **`4.28 MB` (`4,384 KB`)**
+- **Release binary size:** `3.8 MB` (zero external dependencies, full offline iPhone 15 federated PWA + pure-Blood QR encoder embedded)
+- **Idle daemon RSS (with `--web-listen` + Federated Hub + Job Broker):** **`4.7 MB` (`4,816 KB`)**
 - **Warm native `SYSINFO` telemetry RTT (0 shell spawns):** **`76 µs` (`0.08 ms`)**
 - **Federated Hub WS host switch (`node-b` -> `node-c`):** **`1.04 ms` (`1,040 µs`)**
 - **Dual-subscriber (CLI + Mobile WS) live streaming latency:** **`86 µs` (`0.09 ms`)** (`< 5 ms` target)

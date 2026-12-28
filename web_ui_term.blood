@@ -1,0 +1,381 @@
+namespace bssh
+
+// --- Web Terminal Core: Screen Model, Local Echo and Renderer (No DOM Outside `View`) ---
+
+/// Screen model: scrollback, alternate screen, scroll regions, wrapping and SGR styles.
+pub fn web_ui_term_js() -> str {
+    r##"
+const ANSI_FG=['#7c7c86','#f87171','#4ade80','#facc15','#60a5fa','#c084fc','#22d3ee','#d4d4d8',
+  '#8b8b96','#fca5a5','#86efac','#fde047','#93c5fd','#d8b4fe','#67e8f9','#fafafa'];
+const ANSI_BG=['#18181b','#7f1d1d','#14532d','#713f12','#1e3a8a','#581c87','#164e63','#52525b',
+  '#3f3f46','#991b1b','#166534','#854d0e','#1d4ed8','#6b21a8','#155e75','#a1a1aa'];
+const DEC_GRAPHICS={'`':'◆',a:'▒',f:'°',g:'±',j:'┘',k:'┐',l:'┌',m:'└',n:'┼',q:'─',t:'├',u:'┤',v:'┴',w:'┬',x:'│',y:'≤',z:'≥','~':'·'};
+
+function color256(n,table){
+  if(n<16)return table[n]||'';
+  if(n>255)return '';
+  if(n>=232){const v=8+(n-232)*10;return 'rgb('+v+','+v+','+v+')';}
+  const i=n-16,lv=[0,95,135,175,215,255];
+  return 'rgb('+lv[Math.floor(i/36)]+','+lv[Math.floor(i%36/6)]+','+lv[i%6]+')';
+}
+function charWidth(ch){
+  const c=ch.codePointAt(0);
+  if(c<0x300)return 1;
+  if((c>=0x300&&c<=0x36f)||c===0x200d||(c>=0xfe00&&c<=0xfe0f)||(c>=0x20d0&&c<=0x20ff))return 0;
+  if((c>=0x1100&&c<=0x115f)||(c>=0x2e80&&c<=0xa4cf)||(c>=0xac00&&c<=0xd7a3)||(c>=0xf900&&c<=0xfaff)
+    ||(c>=0xfe30&&c<=0xfe6f)||(c>=0xff00&&c<=0xff60)||(c>=0x1f300&&c<=0x1f64f)||(c>=0x1f680&&c<=0x1f6ff)
+    ||(c>=0x1f900&&c<=0x1f9ff)||(c>=0x20000&&c<=0x3fffd))return 2;
+  return 1;
+}
+const PLAIN={fg:'',bg:'',b:0,d:0,i:0,u:0,s:0,v:0};
+
+class Term{
+  constructor(cols,rows){this.cols=cols;this.rows=rows;this.maxLines=4000;this.reset();}
+  // A line holds characters `c` and style strings `s`; `d` marks it for redrawing.
+  blank(){return {c:[],s:[],d:1,el:null};}
+  screen(){const a=[];for(let i=0;i<this.rows;i++)a.push(this.blank());return a;}
+  reset(){
+    this.lines=this.screen();this.x=0;this.y=0;this.wrapNext=false;this.alt=null;
+    this.st={...PLAIN};this.css='';this.saved=null;this.top=0;this.bot=this.rows-1;
+    this.state=0;this.buf='';this.graphics=false;this.showCursor=true;this.appCursor=false;
+    this.bracketed=false;this.autowrap=true;this.moved=true;this.lastChar=' ';
+  }
+  base(){return this.lines.length-this.rows;}
+  line(y){return this.lines[this.base()+y];}
+  cur(){return this.line(this.y);}
+  textBeforeCursor(){return this.cur().c.slice(0,this.x).join('');}
+  resize(cols,rows){
+    cols=Math.max(2,cols);rows=Math.max(2,rows);
+    const fit=(lines,y)=>{
+      while(lines.length<rows)lines.push(this.blank());
+      return y;
+    };
+    const at=this.base()+this.y;
+    // Drop empty lines below the cursor before pushing content into the scrollback.
+    let extra=this.rows-rows;
+    while(extra>0&&this.lines.length-1>at&&!this.lines[this.lines.length-1].c.length){this.lines.pop();extra--;}
+    this.cols=cols;this.rows=rows;
+    fit(this.lines,0);
+    if(this.alt)fit(this.alt.lines,0);
+    this.y=Math.max(0,Math.min(rows-1,at-this.base()));
+    this.x=Math.min(this.x,cols-1);this.top=0;this.bot=rows-1;this.wrapNext=false;this.moved=true;
+    for(const l of this.lines)l.d=1;
+  }
+  pad(l,x){while(l.c.length<x){l.c.push(' ');l.s.push('');}}
+  put(ch){
+    const w=charWidth(ch);
+    if(w===0){
+      const l=this.cur(),at=(this.wrapNext?this.x:this.x-1);
+      if(at>=0&&l.c[at]!==undefined){l.c[at]+=ch;l.d=1;}
+      return;
+    }
+    if(this.wrapNext||(w===2&&this.x===this.cols-1)){this.wrapNext=false;if(this.autowrap){this.x=0;this.index();}}
+    const l=this.cur();
+    this.pad(l,this.x);
+    l.c[this.x]=ch;l.s[this.x]=this.css;
+    if(w===2){l.c[this.x+1]='';l.s[this.x+1]=this.css;}
+    l.d=1;this.lastChar=ch;
+    if(this.x+w>=this.cols){this.x=this.cols-1;this.wrapNext=true;}else this.x+=w;
+  }
+  index(){if(this.y===this.bot)this.scrollUp(1);else if(this.y<this.rows-1)this.y++;}
+  scrollUp(n){
+    for(let k=0;k<Math.min(n,this.rows);k++){
+      if(this.top===0&&this.bot===this.rows-1&&!this.alt){
+        this.lines.push(this.blank());
+        if(this.lines.length>this.maxLines)this.lines.splice(0,this.lines.length-this.maxLines);
+      }else{
+        const b=this.base();
+        this.lines.splice(b+this.top,1);this.lines.splice(b+this.bot,0,this.blank());
+      }
+    }
+    this.moved=true;
+  }
+  scrollDown(n){
+    const b=this.base();
+    for(let k=0;k<Math.min(n,this.rows);k++){this.lines.splice(b+this.bot,1);this.lines.splice(b+this.top,0,this.blank());}
+    this.moved=true;
+  }
+  erase(l,from,to){
+    l.d=1;
+    const bg=this.st.bg&&!this.st.v?'background:'+this.st.bg+';':'';
+    if(!bg&&to>=l.c.length){l.c.length=Math.min(l.c.length,from);l.s.length=l.c.length;return;}
+    this.pad(l,from);
+    for(let x=from;x<Math.min(to,this.cols);x++){l.c[x]=' ';l.s[x]=bg;}
+  }
+  style(){
+    const s=this.st;let fg=s.fg,bg=s.bg,out='';
+    if(s.v){const t=fg||'#f4f4f5';fg=bg||'#09090b';bg=t;}
+    if(fg)out+='color:'+fg+';';
+    if(bg)out+='background:'+bg+';';
+    if(s.b)out+='font-weight:700;';
+    if(s.d)out+='opacity:.75;';
+    if(s.i)out+='font-style:italic;';
+    if(s.u||s.s)out+='text-decoration:'+(s.u?'underline ':'')+(s.s?'line-through':'')+';';
+    this.css=out;
+  }
+  sgr(raw){
+    // `38:2::r:g:b` and `38;2;r;g;b` mean the same; `4:3` is a kind of underline.
+    const p=[];
+    for(const part of (raw||'0').split(';')){
+      const sub=part.split(':').filter((v,i)=>i===0||v!=='').map(v=>parseInt(v,10)||0);
+      if(sub[0]===38||sub[0]===48)p.push(...sub);else if(sub[0]===4&&sub[1]===0)p.push(24);else p.push(sub[0]);
+    }
+    const s=this.st;
+    for(let i=0;i<p.length;i++){
+      const n=p[i];
+      if(n===0)Object.assign(s,PLAIN);
+      else if(n===1)s.b=1;else if(n===2)s.d=1;else if(n===3)s.i=1;else if(n===4||n===21)s.u=1;
+      else if(n===7)s.v=1;else if(n===9)s.s=1;
+      else if(n===22){s.b=0;s.d=0;}else if(n===23)s.i=0;else if(n===24)s.u=0;else if(n===27)s.v=0;else if(n===29)s.s=0;
+      else if(n>=30&&n<=37)s.fg=ANSI_FG[n-30];else if(n===39)s.fg='';
+      else if(n>=40&&n<=47)s.bg=ANSI_BG[n-40];else if(n===49)s.bg='';
+      else if(n>=90&&n<=97)s.fg=ANSI_FG[n-82];else if(n>=100&&n<=107)s.bg=ANSI_BG[n-92];
+      else if(n===38||n===48){
+        let col='';
+        if(p[i+1]===5){col=color256(p[i+2]||0,n===38?ANSI_FG:ANSI_BG);i+=2;}
+        else if(p[i+1]===2){col='rgb('+[p[i+2],p[i+3],p[i+4]].map(v=>Math.min(255,v||0)).join(',')+')';i+=4;}
+        if(n===38)s.fg=col;else s.bg=col;
+      }
+    }
+    this.style();
+  }
+  setAlt(on){
+    if(on&&!this.alt){
+      this.alt={lines:this.lines,x:this.x,y:this.y,rows:this.rows};
+      this.lines=this.screen();this.top=0;this.bot=this.rows-1;this.moved=true;
+    }else if(!on&&this.alt){
+      const a=this.alt;this.alt=null;
+      const at=a.lines.length-a.rows+a.y;
+      this.lines=a.lines;
+      while(this.lines.length<this.rows)this.lines.push(this.blank());
+      this.x=Math.min(a.x,this.cols-1);this.y=Math.max(0,Math.min(this.rows-1,at-this.base()));
+      this.top=0;this.bot=this.rows-1;this.moved=true;
+      for(const l of this.lines){l.d=1;}
+    }
+    this.wrapNext=false;
+  }
+  mode(nums,on){
+    for(const n of nums){
+      if(n===1)this.appCursor=on;
+      else if(n===7)this.autowrap=on;
+      else if(n===25){this.showCursor=on;this.cur().d=1;}
+      else if(n===47||n===1047||n===1049)this.setAlt(on);
+      else if(n===2004)this.bracketed=on;
+    }
+  }
+  csi(seq){
+    const cmd=seq[seq.length-1],mark=/^[?>=!]/.test(seq)?seq[0]:'';
+    const body=seq.slice(mark?1:0,-1);
+    if(cmd==='m'){if(!mark)this.sgr(body);return;}
+    const nums=body.split(';').map(v=>parseInt(v,10)||0),n=Math.max(1,nums[0]||1);
+    if(mark){if(mark==='?'&&(cmd==='h'||cmd==='l'))this.mode(nums,cmd==='h');return;}
+    if(/[^0-9;]/.test(body))return;
+    const cx=v=>Math.max(0,Math.min(this.cols-1,v)),cy=v=>Math.max(0,Math.min(this.rows-1,v));
+    const l=this.cur();
+    if(cmd!=='b')this.wrapNext=false;
+    l.d=1;
+    switch(cmd){
+      case 'A':this.y=Math.max(this.y>=this.top?this.top:0,this.y-n);break;
+      case 'B':case 'e':this.y=Math.min(this.y<=this.bot?this.bot:this.rows-1,this.y+n);break;
+      case 'C':case 'a':this.x=cx(this.x+n);break;
+      case 'D':this.x=cx(this.x-n);break;
+      case 'E':this.y=cy(this.y+n);this.x=0;break;
+      case 'F':this.y=cy(this.y-n);this.x=0;break;
+      case 'G':case '`':this.x=cx(n-1);break;
+      case 'd':this.y=cy(n-1);break;
+      case 'H':case 'f':this.y=cy(n-1);this.x=cx((nums[1]||1)-1);break;
+      case 'J':{
+        const m=nums[0]||0;
+        if(m===3){if(!this.alt)this.lines.splice(0,this.base());this.moved=true;break;}
+        if(m===0)this.erase(l,this.x,this.cols);
+        if(m===1)this.erase(l,0,this.x+1);
+        const from=m===0?this.y+1:0,to=m===1?this.y:this.rows;
+        for(let y=from;y<to;y++)this.erase(this.line(y),0,this.cols);
+        break;}
+      case 'K':{const m=nums[0]||0;this.erase(l,m===0?this.x:0,m===1?this.x+1:this.cols);break;}
+      case 'X':this.erase(l,this.x,this.x+n);break;
+      case 'P':l.c.splice(this.x,n);l.s.splice(this.x,n);break;
+      case '@':
+        this.pad(l,this.x);
+        for(let k=0;k<Math.min(n,this.cols);k++){l.c.splice(this.x,0,' ');l.s.splice(this.x,0,'');}
+        l.c.length=Math.min(l.c.length,this.cols);l.s.length=l.c.length;break;
+      case 'L':case 'M':
+        if(this.y>=this.top&&this.y<=this.bot){
+          const t=this.top,alt=this.alt;this.top=this.y;
+          // Never feeds the scrollback, also when the region is the whole screen.
+          if(cmd==='L')this.scrollDown(n);else{this.alt=alt||{};this.scrollUp(n);this.alt=alt;}
+          this.top=t;this.x=0;
+        }break;
+      case 'S':this.scrollUp(n);break;
+      case 'T':this.scrollDown(n);break;
+      case 'b':for(let k=0;k<Math.min(n,this.cols*this.rows);k++)this.put(this.lastChar);break;
+      case 'r':{
+        const t=Math.max(1,nums[0]||1)-1,b=Math.min(this.rows,nums[1]||this.rows)-1;
+        if(t<b){this.top=t;this.bot=b;this.x=0;this.y=0;}break;}
+      case 's':this.saved=[this.x,this.y,{...this.st},this.graphics];break;
+      case 'u':this.restore();break;
+    }
+    this.cur().d=1;
+  }
+  restore(){
+    const v=this.saved||[0,0,{...PLAIN},false];
+    this.cur().d=1;
+    this.x=Math.min(v[0],this.cols-1);this.y=Math.min(v[1],this.rows-1);this.st={...v[2]};this.graphics=v[3];
+    this.wrapNext=false;this.style();this.cur().d=1;
+  }
+  escape(ch){
+    this.state=0;
+    if(ch==='['){this.state=2;this.buf='';}
+    else if(ch===']'||ch==='P'||ch==='_'||ch==='^'||ch==='X')this.state=3;
+    else if(ch==='('||ch===')'||ch==='*'||ch==='+'||ch==='#'||ch==='%')this.state=ch==='('?5:6;
+    else if(ch==='7')this.saved=[this.x,this.y,{...this.st},this.graphics];
+    else if(ch==='8')this.restore();
+    else if(ch==='D')this.index();
+    else if(ch==='E'){this.x=0;this.index();}
+    else if(ch==='M'){if(this.y===this.top)this.scrollDown(1);else if(this.y>0)this.y--;}
+    else if(ch==='c')this.reset();
+  }
+  // States: 0 text, 1 after ESC, 2 CSI, 3 string (OSC, DCS), 4 ESC inside a string, 5/6 charset.
+  write(str){
+    this.cur().d=1;
+    for(const ch of str){
+      const c=ch.codePointAt(0);
+      if(this.state===3){if(c===7||c===0x9c)this.state=0;else if(c===27)this.state=4;continue;}
+      if(this.state===4){this.state=ch==='\\'?0:3;continue;}
+      if(c===27){this.state=1;continue;}
+      if(c<32||c===127){
+        if(ch==='\n'||c===11||c===12){this.cur().d=1;this.wrapNext=false;this.index();}
+        else if(ch==='\r'){this.x=0;this.wrapNext=false;}
+        else if(ch==='\b'){if(!this.wrapNext)this.x=Math.max(0,this.x-1);this.wrapNext=false;}
+        else if(ch==='\t')this.x=Math.min(this.cols-1,((this.x>>3)+1)<<3);
+        continue;
+      }
+      if(this.state===0){this.put(this.graphics&&DEC_GRAPHICS[ch]||ch);continue;}
+      if(this.state===1){this.escape(ch);continue;}
+      if(this.state===5){this.graphics=ch==='0';this.state=0;continue;}
+      if(this.state===6){this.state=0;continue;}
+      this.buf+=ch;
+      if(c>=0x40&&c<=0x7e){this.state=0;this.csi(this.buf);}
+      else if(this.buf.length>256)this.state=0;
+    }
+    this.cur().d=1;
+  }
+  tailText(n){
+    const all=this.lines.map(l=>l.c.join('').replace(/\s+$/,''));
+    while(all.length&&!all[all.length-1])all.pop();
+    return all.slice(-n).join('\n');
+  }
+}
+"##
+}
+
+/// Predictive echo in the style of mosh, and the renderer that shows it.
+pub fn web_ui_echo_js() -> str {
+    r##"
+const PROMPT_END=/[$%#>\u276f\u279c\u00bb\u03bb]\s?$/;
+const SECRET_PROMPT=/pass(word|phrase|code)?\b|\bpin\b|\botp\b|token|secret|verification|authenticat/i;
+
+// Shows typed characters before the server echoes them. A character is only shown when this line
+// is known to echo: it began at a shell prompt, or an earlier character on it came back. On any
+// other line (password prompts among them) guesses stay hidden until the first echo proves them.
+class Echo{
+  constructor(term,now){this.t=term;this.now=now||(()=>performance.now());this.q=[];this.line=null;this.trust=false;this.hold=false;this.rtt=60;}
+  drop(){for(const p of this.q)p.line.d=1;this.q=[];}
+  type(text){
+    const t=this.t;
+    if(t.alt||this.hold)return;
+    if(!/^[\x20-\x7e]{1,32}$/.test(text)){this.key();return;}
+    const line=t.cur();
+    if(line!==this.line){
+      this.line=line;
+      const before=t.textBeforeCursor();
+      this.trust=PROMPT_END.test(before)&&!SECRET_PROMPT.test(before);
+    }
+    let x=this.q.length?this.q[this.q.length-1].x+1:t.x;
+    for(const ch of text){
+      const there=line.c[x];
+      if(x>=t.cols-1||t.wrapNext||(there!==undefined&&there!==' ')){this.key();break;}
+      this.q.push({line,x,ch,at:this.now(),show:this.trust});x++;
+    }
+    line.d=1;
+  }
+  backspace(){
+    if(this.q.length&&!this.hold){this.q.pop().line.d=1;return;}
+    this.key();
+  }
+  // Any other key may move the cursor anywhere: guess again after the next output.
+  key(){this.hold=true;}
+  settle(){
+    const t=this.t;
+    if(t.alt){this.drop();this.hold=false;return;}
+    while(this.q.length){
+      const p=this.q[0],here=t.cur()===p.line;
+      if(p.line.c[p.x]===p.ch&&(!here||t.x>p.x||t.wrapNext)){
+        this.rtt=Math.round(.8*this.rtt+.2*(this.now()-p.at));
+        if(p.line===this.line)this.trust=true;
+        this.q.shift();p.line.d=1;
+        for(const r of this.q)r.show=true;
+      }else if(here&&t.x<=p.x)break;
+      else{this.drop();this.trust=false;}
+    }
+    if(!this.q.length)this.hold=false;
+  }
+  // No echo in time means input is hidden: forget the guesses and stop showing new ones.
+  expire(){
+    if(this.q.length&&this.now()-this.q[0].at>Math.max(600,4*this.rtt)){this.drop();this.trust=false;this.hold=false;return true;}
+    return false;
+  }
+  shown(line){return this.q.filter(p=>p.show&&p.line===line);}
+}
+
+const escHtml=s=>s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+
+function lineHtml(term,echo,line,cursorHere){
+  const c=line.c.slice(),s=line.s.slice();
+  const guess=echo.shown(line);
+  for(const p of guess){while(c.length<p.x){c.push(' ');s.push('');}c[p.x]=p.ch;s[p.x]='#';}
+  let cur=-1;
+  if(cursorHere&&term.showCursor){
+    cur=guess.length?guess[guess.length-1].x+1:term.x;
+    while(c.length<=cur){c.push(' ');s.push('');}
+  }
+  let html='',run='',style='';
+  const flush=()=>{
+    if(!run)return;
+    html+=style==='#'?'<span class="pred">'+escHtml(run)+'</span>':style?'<span style="'+style+'">'+escHtml(run)+'</span>':escHtml(run);
+    run='';
+  };
+  for(let x=0;x<c.length;x++){
+    if(x===cur){flush();html+='<span class="cursor">'+escHtml(c[x]||' ')+'</span>';continue;}
+    if(s[x]!==style){flush();style=s[x];}
+    run+=c[x];
+  }
+  flush();
+  return html||' ';
+}
+
+// Keeps one element per line and touches only changed ones, so text selection survives output.
+class View{
+  constructor(root,term,echo){this.root=root;this.t=term;this.echo=echo;this.curLine=null;}
+  draw(){
+    const t=this.t,cur=t.cur();
+    if(this.curLine&&this.curLine!==cur)this.curLine.d=1;
+    this.curLine=cur;
+    if(t.moved||this.root.childElementCount!==t.lines.length){
+      t.moved=false;
+      let node=this.root.firstChild;
+      for(const l of t.lines){
+        if(!l.el){l.el=document.createElement('div');l.d=1;}
+        if(l.el===node)node=node.nextSibling;
+        else this.root.insertBefore(l.el,node);
+      }
+      while(node){const next=node.nextSibling;node.remove();node=next;}
+    }
+    for(const l of t.lines){
+      if(!l.d)continue;
+      l.d=0;l.el.innerHTML=lineHtml(t,this.echo,l,l===cur);
+    }
+  }
+}
+"##
+}

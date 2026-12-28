@@ -328,6 +328,13 @@ pub fn load_fleet_config_with_home(config_dir: str, home_dir: str) -> FleetConfi
         }
     }
 
+    // Machines connected through this hub's relay; a configured host with the same name wins.
+    for alias in list_relayed_hosts(eff_dir) {
+        if !seen.contains(alias) {
+            hosts.push(FleetHostConfig { name: alias.clone(), addr: "${RELAY_ADDR_PREFIX}$alias", tags: ["relay"] })
+        }
+    }
+
     FleetConfig { hosts, groups }
 }
 
@@ -883,7 +890,8 @@ pub fn run_group_exec(
     filter: bool,
     key_override: str,
 ) -> GroupExecReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
-    check_killswitch()?
+    let fence = enter_fenced()?
+    fence.check_exec(cwd, argv, timeout_ms)?
     let t0 = std.perf.now_ns()
     let paths = resolve_bssh_paths_for(config_dir_override)
     let fleet = load_fleet_config(config_dir_override)
@@ -891,6 +899,7 @@ pub fn run_group_exec(
     if members.is_empty() {
         fail BsshError.Config { msg: "no hosts found in fleet group '$group_spec' (check ${paths.config_dir}/fleet.toml)" }
     }
+    fence.check_members(members)?
     let def_key = if !key_override.is_empty() { key_override } else { paths.key_path }
     let trust = HostTrust.from_env(config_dir_override)
     let n = members.len()

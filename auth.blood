@@ -14,6 +14,8 @@ pub enum BsshError {
     Bypassed { reason: str },
     /// Server identity refused: pinned host key changed, disappeared, or failed its signature check.
     HostKey { msg: str },
+    /// Refused by a `--policy` / `BSSH_POLICY` file before anything was dialed (exit code 77).
+    Policy { rule: str, msg: str },
 }
 
 /// The plain message of an error, without its internal type name.
@@ -21,6 +23,7 @@ pub fn error_text(e: BsshError) -> str {
     match e {
         BsshError.Io { msg } | BsshError.Crypto { msg } | BsshError.Proto { msg } | BsshError.Auth { msg }
         | BsshError.Sync { msg } | BsshError.Config { msg } | BsshError.HostKey { msg } => msg.clone(),
+        BsshError.Policy { msg, .. } => msg.clone(),
         BsshError.Bypassed { reason } => "bypassed ($reason)",
     }
 }

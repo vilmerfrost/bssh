@@ -27,6 +27,7 @@ pub shareable extern service PtyShim {
     fn poll_exit(child_pid: i32, mut out_exit_code: i32) -> i32 = "bssh_pty_poll_exit";
     fn kill_reap(child_pid: i32, master_fd: i32) -> i32 = "bssh_pty_kill";
     fn close_fd(fd: i32) -> i32 = "bssh_pty_close_fd";
+    fn shutdown_both(fd: i32) -> i32 = "bssh_pty_shutdown_both";
     fn pid_alive(pid: i32) -> i32 = "bssh_pty_pid_alive";
     fn stop_pid(pid: i32) -> i32 = "bssh_pty_stop_pid";
     fn poll_many(
@@ -68,6 +69,9 @@ pub shareable extern service PtyShim {
         argv_nul_len: u32,
         argc: u32,
     ) -> i32 = "bssh_pty_reexec";
+    fn check_beneath(base: std.ffi.CStr, rel: std.ffi.CStr) -> i32 = "bssh_pty_check_beneath";
+    fn place_beneath(base: std.ffi.CStr, rel: std.ffi.CStr, src: std.ffi.CStr, mode: u32) -> i32 = "bssh_pty_place_beneath";
+    fn resolve_host(host: std.ffi.CStr, @ptr mut out: [u8], cap: u32) -> i32 = "bssh_pty_resolve_host";
 }
 
 // --- Bounded Circular Scrollback Ring Buffer (256 KB/session) ---
@@ -480,6 +484,8 @@ pub struct PtySession {
 }
 
 pub struct PtyManager {
+    /// Names whose shell is being started right now.
+    opening: Set<str>,
     sessions: Vec<PtySession>,
     next_session_num: u64,
     next_sub_id: u64,
@@ -487,6 +493,7 @@ pub struct PtyManager {
 
 pub fn PtyManager.new() -> PtyManager {
     PtyManager {
+        opening: Set.new(),
         sessions: Vec.new(),
         next_session_num: 1,
         next_sub_id: 1,
@@ -551,7 +558,40 @@ pub struct PtyAttachHandle {
     pub replay: Vec<u8>,
 }
 
+///
+/// Opens of one name run one after another: the shell starts outside the manager's lock, so two
+/// clients arriving together would otherwise both create the session.
 pub fn pty_mgr_open_or_attach(
+    mgr: view Mutex<PtyManager>,
+    req: PtyOpenReq,
+) -> (PtyOpenResp, Option<PtyAttachHandle>) needs { PtyShim } {
+    if req.name.is_empty() {
+        return pty_mgr_open_now(mgr, req)
+    }
+    while true {
+        let mine = mgr.with { mut m =>
+            if m.opening.contains(req.name) {
+                false
+            } else {
+                m.opening.insert(req.name.clone())
+                true
+            }
+        }
+        if mine {
+            break
+        }
+        let none: [i32; 1] = [-1i32]
+        let ready: [u8; 1] = [0u8]
+        let _ = PtyShim.poll_many(none, 0u32, 2, mut ready)
+    }
+    let out = pty_mgr_open_now(mgr, req)
+    mgr.with { mut m =>
+        m.opening.remove(req.name)
+    }
+    move out
+}
+
+priv fn pty_mgr_open_now(
     mgr: view Mutex<PtyManager>,
     req: PtyOpenReq,
 ) -> (PtyOpenResp, Option<PtyAttachHandle>) needs { PtyShim } {
@@ -1258,7 +1298,7 @@ pub fn PtyClientSession.detach_and_close(move s: PtyClientSession) needs { std.s
         write_encrypted_frame(conn.fd, mut conn.tx, FT_PTY_DETACH, 0u16, stream_id, "")?
         true
     } catch {
-        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } => false,
+        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } | BsshError.HostKey { .. } | BsshError.Policy { .. } => false,
     }
     ClientConn.close(move conn)
 }
