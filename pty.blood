@@ -48,6 +48,7 @@ pub shareable extern service PtyShim {
     ) -> i32 = "bssh_pty_sysinfo";
     fn clonefile(src_path: std.ffi.CStr, dst_path: std.ffi.CStr) -> i32 = "bssh_pty_clonefile";
     fn kill_pgid(pgid: i32) -> i32 = "bssh_pty_kill_pgid";
+    fn signal_pgid(pgid: i32, kind: i32) -> i32 = "bssh_pty_signal_pgid";
     fn spawn_exec(
         @ptr argv_nul: [u8],
         argv_nul_len: u32,

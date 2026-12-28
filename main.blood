@@ -132,16 +132,17 @@ priv fn write_help() needs { std.sys.Stdio } fails { BsshError } {
     write_stdout("  bssh ls [ADDR] [--key PATH] [--json]\n")?
     write_stdout("  bssh kill [ADDR|SESSION] [--session NAME] [--key PATH] [--json]\n")?
     write_stdout("  bssh qr [--url URL] [--web-addr IP:PORT] [--token PATH] [--json]\n")?
-    write_stdout("  bssh <host_alias> [--fallback-ssh] [-- CMD...]   (drop-in ssh shorthand with mux reuse)\n\n")?
+    write_stdout("  bssh <host_alias> [--timeout DURATION] [--fallback-ssh] [-- CMD...]   (drop-in ssh shorthand with mux reuse)\n\n")?
     write_stdout("Remote Execution, Sync, Fleet Mesh & Broker Operations:\n")?
-    write_stdout("  bssh exec [ADDR|@GROUP] [--key PATH] [--cwd PATH] [--timeout-ms N] [--sudo] [--mux-sock PATH] [--ssh-config PATH] [--fallback-ssh] [--json] -- CMD [ARGS...]\n")?
-    write_stdout("  bssh run [ADDR|@GROUP] [--group NAME --auto-pick] [--need-ram-mb N] [--workspace-lane LANE] [--async] [--key PATH] [--sync LOCAL:REMOTE] [--sync-delete] [--filter] [--cwd PATH] [--timeout-ms N] [--mux-sock PATH] [--ssh-config PATH] [--fallback-ssh] [--json] -- CMD [ARGS...]\n")?
+    write_stdout("  bssh exec [ADDR|@GROUP] [--key PATH] [--cwd PATH] [--timeout DURATION] [--timeout-ms N] [--sudo] [--mux-sock PATH] [--ssh-config PATH] [--fallback-ssh] [--json] -- CMD [ARGS...]\n")?
+    write_stdout("  bssh run [ADDR|@GROUP] [--group NAME --auto-pick] [--need-ram-mb N] [--workspace-lane LANE] [--async] [--key PATH] [--sync LOCAL:REMOTE] [--sync-delete] [--filter] [--cwd PATH] [--timeout DURATION] [--timeout-ms N] [--mux-sock PATH] [--ssh-config PATH] [--fallback-ssh] [--json] -- CMD [ARGS...]\n")?
     write_stdout("  bssh update @GROUP [--dry-run] [--key PATH] [--json]\n")?
     write_stdout("  bssh pick-host [--group NAME] [--need-ram-mb N] [--key PATH] [--json]\n")?
     write_stdout("  bssh jobs [ADDR] [--key PATH] [--json]\n")?
     write_stdout("  bssh job-logs <JOB_ID> [ADDR] [--key PATH] [--json]\n")?
     write_stdout("  bssh cancel <JOB_ID> [ADDR] [--key PATH] [--json]\n")?
-    write_stdout("  bssh sudo [ADDR] [--role root|worker] [--dry-run] [--stdin-env VAR] [--cwd PATH] [--timeout-ms N] [--key PATH] [--json] -- CMD [ARGS...]\n")?
+    write_stdout("  bssh sudo [ADDR] [--role root|worker] [--dry-run] [--stdin-env VAR] [--cwd PATH] [--timeout DURATION] [--timeout-ms N] [--key PATH] [--json] -- CMD [ARGS...]\n")?
+    write_stdout("  Note: --timeout accepts human durations (500ms, 5s, 2m, 1h, or bare seconds like 30; > 0). Enforced both remotely (process-group SIGTERM->SIGKILL) and client-side (hard socket deadline), exiting 124 on timeout.\n")?
     write_stdout("  bssh hub [--port 7722] [--web-port 7780] [--web-host 127.0.0.1] [--host-name NAME] [--max-jobs N] [--allow-sudo] [--config-dir DIR]\n")?
     write_stdout("  bssh port <ADDR> --local 127.0.0.1:LPORT --remote 127.0.0.1:RPORT [--key PATH] [--allow-public]\n")?
     write_stdout("  bssh clip get|set [ADDR] [--text STR] [--key PATH] [--json]\n")?
@@ -829,8 +830,14 @@ priv fn cmd_sudo(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Ra
             role = need_val(args, mut i, "--role")?
         } else if a == "--cwd" {
             cwd = need_val(args, mut i, "--cwd")?
+        } else if a == "--timeout" {
+            timeout_ms = parse_timeout_duration_ms(need_val(args, mut i, "--timeout")?)?
+        } else if a.starts_with("--timeout=") {
+            timeout_ms = parse_timeout_duration_ms(a[10..a.len()].clone())?
         } else if a == "--timeout-ms" {
-            timeout_ms = parse_u64_flag(need_val(args, mut i, "--timeout-ms")?, "--timeout-ms")?
+            timeout_ms = parse_timeout_ms_value(need_val(args, mut i, "--timeout-ms")?, "--timeout-ms")?
+        } else if a.starts_with("--timeout-ms=") {
+            timeout_ms = parse_timeout_ms_value(a[13..a.len()].clone(), "--timeout-ms")?
         } else if a == "--dry-run" {
             dry_run = true
         } else if a == "--stdin-env" {
@@ -875,7 +882,7 @@ priv fn cmd_sudo(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Ra
     rep.exit_code
 }
 
-priv fn cmd_update(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+priv fn cmd_update(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
     let group_spec = ""
     let dry_run = false
     let key_override = ""
@@ -1045,7 +1052,7 @@ priv fn cmd_mux(args: [str]) -> u8 needs { std.sys.Net, std.sys.Unix, std.sys.Po
     0u8
 }
 
-priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
     let raw_addr = ""
     let raw_key = ""
     let cwd = ""
@@ -1070,9 +1077,16 @@ priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Un
             raw_key = need_val(args, mut i, "--key")?
         } else if a == "--cwd" {
             cwd = need_val(args, mut i, "--cwd")?
+        } else if a == "--timeout" {
+            let v = need_val(args, mut i, "--timeout")?
+            timeout_ms = parse_timeout_duration_ms(v)?
+        } else if a.starts_with("--timeout=") {
+            timeout_ms = parse_timeout_duration_ms(a[10..a.len()].clone())?
         } else if a == "--timeout-ms" {
             let v = need_val(args, mut i, "--timeout-ms")?
-            timeout_ms = parse_u64_flag(v, "--timeout-ms")?
+            timeout_ms = parse_timeout_ms_value(v, "--timeout-ms")?
+        } else if a.starts_with("--timeout-ms=") {
+            timeout_ms = parse_timeout_ms_value(a[13..a.len()].clone(), "--timeout-ms")?
         } else if a == "--mux-sock" {
             mux_sock = need_val(args, mut i, "--mux-sock")?
         } else if a == "--ssh-config" {
@@ -1186,6 +1200,10 @@ priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Un
                     if !fb.stderr.is_empty() {
                         try { std.sys.Stdio.write_err_bytes(fb.stderr)? } catch { e => fail io_err(e) }
                     }
+                    if fb.timed_out {
+                        let msg = if !fb.err_msg.is_empty() { fb.err_msg.clone() } else { "command timed out" }
+                        std.sys.Stdio.eprintln("bssh: $msg (exit 124)")
+                    }
                 }
                 fb.exit_code
             }
@@ -1219,13 +1237,16 @@ priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Un
                     err_msg: r.err_msg.clone(),
                 })
                 write_stdout("$j\n")?
+            } else if r.timed_out {
+                let msg = if !r.err_msg.is_empty() { r.err_msg.clone() } else { "command timed out" }
+                std.sys.Stdio.eprintln("bssh: $msg (exit 124)")
             }
             r.exit_code
         }
     }
 }
 
-priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
     let raw_addr = ""
     let raw_key = ""
     let sync_spec = ""
@@ -1272,9 +1293,16 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Uni
             filter = true
         } else if a == "--cwd" {
             cwd = need_val(args, mut i, "--cwd")?
+        } else if a == "--timeout" {
+            let v = need_val(args, mut i, "--timeout")?
+            timeout_ms = parse_timeout_duration_ms(v)?
+        } else if a.starts_with("--timeout=") {
+            timeout_ms = parse_timeout_duration_ms(a[10..a.len()].clone())?
         } else if a == "--timeout-ms" {
             let v = need_val(args, mut i, "--timeout-ms")?
-            timeout_ms = parse_u64_flag(v, "--timeout-ms")?
+            timeout_ms = parse_timeout_ms_value(v, "--timeout-ms")?
+        } else if a.starts_with("--timeout-ms=") {
+            timeout_ms = parse_timeout_ms_value(a[13..a.len()].clone(), "--timeout-ms")?
         } else if a == "--mux-sock" {
             mux_sock = need_val(args, mut i, "--mux-sock")?
         } else if a == "--ssh-config" {
@@ -1416,10 +1444,16 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Uni
                     err_msg: r.err_msg,
                 })
                 write_stdout("$j\n")?
-            } else if r.filtered {
-                std.sys.Stdio.eprintln(
-                    "[bssh run] exit=${r.exit_code} raw=${r.bytes_raw}B wire=${r.bytes_wire}B saved=${r.bytes_saved_pct}% sync=${r.sync_ms}ms exec=${r.exec_ms}ms raw_log=${r.raw_log_path}"
-                )
+            } else {
+                if r.timed_out {
+                    let msg = if !r.err_msg.is_empty() { r.err_msg.clone() } else { "command timed out" }
+                    std.sys.Stdio.eprintln("bssh: $msg (exit 124)")
+                }
+                if r.filtered {
+                    std.sys.Stdio.eprintln(
+                        "[bssh run] exit=${r.exit_code} raw=${r.bytes_raw}B wire=${r.bytes_wire}B saved=${r.bytes_saved_pct}% sync=${r.sync_ms}ms exec=${r.exec_ms}ms raw_log=${r.raw_log_path}"
+                    )
+                }
             }
             r.exit_code
         }
@@ -1698,7 +1732,7 @@ priv fn cmd_hosts(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
     0u8
 }
 
-priv fn cmd_mcp(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn cmd_mcp(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let ssh_config = ""
     let mux_dir = ""
     let i: u64 = 1
@@ -1867,16 +1901,17 @@ priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Ra
     }
 }
 
-/// Drop-in `ssh`-style shorthand: `bssh <host_alias> [--fallback-ssh] [-- CMD...]`.
+/// Drop-in `ssh`-style shorthand: `bssh <host_alias> [--timeout DURATION] [--fallback-ssh] [-- CMD...]`.
 /// Auto-reuses a persistent local mux socket, tries bssh daemon first, falls back cleanly to multiplexed ssh.
 priv fn cmd_host_shorthand(
     resolved: ResolvedTarget,
     args: [str],
-) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let fallback_ssh = resolved.fallback_ssh
     let ssh_config = ""
     let cwd = ""
     let session = "main"
+    let timeout_ms: u64 = 0
     let as_json = false
     let argv: Vec<str> = Vec.new()
     let in_cmd = false
@@ -1894,6 +1929,14 @@ priv fn cmd_host_shorthand(
             ssh_config = need_val(args, mut i, "--ssh-config")?
         } else if a == "--cwd" {
             cwd = need_val(args, mut i, "--cwd")?
+        } else if a == "--timeout" {
+            timeout_ms = parse_timeout_duration_ms(need_val(args, mut i, "--timeout")?)?
+        } else if a.starts_with("--timeout=") {
+            timeout_ms = parse_timeout_duration_ms(a[10..a.len()].clone())?
+        } else if a == "--timeout-ms" {
+            timeout_ms = parse_timeout_ms_value(need_val(args, mut i, "--timeout-ms")?, "--timeout-ms")?
+        } else if a.starts_with("--timeout-ms=") {
+            timeout_ms = parse_timeout_ms_value(a[13..a.len()].clone(), "--timeout-ms")?
         } else if a == "--session" {
             session = need_val(args, mut i, "--session")?
         } else if a == "--json" {
@@ -1921,7 +1964,7 @@ priv fn cmd_host_shorthand(
                 resolved.addr,
                 resolved.key_path,
                 resolved.mux_sock,
-                ExecReq { cwd: cwd.clone(), timeout_ms: 0, argv: argv.clone() },
+                ExecReq { cwd: cwd.clone(), timeout_ms, argv: argv.clone() },
                 !as_json,
             )?
         }
@@ -1938,6 +1981,9 @@ priv fn cmd_host_shorthand(
                     err_msg: r.err_msg.clone(),
                 })
                 write_stdout("$j\n")?
+            } else if r.timed_out {
+                let msg = if !r.err_msg.is_empty() { r.err_msg.clone() } else { "command timed out" }
+                std.sys.Stdio.eprintln("bssh: $msg (exit 124)")
             }
             return r.exit_code
         }
@@ -1965,7 +2011,7 @@ priv fn cmd_host_shorthand(
             ssh_config_path: ssh_config,
             key_override: "",
             cwd,
-            timeout_ms: 0,
+            timeout_ms,
             mux_dir: paths.mux_dir,
         },
         argv,
@@ -1988,6 +2034,10 @@ priv fn cmd_host_shorthand(
         }
         if !fb.stderr.is_empty() {
             try { std.sys.Stdio.write_err_bytes(fb.stderr)? } catch { e => fail io_err(e) }
+        }
+        if fb.timed_out {
+            let msg = if !fb.err_msg.is_empty() { fb.err_msg.clone() } else { "command timed out" }
+            std.sys.Stdio.eprintln("bssh: $msg (exit 124)")
         }
     }
     fb.exit_code

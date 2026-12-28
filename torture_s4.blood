@@ -363,7 +363,7 @@ pub fn check_19_per_lane_isolated_workspaces(
     addr_str: str,
     kp: Ed25519Keypair,
     work_root: str,
-) -> str needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
     let src1 = std.path.join(work_root, "lane_src_1")
     let src2 = std.path.join(work_root, "lane_src_2")
     let remote_base = std.path.join(work_root, "lane_remote_base")
@@ -973,4 +973,267 @@ pub fn check_22_encrypted_port_tunnel_roundtrip(
         .Ok(s) => s,
         .Err(e) => fail e,
     }
+}
+
+// === Check #23: Hard Remote + Client `--timeout` Enforcement (SIGTERM->SIGKILL, 0 Orphans, Wedged Peer, CLI Plain+JSON) ===
+
+priv fn run_wedged_mock_server(
+    move listener: std.os.Fd,
+    auth_keys: Vec<AuthorizedKey>,
+    hang_in_handshake: bool,
+    stop: Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, PtyShim } {
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try { std.sys.Poll.open()? }
+    let .Ok(poller) = poller_res else { return }
+    defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok {
+        return
+    }
+    let replay = Mutex.new(ReplayCache.new(16))
+    defer { let _ = Mutex.into_inner(move replay) }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let n_res: Result<u64, std.sys.IoError> = try { std.sys.Poll.wait(mut poller, mut events, .Some(25_000_000u64))? }
+        if n_res is .Ok(n) && n > 0 {
+            let acc_res: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.accept(listener)? }
+            match move acc_res {
+                .Ok(cfd) => {
+                    let _ = try { std.sys.Net.set_nonblocking(cfd, false)?; true } catch { std.sys.IoError { .. } => false }
+                    if !hang_in_handshake {
+                        let rbuf = std.bytes.Bytes.with_capacity(1024)
+                        let hs: Result<(CipherState, CipherState), BsshError> = try {
+                            server_handshake(cfd, mut rbuf, auth_keys, replay)?
+                        }
+                        if hs is .Ok(pair) {
+                            let rx = pair.1
+                            // Read the exec request and intentionally NEVER reply (simulating frozen host / legacy daemon)
+                            let _ = try {
+                                let _ = read_encrypted_frame(cfd, mut rbuf, mut rx)?
+                                true
+                            } catch {
+                                BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+                            }
+                        }
+                    }
+                    while !stop.load(std.sync.Ordering.Acquire) {
+                        s4_sleep_ms(15i32)
+                    }
+                    std.sys.Net.close_quiet(move cfd)
+                }
+                .Err(_) => (),
+            }
+        }
+    }
+}
+
+priv fn read_pid_from_file(path: str) -> i32 needs { std.sys.Fs } {
+    let txt_res: Result<str, BsshError> = try {
+        try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => fail BsshError.Io { msg: "missing pid file" },
+            std.Malformed { .. } => fail BsshError.Proto { msg: "bad utf8 pid file" },
+        }
+    }
+    let .Ok(txt) = txt_res else { return 0i32 }
+    let t = txt.trim()
+    if t.is_empty() {
+        return 0i32
+    }
+    let v_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    match v_opt {
+        .Some(v) => v.to_i32(),
+        .None => 0i32,
+    }
+}
+
+priv fn run_bssh_cli_raw(
+    bssh_args: [str],
+) -> (u8, str, str) needs { std.sys.Process } fails { BsshError } {
+    let args: Vec<str> = Vec.with_capacity(bssh_args.len())
+    for a in bssh_args {
+        args.push(a.clone())
+    }
+    let cmd = std.sys.Command {
+        program: "./bssh",
+        args: move args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 10_000_000_000u64,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_err(e) }
+    let code: u8 = match out.status {
+        .Code { code: c } => c,
+        .Signal { number } => std.num.min(128u64 + number.to_u64(), 255u64).to_u8(),
+        .Unknown => 1u8,
+    }
+    (code, std.text.from_utf8_lossy(out.stdout), std.text.from_utf8_lossy(out.stderr))
+}
+
+pub fn check_23_hard_timeout_enforcement(
+    daemon_addr: str,
+    key_path: str,
+    auth_keys: Vec<AuthorizedKey>,
+    work_root: str,
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    // 1. Duration parsing sanity
+    if parse_timeout_duration_ms("500ms")? != 500u64
+        || parse_timeout_duration_ms("5s")? != 5_000u64
+        || parse_timeout_duration_ms("2m")? != 120_000u64
+        || parse_timeout_duration_ms("10")? != 10_000u64
+    {
+        fail BsshError.Config { msg: "duration parser returned unexpected value" }
+    }
+    if (try { parse_timeout_duration_ms("0")? }) is .Ok(_)
+        || (try { parse_timeout_duration_ms("-1")? }) is .Ok(_)
+        || (try { parse_timeout_duration_ms("abc")? }) is .Ok(_)
+    {
+        fail BsshError.Config { msg: "duration parser failed to reject invalid/non-positive input" }
+    }
+
+    // 2. Remote daemon timeout kills child + grandchild process group cleanly (0 orphans, exit 124)
+    let pid_file1 = std.path.join(work_root, "tmo_child_1.pid")
+    let r_exec = run_exec_command(
+        daemon_addr,
+        key_path,
+        "",
+        ExecReq {
+            cwd: "",
+            timeout_ms: 400,
+            argv: ["/bin/sh", "-c", "sleep 30 & echo $! > \"$1\"; wait", "--", pid_file1.clone()],
+        },
+        false,
+    )?
+    if r_exec.exit_code != 124u8 || !r_exec.timed_out {
+        fail BsshError.Proto { msg: "expected exec timeout exit 124 & timed_out=true, got code=${r_exec.exit_code} timed_out=${r_exec.timed_out}" }
+    }
+    let gc_pid1 = read_pid_from_file(pid_file1)
+    if gc_pid1 <= 0 {
+        fail BsshError.Proto { msg: "remote command did not record grandchild pid before timeout" }
+    }
+    // Brief settle for OS process-table cleanup
+    s4_sleep_ms(30i32)
+    if PtyShim.pid_alive(gc_pid1) != 0 {
+        let _ = PtyShim.kill_pgid(gc_pid1)
+        fail BsshError.Proto { msg: "orphan grandchild pid=$gc_pid1 survived remote timeout" }
+    }
+
+    // 3. SIGTERM-trapping child escalates cleanly to SIGKILL (0 orphans, exit 124)
+    let pid_file2 = std.path.join(work_root, "tmo_child_2.pid")
+    let r_trap = run_exec_command(
+        daemon_addr,
+        key_path,
+        "",
+        ExecReq {
+            cwd: "",
+            timeout_ms: 350,
+            argv: ["/bin/sh", "-c", "trap '' TERM; sleep 30 & echo $! > \"$1\"; wait", "--", pid_file2.clone()],
+        },
+        false,
+    )?
+    if r_trap.exit_code != 124u8 || !r_trap.timed_out {
+        fail BsshError.Proto { msg: "expected SIGTERM-trapping timeout exit 124, got code=${r_trap.exit_code}" }
+    }
+    let gc_pid2 = read_pid_from_file(pid_file2)
+    s4_sleep_ms(30i32)
+    if gc_pid2 > 0 && PtyShim.pid_alive(gc_pid2) != 0 {
+        let _ = PtyShim.kill_pgid(gc_pid2)
+        fail BsshError.Proto { msg: "SIGTERM-trapping grandchild pid=$gc_pid2 survived SIGKILL escalation" }
+    }
+
+    // 4. Filtered `bssh run` remote timeout also enforces exit 124 + timed_out=true
+    let r_filt = run_single_flight(
+        daemon_addr,
+        key_path,
+        RunOptions { filter: true, timeout_ms: 350 },
+        ["/bin/sh", "-c", "sleep 30"],
+        false,
+    )?
+    if r_filt.exit_code != 124u8 || !r_filt.timed_out {
+        fail BsshError.Proto { msg: "expected filtered run timeout exit 124, got code=${r_filt.exit_code} timed_out=${r_filt.timed_out}" }
+    }
+
+    // 5. Hard client-side socket deadline against a wedged/legacy daemon that NEVER replies after FT_EXEC_REQ
+    let (wfd, wport) = bind_loopback_ephemeral()?
+    let waddr = "127.0.0.1:$wport"
+    let wch = std.sync.Channel.new<std.os.Fd>(1)
+    push_fd_ch(wch, move wfd)
+    let wstop = Atomic.new(false)
+    let client_res: Result<ExecResult, BsshError> = .Err(BsshError.Proto { msg: "uninit" })
+    scope {
+        let wtask = fork {
+            if (try { wch.recv()? }) is .Ok(lfd) {
+                run_wedged_mock_server(move lfd, auth_keys, false, wstop)
+            }
+        }
+        client_res = try {
+            run_exec_command(
+                waddr,
+                key_path,
+                "",
+                ExecReq { cwd: "", timeout_ms: 300, argv: ["/bin/sleep", "30"] },
+                false,
+            )?
+        }
+        wstop.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move wtask)
+    }
+    std.sync.Channel.close_drain(move wch) { move fd => std.sys.Net.close_quiet(move fd) }
+    let r_client = match client_res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    if r_client.exit_code != 124u8 || !r_client.timed_out || !r_client.err_msg.contains("client deadline") {
+        fail BsshError.Proto { msg: "expected client-deadline timeout 124 against wedged peer, got code=${r_client.exit_code} timed_out=${r_client.timed_out} msg=${r_client.err_msg}" }
+    }
+
+    // 6. Real CLI binary verification (plain + --json + invalid --timeout exit 2) when current `./bssh` is present
+    let cli_verified = false
+    let has_bin = try { std.sys.Fs.exists("./bssh")? } catch { std.sys.IoError { .. } => false }
+    if has_bin {
+        let (hcode, hout, _) = run_bssh_cli_raw(["--help"])?
+        if hcode == 0u8 && hout.contains("--timeout DURATION") {
+            let (p_code, _, p_err) = run_bssh_cli_raw([
+                "exec", "--timeout", "400ms", daemon_addr.clone(), "--key", key_path.clone(), "--", "sh", "-c", "sleep 30",
+            ])?
+            if p_code != 124u8 || !p_err.contains("timed out") {
+                fail BsshError.Proto { msg: "CLI plain exec --timeout expected exit 124 + stderr diagnostic, got code=$p_code err=$p_err" }
+            }
+            let (j_code, j_out, _) = run_bssh_cli_raw([
+                "exec", "--timeout", "400ms", "--json", daemon_addr.clone(), "--key", key_path.clone(), "--", "sh", "-c", "sleep 30",
+            ])?
+            if j_code != 124u8 || !j_out.contains("\"timed_out\":true") || !j_out.contains("\"exit_code\":124") {
+                fail BsshError.Proto { msg: "CLI --json exec --timeout expected exit 124 + timed_out:true, got code=$j_code out=$j_out" }
+            }
+            let (r_code, r_out, _) = run_bssh_cli_raw([
+                "run", "--timeout", "400ms", "--filter", "--json", daemon_addr.clone(), "--key", key_path.clone(), "--", "sh", "-c", "sleep 30",
+            ])?
+            if r_code != 124u8 || !r_out.contains("\"timed_out\":true") {
+                fail BsshError.Proto { msg: "CLI --json run --timeout expected exit 124 + timed_out:true, got code=$r_code out=$r_out" }
+            }
+            let (bad_code, _, _) = run_bssh_cli_raw([
+                "exec", "--timeout", "0", daemon_addr.clone(), "--key", key_path.clone(), "--", "true",
+            ])?
+            if bad_code != 2u8 {
+                fail BsshError.Config { msg: "CLI --timeout 0 expected exit 2, got $bad_code" }
+            }
+            cli_verified = true
+        }
+    }
+
+    "remote pgid SIGTERM+SIGKILL (0 orphans, exit 124), filtered run timeout, wedged-peer hard client deadline & CLI plain/json verified (cli=$cli_verified)"
 }

@@ -795,11 +795,250 @@ test "sudo_policy_lane_validation_and_clipboard_hygiene" {
     assert validate_clipboard_text("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----") is .Err(_)
 }
 
+test "timeout_duration_parsing_valid_and_invalid" {
+    assert parse_timeout_duration_ms("500ms")? == 500u64
+    assert parse_timeout_duration_ms("5s")? == 5_000u64
+    assert parse_timeout_duration_ms("2m")? == 120_000u64
+    assert parse_timeout_duration_ms("1h")? == 3_600_000u64
+    assert parse_timeout_duration_ms("10")? == 10_000u64
+    assert parse_timeout_duration_ms("30")? == 30_000u64
+    assert parse_timeout_duration_ms("0.5s")? == 500u64
+    assert parse_timeout_duration_ms(" 250MS ")? == 250u64
+    assert parse_timeout_ms_value("400", "--timeout-ms")? == 400u64
+
+    // Reject zero, negative, non-numeric, empty, and unknown units cleanly as BsshError.Config
+    assert (try { parse_timeout_duration_ms("0")? }) is .Err(BsshError.Config { .. })
+    assert (try { parse_timeout_duration_ms("0ms")? }) is .Err(BsshError.Config { .. })
+    assert (try { parse_timeout_duration_ms("0s")? }) is .Err(BsshError.Config { .. })
+    assert (try { parse_timeout_duration_ms("0.0s")? }) is .Err(BsshError.Config { .. })
+    assert (try { parse_timeout_duration_ms("-1")? }) is .Err(BsshError.Config { .. })
+    assert (try { parse_timeout_duration_ms("-5s")? }) is .Err(BsshError.Config { .. })
+    assert (try { parse_timeout_duration_ms("abc")? }) is .Err(BsshError.Config { .. })
+    assert (try { parse_timeout_duration_ms("10x")? }) is .Err(BsshError.Config { .. })
+    assert (try { parse_timeout_duration_ms("")? }) is .Err(BsshError.Config { .. })
+    assert (try { parse_timeout_duration_ms("ms")? }) is .Err(BsshError.Config { .. })
+    assert (try { parse_timeout_duration_ms("1.2.3s")? }) is .Err(BsshError.Config { .. })
+    assert (try { parse_timeout_ms_value("0", "--timeout-ms")? }) is .Err(BsshError.Config { .. })
+    assert (try { parse_timeout_ms_value("-1", "--timeout-ms")? }) is .Err(BsshError.Config { .. })
+    assert (try { parse_timeout_ms_value("abc", "--timeout-ms")? }) is .Err(BsshError.Config { .. })
+}
+
+test "loopback_remote_and_client_timeout_enforcement" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh_tmo_test_")?
+        let root = tmp.path().clone()
+        defer {
+            let _ = try {
+                std.r#test.TempDir.close(move tmp)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+
+        let key_path = std.path.join(root, "id_ed25519")
+        let auth_path = std.path.join(root, "authorized_keys")
+        let kp = write_keypair_files(key_path, "tmo-test")?
+        write_file_atomic_mode(auth_path, encode_openssh_pubkey_line(kp.pubkey, "tmo-test"), 0o644u32)?
+        let auth_keys = load_authorized_keys(auth_path)?
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 },
+        )?
+        let port_res = try { std.sys.Net.local_port(listener)? }
+        let port = match port_res {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        let addr_str = "127.0.0.1:$port"
+
+        let stop_flag = Atomic.new(false)
+        let conn_count = Atomic.new(0u64)
+        let lch = std.sync.Channel.new<std.os.Fd>(1)
+        match lch.try_send(move listener) {
+            .Ok(_) => (),
+            .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+            .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+        }
+
+        let fast_ok = false
+        let tmo_code: u8 = 0u8
+        let tmo_flag = false
+        let gc_alive: i32 = 1i32
+        let filt_code: u8 = 0u8
+        let filt_flag = false
+        let pid_file = std.path.join(root, "sleep_gc.pid")
+
+        scope {
+            let dtask = fork {
+                if (try { lch.recv()? }) is .Ok(lfd) {
+                    let _ = try {
+                        serve_daemon_listener(move lfd, auth_keys, 0, stop_flag, conn_count)?
+                        true
+                    } catch {
+                        BsshError.Io { .. } | BsshError.Crypto { .. } | BsshError.Proto { .. } | BsshError.Auth { .. } | BsshError.Sync { .. } | BsshError.Config { .. } | BsshError.Bypassed { .. } => false,
+                    }
+                }
+            }
+
+            // Fast command succeeds cleanly under --timeout
+            let fast_res: Result<ExecResult, BsshError> = try {
+                run_exec_command(
+                    addr_str,
+                    key_path,
+                    "",
+                    ExecReq { cwd: "", timeout_ms: 5000, argv: ["/bin/sh", "-c", "printf 'fast-ok'"] },
+                    false,
+                )?
+            }
+            if fast_res is .Ok(r_fast) {
+                fast_ok = r_fast.exit_code == 0u8 && !r_fast.timed_out && std.bytes.eq(r_fast.stdout, "fast-ok")
+            }
+
+            // Wedged sleep 30 with background grandchild times out at 400ms -> exit 124 & 0 orphans
+            let tmo_res: Result<ExecResult, BsshError> = try {
+                run_exec_command(
+                    addr_str,
+                    key_path,
+                    "",
+                    ExecReq {
+                        cwd: "",
+                        timeout_ms: 400,
+                        argv: ["/bin/sh", "-c", "sleep 30 & echo $! > \"$1\"; wait", "--", pid_file.clone()],
+                    },
+                    false,
+                )?
+            }
+            if tmo_res is .Ok(r_tmo) {
+                tmo_code = r_tmo.exit_code
+                tmo_flag = r_tmo.timed_out
+            }
+
+            // Filtered run also enforces 124 + timed_out
+            let filt_res: Result<RunResult, BsshError> = try {
+                run_single_flight(
+                    addr_str,
+                    key_path,
+                    RunOptions { filter: true, timeout_ms: 350 },
+                    ["/bin/sh", "-c", "sleep 30"],
+                    false,
+                )?
+            }
+            if filt_res is .Ok(r_f) {
+                filt_code = r_f.exit_code
+                filt_flag = r_f.timed_out
+            }
+
+            stop_flag.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move dtask)
+        }
+        std.sync.Channel.close_drain(move lch) { move fd => std.sys.Net.close_quiet(move fd) }
+
+        let pid_txt = std.sys.Fs.read_text(pid_file)?
+        let gc_pid = std.num.parse_u64(pid_txt.trim())?
+        let dummy: [i32; 1] = [-1i32]
+        let rdy: [u8; 1] = [0u8]
+        let _ = PtyShim.poll_many(dummy, 0u32, 30i32, mut rdy)
+        gc_alive = PtyShim.pid_alive(gc_pid.to_i32())
+
+        assert fast_ok
+        assert tmo_code == 124u8
+        assert tmo_flag
+        assert gc_pid > 0
+        assert gc_alive == 0i32
+        assert filt_code == 124u8
+        assert filt_flag
+    }
+}
+
+test "client_hard_deadline_unblocks_against_stalled_handshake_socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh_stall_test_")?
+        let root = tmp.path().clone()
+        defer {
+            let _ = try {
+                std.r#test.TempDir.close(move tmp)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+        let key_path = std.path.join(root, "id_ed25519")
+        let _ = write_keypair_files(key_path, "stall-test")?
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 },
+        )?
+        let port_res = try { std.sys.Net.local_port(listener)? }
+        let port = match port_res {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        let addr_str = "127.0.0.1:$port"
+
+        let stop_flag = Atomic.new(false)
+        let lch = std.sync.Channel.new<std.os.Fd>(1)
+        match lch.try_send(move listener) {
+            .Ok(_) => (),
+            .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+            .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+        }
+
+        let got_code: u8 = 0u8
+        let got_tmo = false
+        let got_msg = ""
+        scope {
+            let stall_task = fork {
+                if (try { lch.recv()? }) is .Ok(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    if (try { std.sys.Net.accept(lfd)? }) is .Ok(cfd) {
+                        let dummy: [i32; 1] = [-1i32]
+                        let rdy: [u8; 1] = [0u8]
+                        while !stop_flag.load(std.sync.Ordering.Acquire) {
+                            let _ = PtyShim.poll_many(dummy, 0u32, 15i32, mut rdy)
+                        }
+                        std.sys.Net.close_quiet(move cfd)
+                    }
+                }
+            }
+            let r_res: Result<ExecResult, BsshError> = try {
+                run_exec_command(
+                    addr_str,
+                    key_path,
+                    "",
+                    ExecReq { cwd: "", timeout_ms: 250, argv: ["/bin/echo", "never"] },
+                    false,
+                )?
+            }
+            if r_res is .Ok(r) {
+                got_code = r.exit_code
+                got_tmo = r.timed_out
+                got_msg = r.err_msg
+            }
+            stop_flag.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move stall_task)
+        }
+        std.sync.Channel.close_drain(move lch) { move fd => std.sys.Net.close_quiet(move fd) }
+
+        assert got_code == 124u8
+        assert got_tmo
+        assert got_msg.contains("client deadline")
+    }
+}
+
 test "full_torture_suite_passes_100_percent" {
     provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
         let rep = run_torture_suite()?
         assert rep.ok
-        assert rep.passed == 22
-        assert rep.total == 22
+        assert rep.passed == 23
+        assert rep.total == 23
     }
 }

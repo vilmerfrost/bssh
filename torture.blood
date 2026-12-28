@@ -53,7 +53,7 @@ priv fn close_tmp_best_effort(move tmp: std.r#test.TempDir) -> bool needs { std.
     }
 }
 
-priv fn check_1_auth_and_exec(addr: str, kp: Ed25519Keypair) -> str needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { BsshError } {
+priv fn check_1_auth_and_exec(addr: str, kp: Ed25519Keypair) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio } fails { BsshError } {
     let conn = ClientConn.connect(addr, kp)?
     let res: Result<str, BsshError> = try {
         // Case A: exit 0 + stdout
@@ -483,7 +483,7 @@ priv fn check_4_delta_sync_500(addr_str: str, kp: Ed25519Keypair, work_root: str
     }
 }
 
-priv fn check_5_killswitch_and_bind(addr_str: str, key_path: str, conn_count: Atomic<u64>) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+priv fn check_5_killswitch_and_bind(addr_str: str, key_path: str, conn_count: Atomic<u64>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
     // (a) Refuse 0.0.0.0 without --allow-public
     let pub_refused = (try { parse_listen_addr("0.0.0.0:2222", false)? }) is .Err(_)
     if !pub_refused {
@@ -522,7 +522,7 @@ priv fn check_6_run_single_flight_remote_filter(
     key_path: str,
     work_root: str,
     conn_count: Atomic<u64>,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
     let run_src = std.path.join(work_root, "run_sync_src")
     let run_dst = std.path.join(work_root, "run_sync_dst")
     try { std.sys.Fs.make_dir_all(run_src)? } catch { e => fail io_err(e) }
@@ -850,7 +850,7 @@ priv fn check_9_mcp_roundtrip_and_fail_open(
     key_path: str,
     work_root: str,
     conn_count: Atomic<u64>,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let cfg_path = std.path.join(work_root, "mcp_ssh_config")
     write_file_atomic_mode(
         cfg_path,
@@ -1846,7 +1846,7 @@ priv struct TortureCheck16Ctx {
 
 priv fn check_16_service_manifests_doctor_and_zero_arg_mcp(
     ctx: TortureCheck16Ctx,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let iso_dir = std.path.join(ctx.work_root, "iso_mcp_16")
     let iso_mux = std.path.join(iso_dir, "mux")
     try { std.sys.Fs.make_dir_all(iso_mux)? } catch { e => fail io_err(e) }
@@ -2029,7 +2029,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
 
     let stop_flag = Atomic.new(false)
     let conn_count = Atomic.new(0u64)
-    let checks: Vec<TortureCheckItem> = Vec.with_capacity(22)
+    let checks: Vec<TortureCheckItem> = Vec.with_capacity(23)
     let passed: u64 = 0
 
     // Transfer linear listeners cleanly into the daemon fork via one-shot channels
@@ -2349,6 +2349,20 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
                 checks.push(TortureCheckItem { name: "encrypted_port_tunnel_roundtrip", passed: true, detail, elapsed_ms: d22 })
             }
             .Err(e) => checks.push(TortureCheckItem { name: "encrypted_port_tunnel_roundtrip", passed: false, detail: "$e", elapsed_ms: d22 }),
+        }
+
+        // Check 23 (Hard Remote + Client Timeout Enforcement)
+        let t23 = std.perf.now_ns()
+        let r23: Result<str, BsshError> = try {
+            check_23_hard_timeout_enforcement(addr_str, key_path, auth_keys, root)?
+        }
+        let d23 = (std.perf.now_ns() - t23) / 1_000_000u64
+        match r23 {
+            .Ok(detail) => {
+                passed = passed + 1
+                checks.push(TortureCheckItem { name: "hard_timeout_remote_and_client", passed: true, detail, elapsed_ms: d23 })
+            }
+            .Err(e) => checks.push(TortureCheckItem { name: "hard_timeout_remote_and_client", passed: false, detail: "$e", elapsed_ms: d23 }),
         }
 
         stop_flag.store(true, std.sync.Ordering.Release)

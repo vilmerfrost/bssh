@@ -180,13 +180,13 @@ priv fn mcp_tool_result(id_raw: str, payload_json: str, is_error: bool) -> str {
 priv fn mcp_tools_list_json() -> str {
     let b = std.bytes.Bytes.with_capacity(6144)
     b.push_str("{\"tools\":[")
-    b.push_str("{\"name\":\"bssh_exec\",\"description\":\"Execute a command over an authenticated encrypted bssh session (addr/key optional; defaults to local daemon or host alias).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cmd\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"mux_sock\":{\"type\":\"string\"},\"ssh_config\":{\"type\":\"string\"},\"fallback_ssh\":{\"type\":\"boolean\"}}}},")
+    b.push_str("{\"name\":\"bssh_exec\",\"description\":\"Execute a command over an authenticated encrypted bssh session (addr/key optional; defaults to local daemon or host alias).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cmd\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"mux_sock\":{\"type\":\"string\"},\"ssh_config\":{\"type\":\"string\"},\"fallback_ssh\":{\"type\":\"boolean\"}}}},")
     b.push_str("{\"name\":\"bssh_sync\",\"description\":\"Content-addressed zstd delta sync from local_dir to remote_dir over encrypted bssh with secret fencing and optional workspace_lane isolation.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"local_dir\":{\"type\":\"string\"},\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"remote_dir\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"workspace_lane\":{\"type\":\"string\"},\"delete\":{\"type\":\"boolean\"},\"dry_run\":{\"type\":\"boolean\"}},\"required\":[\"local_dir\",\"remote_dir\"]}},")
-    b.push_str("{\"name\":\"bssh_run\",\"description\":\"Single-flight agent super-command: optional auto_pick host placement + workspace_lane isolation + delta sync + remote exec + optional daemon-side lossless-error log filter.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"group\":{\"type\":\"string\"},\"auto_pick\":{\"type\":\"boolean\"},\"need_ram_mb\":{\"type\":\"integer\"},\"workspace_lane\":{\"type\":\"string\"},\"async\":{\"type\":\"boolean\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cmd\":{\"type\":\"string\"},\"sync_local\":{\"type\":\"string\"},\"sync_remote\":{\"type\":\"string\"},\"sync_delete\":{\"type\":\"boolean\"},\"filter\":{\"type\":\"boolean\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"mux_sock\":{\"type\":\"string\"},\"ssh_config\":{\"type\":\"string\"},\"fallback_ssh\":{\"type\":\"boolean\"}}}},")
+    b.push_str("{\"name\":\"bssh_run\",\"description\":\"Single-flight agent super-command: optional auto_pick host placement + workspace_lane isolation + delta sync + remote exec + optional daemon-side lossless-error log filter.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"group\":{\"type\":\"string\"},\"auto_pick\":{\"type\":\"boolean\"},\"need_ram_mb\":{\"type\":\"integer\"},\"workspace_lane\":{\"type\":\"string\"},\"async\":{\"type\":\"boolean\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cmd\":{\"type\":\"string\"},\"sync_local\":{\"type\":\"string\"},\"sync_remote\":{\"type\":\"string\"},\"sync_delete\":{\"type\":\"boolean\"},\"filter\":{\"type\":\"boolean\"},\"cwd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"mux_sock\":{\"type\":\"string\"},\"ssh_config\":{\"type\":\"string\"},\"fallback_ssh\":{\"type\":\"boolean\"}}}},")
     b.push_str("{\"name\":\"bssh_pick_host\",\"description\":\"Query live sub-millisecond daemon telemetry across a fleet group and pick the least-loaded, highest-headroom, lowest-RTT eligible host.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"group\":{\"type\":\"string\"},\"need_ram_mb\":{\"type\":\"integer\"},\"key\":{\"type\":\"string\"}}}},")
     b.push_str("{\"name\":\"bssh_jobs\",\"description\":\"List active/recent brokered jobs or fetch logs for a specific job_id on a host daemon.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"logs\"]},\"job_id\":{\"type\":\"string\"}}}},")
     b.push_str("{\"name\":\"bssh_cancel\",\"description\":\"Cancel a running brokered job by job_id with clean process-group SIGTERM->SIGKILL teardown (0 zombies).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"job_id\":{\"type\":\"string\"}},\"required\":[\"job_id\"]}},")
-    b.push_str("{\"name\":\"bssh_group_run\",\"description\":\"Execute a command concurrently across all hosts in a @group from fleet.toml, returning grouped per-host output and exit codes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"group\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cmd\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"filter\":{\"type\":\"boolean\"},\"key\":{\"type\":\"string\"}},\"required\":[\"group\"]}},")
+    b.push_str("{\"name\":\"bssh_group_run\",\"description\":\"Execute a command concurrently across all hosts in a @group from fleet.toml, returning grouped per-host output and exit codes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"group\":{\"type\":\"string\"},\"argv\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"cmd\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"filter\":{\"type\":\"boolean\"},\"key\":{\"type\":\"string\"}},\"required\":[\"group\"]}},")
     b.push_str("{\"name\":\"bssh_clip\",\"description\":\"Read or write the encrypted cross-machine clipboard on local or any fleet host (256 KB cap, secret-free hygiene).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"get\",\"set\"]},\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}}}},")
     b.push_str("{\"name\":\"bssh_sessions\",\"description\":\"Manage persistent daemon-owned PTY sessions (list, open, kill; addr/key optional and default to local daemon).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"},\"addr\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"open\",\"kill\"]},\"session\":{\"type\":\"string\"},\"shell\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},\"rows\":{\"type\":\"integer\"},\"cols\":{\"type\":\"integer\"}}}},")
     b.push_str("{\"name\":\"bssh_hosts\",\"description\":\"Read-only listing/resolution of host aliases from fleet.toml, hosts.toml and OpenSSH config (never reads private keys).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ssh_config\":{\"type\":\"string\"},\"alias\":{\"type\":\"string\"}}}},")
@@ -252,12 +252,20 @@ priv fn get_opt_bool_safe(c: std.json.Cursor, key: str) -> bool fails { BsshErro
     opt ?? false
 }
 
+priv fn get_opt_timeout_ms_safe(c: std.json.Cursor) -> u64 fails { BsshError } {
+    let dur = get_opt_str_safe(c, "timeout")?
+    if !dur.is_empty() {
+        return parse_timeout_duration_ms(dur)?
+    }
+    get_opt_u64_safe(c, "timeout_ms")?
+}
+
 priv fn handle_tool_call(
     id_raw: str,
     tool_name: str,
     args: std.json.Cursor,
     cfg: McpConfig,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
     // Honor BSSH_OFF=1 cleanly across all MCP tool calls (0 daemon connections, 0 crashes!)
     let ks: Result<(), BsshError> = try { check_killswitch()? }
     if ks is .Err(BsshError.Bypassed { reason }) {
@@ -328,7 +336,7 @@ priv fn handle_tool_call(
         let res: Result<str, BsshError> = try {
             let (addr, key, host_fb, eff_cfg) = mcp_resolve_endpoint(args, cfg)?
             let cwd = get_opt_str_safe(args, "cwd")?
-            let timeout_ms = get_opt_u64_safe(args, "timeout_ms")?
+            let timeout_ms = get_opt_timeout_ms_safe(args)?
             let mux_sock = get_opt_str_safe(args, "mux_sock")?
             let fallback_ssh = get_opt_bool_safe(args, "fallback_ssh")? || host_fb
             let argv = parse_argv_from_args(args)?
@@ -438,7 +446,7 @@ priv fn handle_tool_call(
                 fail BsshError.Config { msg: "bssh_group_run requires 'group'" }
             }
             let cwd = get_opt_str_safe(args, "cwd")?
-            let timeout_ms = get_opt_u64_safe(args, "timeout_ms")?
+            let timeout_ms = get_opt_timeout_ms_safe(args)?
             let filter = get_opt_bool_safe(args, "filter")?
             let key_arg = get_opt_str_safe(args, "key")?
             let argv = parse_argv_from_args(args)?
@@ -546,7 +554,7 @@ priv fn handle_tool_call(
             let sync_delete = get_opt_bool_safe(args, "sync_delete")?
             let filter = get_opt_bool_safe(args, "filter")?
             let cwd = get_opt_str_safe(args, "cwd")?
-            let timeout_ms = get_opt_u64_safe(args, "timeout_ms")?
+            let timeout_ms = get_opt_timeout_ms_safe(args)?
             let mux_sock = get_opt_str_safe(args, "mux_sock")?
             let fallback_ssh = get_opt_bool_safe(args, "fallback_ssh")? || host_fb
             let argv = parse_argv_from_args(args)?
@@ -686,7 +694,7 @@ priv fn handle_tool_call(
 pub fn mcp_handle_message(
     raw_json: str,
     cfg: McpConfig,
-) -> Option<str> needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
+) -> Option<str> needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
     let trimmed = raw_json.trim()
     if trimmed.is_empty() {
         return .None
@@ -894,7 +902,7 @@ pub fn format_mcp_response(resp_json: str, use_content_length: bool) -> str {
 pub fn mcp_process_stream_bytes(
     input: [u8],
     cfg: McpConfig,
-) -> Vec<u8> needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
+) -> Vec<u8> needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
     let rbuf = std.bytes.Bytes.with_capacity(input.len())
     rbuf.push_bytes(input)
     let out = std.bytes.Bytes.with_capacity(1024)
@@ -910,7 +918,7 @@ pub fn mcp_process_stream_bytes(
 }
 
 /// Runs the live stdio JSON-RPC 2.0 MCP server (`bssh mcp`).
-pub fn run_mcp_stdio(cfg: McpConfig) needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+pub fn run_mcp_stdio(cfg: McpConfig) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let rbuf = std.bytes.Bytes.with_capacity(8192)
     while true {
         // Process all complete buffered frames first

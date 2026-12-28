@@ -73,17 +73,20 @@ linux = ["home-pc", "vps-1"]
 ## `@groups` Fan-Out, Auto-Pick Job Broker, Per-Lane Workspaces & Safe Sudo
 
 ```sh
-./bssh exec @vps -- uname -a                                       # parallel @group fan-out via PoolTasks
-./bssh run @linux --filter -- blood test                           # parallel @group run with daemon-side log filter
+./bssh exec --timeout 5s vps-1 -- uname -a                         # hard remote + client deadline (500ms, 5s, 2m, 1h, or bare seconds; exit 124 on timeout)
+./bssh exec @vps --timeout 30s -- uname -a                         # parallel @group fan-out via PoolTasks
+./bssh run @linux --timeout 2m --filter -- blood test              # parallel @group run with daemon-side log filter
 ./bssh update @linux --dry-run                                     # parallel OS update preview across @group
 ./bssh pick-host --group linux --need-ram-mb 4096 --json           # <1 ms live telemetry host placement
 ./bssh run --group linux --auto-pick --workspace-lane lane-1 \
-  --sync ./app:/srv/app --filter -- blood test                     # auto-placed, CoW-isolated per-lane agent run
+  --sync ./app:/srv/app --timeout 5m --filter -- blood test        # auto-placed, CoW-isolated per-lane agent run
 ./bssh jobs                                                        # list active/recent brokered jobs
 ./bssh job-logs <job_id>                                           # fetch job logs & status
 ./bssh cancel <job_id>                                             # clean process-group SIGTERM->SIGKILL (0 zombies!)
 ./bssh sudo --dry-run -- /usr/bin/id                               # daemon-enforced safe sudo (default-deny, root-only, 1-cmd, 0 secret echo)
 ```
+
+**Hard timeouts (`--timeout <duration>` / `--timeout-ms <ms>`):** Accepts human durations (`500ms`, `5s`, `2m`, `1h`, or bare seconds like `30`; rejects `<= 0` with exit `2`). Enforced on BOTH the remote daemon (kills the entire child process group via `SIGTERM` -> grace -> `SIGKILL` with `0` orphans) AND the client socket (`poll` read/connect deadline so frozen hosts or older daemons can never wedge a caller). Timed-out runs report the timeout clearly, emit `"timed_out": true` in `--json`, and exit `124` (matching GNU `timeout`).
 
 ## Encrypted Port Tunnels, Cross-Machine Clipboard & Drop-in Shorthand
 
@@ -111,7 +114,7 @@ MCP exposes `bssh_exec`, `bssh_sync`, `bssh_run` (with `group`, `auto_pick`, `ne
 
 ```sh
 blood check && blood lint && blood test
-./bssh torture-check --all                                         # 22/22 isolated multi-daemon loopback torture checks
+./bssh torture-check --all                                         # 23/23 isolated multi-daemon loopback torture checks
 ```
 
 [Design](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md)

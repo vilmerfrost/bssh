@@ -1628,7 +1628,7 @@ priv fn handle_federated_hosts_api(
     pty_mgr: view Mutex<PtyManager>,
     hub_pool: view Mutex<HubClientPool>,
     policy: DaemonPolicy,
-) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } {
     if !req.path.starts_with("/api/hosts/") || req.path.len() <= 11 {
         return false
     }
@@ -1886,7 +1886,11 @@ priv fn handle_federated_hosts_api(
             }
             match er_res {
                 .Ok(er) => {
-                    hub_pool_checkin(hub_pool, host_name, tp.0, move conn)
+                    if er.timed_out && er.remote_elapsed_us == 0 {
+                        ClientConn.close(move conn)
+                    } else {
+                        hub_pool_checkin(hub_pool, host_name, tp.0, move conn)
+                    }
                     er
                 }
                 .Err(e) => {
@@ -1935,7 +1939,7 @@ pub fn handle_web_connection(
     hub_pool: view Mutex<HubClientPool>,
     policy: DaemonPolicy,
     last_activity_ns: Atomic<u64>,
-) needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks, PtyShim } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks, PtyShim } {
     defer std.sys.Net.close_quiet(move fd)
     let nb_ok = try {
         std.sys.Net.set_nonblocking(fd, false)?

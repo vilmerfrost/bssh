@@ -450,7 +450,7 @@ pub fn execute_filtered_stream_request(
     tx_lock: view Mutex<CipherState>,
     stream_id: u32,
     payload: [u8],
-) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+) needs { std.sys.Net, std.sys.Process, std.sys.Fs, PtyShim } {
     let start_ns = std.perf.now_ns()
     let req_res: Result<FilteredExecReq, BsshError> = try { decode_filtered_exec_req(payload)? }
     let .Ok(req) = req_res else {
@@ -470,13 +470,16 @@ pub fn execute_filtered_stream_request(
         return
     }
 
+    let tmo_ns = timeout_ms_to_ns(req.timeout_ms)
+    let deadline_ns: u64 = if tmo_ns > 0 { start_ns + tmo_ns } else { 0u64 }
+
     let cmd = std.sys.Command {
         program: req.argv[0].clone(),
         args: if req.argv.len() > 1 { req.argv.slice(1, req.argv.len()) } else { Vec.new() },
         cwd: req.cwd.clone(),
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
-        timeout_ns: req.timeout_ms * 1_000_000u64,
+        timeout_ns: tmo_ns,
     }
     let spawn_opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
@@ -515,7 +518,16 @@ pub fn execute_filtered_stream_request(
 
     while true {
         out_chunk.clear()
-        let rd_res: Result<u64, std.sys.IoError> = try { child.read_stdout_some(mut out_chunk)? }
+        let rd_res: Result<u64, std.sys.IoError> = if deadline_ns > 0 {
+            let now = std.perf.now_ns()
+            if now >= deadline_ns {
+                timed_out = true
+                break
+            }
+            try { child.read_stdout_within(mut out_chunk, deadline_ns - now)? }
+        } else {
+            try { child.read_stdout_some(mut out_chunk)? }
+        }
         match rd_res {
             .Ok(n) => {
                 if n > 0 {
@@ -542,7 +554,16 @@ pub fn execute_filtered_stream_request(
     if !timed_out {
         while true {
             err_chunk.clear()
-            let erd_res: Result<u64, std.sys.IoError> = try { child.read_stderr_some(mut err_chunk)? }
+            let erd_res: Result<u64, std.sys.IoError> = if deadline_ns > 0 {
+                let now = std.perf.now_ns()
+                if now >= deadline_ns {
+                    timed_out = true
+                    break
+                }
+                try { child.read_stderr_within(mut err_chunk, deadline_ns - now)? }
+            } else {
+                try { child.read_stderr_some(mut err_chunk)? }
+            }
             match erd_res {
                 .Ok(n) => {
                     if n == 0 {
@@ -560,8 +581,30 @@ pub fn execute_filtered_stream_request(
         }
     }
 
+    if !timed_out && deadline_ns > 0 {
+        let now = std.perf.now_ns()
+        if now >= deadline_ns {
+            timed_out = true
+        } else {
+            let w_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                child.wait_within(deadline_ns - now)?
+            }
+            match w_res {
+                .Ok(.Some(_)) => (),
+                .Ok(.None) => {
+                    timed_out = true
+                }
+                .Err(ioe) => {
+                    if ioe.kind is .TimedOut {
+                        timed_out = true
+                    }
+                }
+            }
+        }
+    }
+
     let exit_code: u8 = if timed_out {
-        std.sys.IoChild.abort(move child)
+        terminate_io_child_pgid(move child)
         124u8
     } else {
         let ex_res: Result<std.sys.Exit, std.sys.IoError> = try {
@@ -618,7 +661,7 @@ pub fn execute_filtered_stream_request(
         lines_kept,
         error_lines,
         raw_log_path,
-        err_msg: if timed_out { "command timed out" } else { "" },
+        err_msg: if timed_out { "command timed out after ${req.timeout_ms}ms" } else { "" },
     }
     let _ = send_best_effort(fd, tx_lock, FT_EXEC_FILTERED_EXIT, 0u16, stream_id, encode_filtered_exec_exit(ex_msg))
 }
@@ -676,20 +719,107 @@ pub fn parse_run_sync_spec(spec: str) -> (str, str) fails { BsshError } {
     (local_dir, remote_dir)
 }
 
+priv fn run_close_poller_quiet(mut p: std.sys.Poller) -> bool needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.close(mut p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn run_set_nonblocking_quiet(fd: std.os.Fd, on: bool) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.set_nonblocking(fd, on)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn filtered_client_timeout_exit(timeout_ms: u64, elapsed_us: u64, raw_bytes: u64) -> FilteredExecExit {
+    FilteredExecExit {
+        code: 124u8,
+        timed_out: true,
+        elapsed_us,
+        bytes_raw: raw_bytes,
+        bytes_wire: raw_bytes,
+        lines_raw: 0,
+        lines_kept: 0,
+        error_lines: 0,
+        raw_log_path: "",
+        err_msg: "command timed out after ${timeout_ms}ms (client deadline)",
+    }
+}
+
 /// Captures daemon-filtered stdout/stderr in memory without touching `std.sys.Stdio` (safe inside `PoolTasks` workers).
-pub fn ClientConn.exec_filtered_capture(
+pub fn ClientConn.exec_filtered_capture_deadline(
     mut c: ClientConn,
     req: FilteredExecReq,
-) -> (Vec<u8>, Vec<u8>, FilteredExecExit) needs { std.sys.Net } fails { BsshError } {
+    explicit_deadline_ns: u64,
+) -> (Vec<u8>, Vec<u8>, FilteredExecExit) needs { std.sys.Net, std.sys.Poll } fails { BsshError } {
     let sid = c.next_stream
     c.next_stream = c.next_stream + 1u32
+    let t0 = std.perf.now_ns()
+    let deadline_ns: u64 = if explicit_deadline_ns > 0 {
+        explicit_deadline_ns
+    } else if req.timeout_ms > 0 {
+        t0 + timeout_ms_to_ns(req.timeout_ms + client_timeout_grace_ms(req.timeout_ms))
+    } else {
+        0u64
+    }
     let wire = encode_filtered_exec_req(req)
     write_encrypted_frame(c.fd, mut c.tx, FT_EXEC_FILTERED_REQ, 0u16, sid, wire)?
 
     let stdout_buf = std.bytes.Bytes.with_capacity(1024)
     let stderr_buf = std.bytes.Bytes.with_capacity(256)
+
+    if deadline_ns == 0 {
+        while true {
+            let frame = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+            if frame.frame_type == FT_EXEC_STDOUT {
+                stdout_buf.push_bytes(frame.payload)
+            } else if frame.frame_type == FT_EXEC_STDERR {
+                stderr_buf.push_bytes(frame.payload)
+            } else if frame.frame_type == FT_EXEC_FILTERED_EXIT {
+                let ex = decode_filtered_exec_exit(frame.payload)?
+                return (stdout_buf.into_vec(), stderr_buf.into_vec(), ex)
+            } else if frame.frame_type == FT_ERROR {
+                let msg = std.text.from_utf8_lossy(frame.payload)
+                fail BsshError.Proto { msg: "remote error: $msg" }
+            } else {
+                fail BsshError.Proto { msg: "unexpected frame during filtered exec: ${frame.frame_type}" }
+            }
+        }
+        fail BsshError.Proto { msg: "filtered exec stream ended without exit frame" }
+    }
+
+    let poller = try { std.sys.Poll.open()? } catch { e => fail io_err(e) }
+    defer { let _ = run_close_poller_quiet(mut poller) }
+    try {
+        std.sys.Poll.register_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    } catch {
+        e => fail io_err(e)
+    }
+    try { std.sys.Net.set_nonblocking(c.fd, true)? } catch { e => fail io_err(e) }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let client_timed_out = false
+    defer {
+        if !client_timed_out {
+            let _ = run_set_nonblocking_quiet(c.fd, false)
+        }
+    }
+
     while true {
-        let frame = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+        let fr_opt = read_encrypted_frame_deadline(c.fd, mut c.rbuf, mut c.rx, deadline_ns, mut poller, mut events)?
+        let .Some(frame) = fr_opt else {
+            client_timed_out = true
+            let out_v = stdout_buf.into_vec()
+            let err_v = stderr_buf.into_vec()
+            let rb = out_v.len() + err_v.len()
+            let ex = filtered_client_timeout_exit(req.timeout_ms, (std.perf.now_ns() - t0) / 1000u64, rb)
+            return (move out_v, move err_v, ex)
+        }
         if frame.frame_type == FT_EXEC_STDOUT {
             stdout_buf.push_bytes(frame.payload)
         } else if frame.frame_type == FT_EXEC_STDERR {
@@ -707,20 +837,89 @@ pub fn ClientConn.exec_filtered_capture(
     fail BsshError.Proto { msg: "filtered exec stream ended without exit frame" }
 }
 
-pub fn ClientConn.exec_filtered_direct(
+pub fn ClientConn.exec_filtered_capture(
+    mut c: ClientConn,
+    req: FilteredExecReq,
+) -> (Vec<u8>, Vec<u8>, FilteredExecExit) needs { std.sys.Net, std.sys.Poll } fails { BsshError } {
+    c.exec_filtered_capture_deadline(req, 0u64)?
+}
+
+pub fn ClientConn.exec_filtered_direct_deadline(
     mut c: ClientConn,
     req: FilteredExecReq,
     stream_to_stdio: bool,
-) -> (Vec<u8>, Vec<u8>, FilteredExecExit) needs { std.sys.Net, std.sys.Stdio } fails { BsshError } {
+    explicit_deadline_ns: u64,
+) -> (Vec<u8>, Vec<u8>, FilteredExecExit) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { BsshError } {
     let sid = c.next_stream
     c.next_stream = c.next_stream + 1u32
+    let t0 = std.perf.now_ns()
+    let deadline_ns: u64 = if explicit_deadline_ns > 0 {
+        explicit_deadline_ns
+    } else if req.timeout_ms > 0 {
+        t0 + timeout_ms_to_ns(req.timeout_ms + client_timeout_grace_ms(req.timeout_ms))
+    } else {
+        0u64
+    }
     let wire = encode_filtered_exec_req(req)
     write_encrypted_frame(c.fd, mut c.tx, FT_EXEC_FILTERED_REQ, 0u16, sid, wire)?
 
     let stdout_buf = std.bytes.Bytes.with_capacity(1024)
     let stderr_buf = std.bytes.Bytes.with_capacity(256)
+
+    if deadline_ns == 0 {
+        while true {
+            let frame = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+            if frame.frame_type == FT_EXEC_STDOUT {
+                if stream_to_stdio {
+                    try { std.sys.Stdio.write_out(frame.payload)? } catch { e => fail io_err(e) }
+                } else {
+                    stdout_buf.push_bytes(frame.payload)
+                }
+            } else if frame.frame_type == FT_EXEC_STDERR {
+                if stream_to_stdio {
+                    try { std.sys.Stdio.write_err_bytes(frame.payload)? } catch { e => fail io_err(e) }
+                } else {
+                    stderr_buf.push_bytes(frame.payload)
+                }
+            } else if frame.frame_type == FT_EXEC_FILTERED_EXIT {
+                let ex = decode_filtered_exec_exit(frame.payload)?
+                return (stdout_buf.into_vec(), stderr_buf.into_vec(), ex)
+            } else if frame.frame_type == FT_ERROR {
+                let msg = std.text.from_utf8_lossy(frame.payload)
+                fail BsshError.Proto { msg: "remote error: $msg" }
+            } else {
+                fail BsshError.Proto { msg: "unexpected frame during filtered exec: ${frame.frame_type}" }
+            }
+        }
+        fail BsshError.Proto { msg: "filtered exec stream ended without exit frame" }
+    }
+
+    let poller = try { std.sys.Poll.open()? } catch { e => fail io_err(e) }
+    defer { let _ = run_close_poller_quiet(mut poller) }
+    try {
+        std.sys.Poll.register_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    } catch {
+        e => fail io_err(e)
+    }
+    try { std.sys.Net.set_nonblocking(c.fd, true)? } catch { e => fail io_err(e) }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let client_timed_out = false
+    defer {
+        if !client_timed_out {
+            let _ = run_set_nonblocking_quiet(c.fd, false)
+        }
+    }
+
     while true {
-        let frame = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+        let fr_opt = read_encrypted_frame_deadline(c.fd, mut c.rbuf, mut c.rx, deadline_ns, mut poller, mut events)?
+        let .Some(frame) = fr_opt else {
+            client_timed_out = true
+            let out_v = stdout_buf.into_vec()
+            let err_v = stderr_buf.into_vec()
+            let rb = out_v.len() + err_v.len()
+            let ex = filtered_client_timeout_exit(req.timeout_ms, (std.perf.now_ns() - t0) / 1000u64, rb)
+            return (move out_v, move err_v, ex)
+        }
         if frame.frame_type == FT_EXEC_STDOUT {
             if stream_to_stdio {
                 try { std.sys.Stdio.write_out(frame.payload)? } catch { e => fail io_err(e) }
@@ -746,20 +945,82 @@ pub fn ClientConn.exec_filtered_direct(
     fail BsshError.Proto { msg: "filtered exec stream ended without exit frame" }
 }
 
+pub fn ClientConn.exec_filtered_direct(
+    mut c: ClientConn,
+    req: FilteredExecReq,
+    stream_to_stdio: bool,
+) -> (Vec<u8>, Vec<u8>, FilteredExecExit) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { BsshError } {
+    c.exec_filtered_direct_deadline(req, stream_to_stdio, 0u64)?
+}
+
 pub fn exec_filtered_via_mux_fd(
     move mfd: std.os.Fd,
     req: FilteredExecReq,
     stream_to_stdio: bool,
-) -> (Vec<u8>, Vec<u8>, FilteredExecExit) needs { std.sys.Net, std.sys.Stdio } fails { BsshError } {
+) -> (Vec<u8>, Vec<u8>, FilteredExecExit) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { BsshError } {
     defer std.sys.Net.close_quiet(move mfd)
+    let t0 = std.perf.now_ns()
+    let deadline_ns: u64 = if req.timeout_ms > 0 {
+        t0 + timeout_ms_to_ns(req.timeout_ms + client_timeout_grace_ms(req.timeout_ms))
+    } else {
+        0u64
+    }
     let wire = encode_filtered_exec_req(req)
     write_plain_frame(mfd, FT_EXEC_FILTERED_REQ, 0u16, 1u32, wire)?
 
     let rbuf = std.bytes.Bytes.with_capacity(4096)
     let stdout_buf = std.bytes.Bytes.with_capacity(1024)
     let stderr_buf = std.bytes.Bytes.with_capacity(256)
+
+    if deadline_ns == 0 {
+        while true {
+            let (_hdr, ph, payload) = read_raw_frame(mfd, mut rbuf)?
+            if ph.frame_type == FT_EXEC_STDOUT {
+                if stream_to_stdio {
+                    try { std.sys.Stdio.write_out(payload)? } catch { e => fail io_err(e) }
+                } else {
+                    stdout_buf.push_bytes(payload)
+                }
+            } else if ph.frame_type == FT_EXEC_STDERR {
+                if stream_to_stdio {
+                    try { std.sys.Stdio.write_err_bytes(payload)? } catch { e => fail io_err(e) }
+                } else {
+                    stderr_buf.push_bytes(payload)
+                }
+            } else if ph.frame_type == FT_EXEC_FILTERED_EXIT {
+                let ex = decode_filtered_exec_exit(payload)?
+                return (stdout_buf.into_vec(), stderr_buf.into_vec(), ex)
+            } else if ph.frame_type == FT_ERROR {
+                let msg = std.text.from_utf8_lossy(payload)
+                fail BsshError.Proto { msg: "mux error: $msg" }
+            } else {
+                fail BsshError.Proto { msg: "unexpected mux frame during filtered exec: ${ph.frame_type}" }
+            }
+        }
+        fail BsshError.Proto { msg: "mux filtered exec stream ended without exit frame" }
+    }
+
+    let poller = try { std.sys.Poll.open()? } catch { e => fail io_err(e) }
+    defer { let _ = run_close_poller_quiet(mut poller) }
+    try {
+        std.sys.Poll.register_fd(mut poller, mfd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    } catch {
+        e => fail io_err(e)
+    }
+    try { std.sys.Net.set_nonblocking(mfd, true)? } catch { e => fail io_err(e) }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+
     while true {
-        let (_hdr, ph, payload) = read_raw_frame(mfd, mut rbuf)?
+        let fr_opt = read_raw_frame_deadline(mfd, mut rbuf, deadline_ns, mut poller, mut events)?
+        let .Some(raw) = fr_opt else {
+            let out_v = stdout_buf.into_vec()
+            let err_v = stderr_buf.into_vec()
+            let rb = out_v.len() + err_v.len()
+            let ex = filtered_client_timeout_exit(req.timeout_ms, (std.perf.now_ns() - t0) / 1000u64, rb)
+            return (move out_v, move err_v, ex)
+        }
+        let ph = raw.1
+        let payload = move raw.2
         if ph.frame_type == FT_EXEC_STDOUT {
             if stream_to_stdio {
                 try { std.sys.Stdio.write_out(payload)? } catch { e => fail io_err(e) }
@@ -794,7 +1055,7 @@ pub fn run_single_flight(
     opts: RunOptions,
     argv: Vec<str>,
     stream_to_stdio: bool,
-) -> RunResult needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+) -> RunResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
     check_killswitch()?
     let total_t0 = std.perf.now_ns()
 
@@ -926,7 +1187,34 @@ pub fn run_single_flight(
 
     // Single-flight authenticated encrypted session (lane prep + sync + exec + remote-filter over ONE TCP connection!)
     let kp = load_ed25519_keypair(key_path)?
-    let conn = ClientConn.connect(addr_str, kp)?
+    let conn_deadline_ns: u64 = if opts.timeout_ms > 0 { total_t0 + timeout_ms_to_ns(opts.timeout_ms) } else { 0u64 }
+    let conn_opt = ClientConn.connect_deadline(addr_str, kp, conn_deadline_ns)?
+    let .Some(conn) = conn_opt else {
+        let total_ms = (std.perf.now_ns() - total_t0) / 1_000_000u64
+        return RunResult {
+            exit_code: 124u8,
+            timed_out: true,
+            filtered: opts.filter,
+            used_ssh_fallback: false,
+            stdout: Vec.new(),
+            stderr: Vec.new(),
+            bytes_raw: 0,
+            bytes_wire: 0,
+            bytes_saved_pct: 0.0,
+            lines_raw: 0,
+            lines_kept: 0,
+            error_lines: 0,
+            raw_log_path: "",
+            sync_performed: false,
+            sync_files_transferred: 0,
+            sync_files_skipped: 0,
+            sync_ms: 0,
+            exec_ms: 0,
+            total_ms,
+            err_msg: "connection timed out after ${opts.timeout_ms}ms (client deadline)",
+            workspace_dir: "",
+        }
+    }
     let res: Result<RunResult, BsshError> = try {
         let sync_ms: u64 = 0
         let sync_transferred: u64 = 0

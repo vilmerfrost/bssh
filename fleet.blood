@@ -704,7 +704,7 @@ priv fn exec_on_one_group_host(
     cwd: str,
     timeout_ms: u64,
     filter: bool,
-) -> GroupHostExecResult needs { std.sys.Net, std.sys.Random, std.sys.Fs } {
+) -> GroupHostExecResult needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs } {
     let t0 = std.perf.now_ns()
     let eff_key = if !h.key.is_empty() { h.key.clone() } else { default_key.clone() }
     if h.ssh_fallback || h.addr.is_empty() {
@@ -746,9 +746,28 @@ priv fn exec_on_one_group_host(
             err_msg: emsg,
         }
     }
-    let conn_res: Result<ClientConn, BsshError> = try { ClientConn.connect(h.addr, kp)? }
+    let conn_deadline_ns: u64 = if timeout_ms > 0 { t0 + timeout_ms_to_ns(timeout_ms) } else { 0u64 }
+    let conn_res: Result<Option<ClientConn>, BsshError> = try { ClientConn.connect_deadline(h.addr, kp, conn_deadline_ns)? }
     let conn = match move conn_res {
-        .Ok(c) => move c,
+        .Ok(.Some(c)) => move c,
+        .Ok(.None) => {
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+            return GroupHostExecResult {
+                host: h.name.clone(),
+                addr: h.addr.clone(),
+                ok: false,
+                exit_code: 124u8,
+                timed_out: true,
+                filtered: filter,
+                stdout: "",
+                stderr: "",
+                bytes_raw: 0,
+                bytes_wire: 0,
+                bytes_saved_pct: 0.0,
+                elapsed_ms,
+                err_msg: "connection timed out after ${timeout_ms}ms (client deadline)",
+            }
+        }
         .Err(e) => {
             let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000u64
             return GroupHostExecResult {
@@ -851,7 +870,7 @@ pub fn run_group_exec(
     timeout_ms: u64,
     filter: bool,
     key_override: str,
-) -> GroupExecReport needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) -> GroupExecReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
     check_killswitch()?
     let t0 = std.perf.now_ns()
     let paths = resolve_bssh_paths_for(config_dir_override)
@@ -902,7 +921,7 @@ pub fn run_group_update(
     group_spec: str,
     dry_run: bool,
     key_override: str,
-) -> GroupExecReport needs { std.sys.Env, std.sys.Net, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) -> GroupExecReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
     let sh_cmd = if dry_run {
         r#"os=$(uname -s); if [ "$os" = "Darwin" ]; then echo "[dry-run] macOS: brew update && brew outdated"; elif command -v apt-get >/dev/null 2>&1; then echo "[dry-run] Linux/apt: apt-get update && apt-get -s upgrade"; elif command -v dnf >/dev/null 2>&1; then echo "[dry-run] Linux/dnf: dnf check-update"; else echo "[dry-run] $os: no supported package manager detected"; fi"#
     } else {

@@ -138,12 +138,48 @@ priv fn close_poller_best_effort(mut p: std.sys.Poller) -> bool needs { std.sys.
     }
 }
 
+/// Cleanly terminates a timed-out or orphaned `IoChild` process group:
+/// sends `SIGTERM` to `-pgid` and `pid`, waits a brief grace window (up to ~100ms, exiting early
+/// as soon as the leader is reaped and no process remains in `-pgid`), then escalates to `SIGKILL`
+/// and calls `IoChild.abort` to close pipes and guarantee 0 zombies & 0 orphan grandchildren.
+pub fn terminate_io_child_pgid(move child: std.sys.IoChild) needs { std.sys.Process, PtyShim } {
+    let pid = child.pid().to_i32()
+    if pid > 0 {
+        // 1. Graceful SIGTERM (kind=1) to entire process group
+        let _ = PtyShim.signal_pgid(pid, 1i32)
+        let dummy: [i32; 1] = [-1i32]
+        let ready: [u8; 1] = [0u8]
+        let leader_reaped = false
+        for _ in 0..10 {
+            if !leader_reaped {
+                let tw: Option<std.sys.Exit> = try {
+                    child.try_wait()?
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if tw is .Some(_) {
+                    leader_reaped = true
+                }
+            }
+            let alive = PtyShim.signal_pgid(pid, 0i32)
+            if leader_reaped && alive == 0 {
+                break
+            }
+            let _ = PtyShim.poll_many(dummy, 0u32, 10i32, mut ready)
+        }
+        // 2. Escalate to SIGKILL (kind=2) for any remaining members of the process group
+        let _ = PtyShim.signal_pgid(pid, 2i32)
+    }
+    // 3. Close all pipes, ensure -pgid is gone, and reap leader cleanly
+    std.sys.IoChild.abort(move child)
+}
+
 priv fn execute_stream_request(
     fd: std.os.Fd,
     tx_lock: view Mutex<CipherState>,
     stream_id: u32,
     payload: [u8],
-) needs { std.sys.Net, std.sys.Process } {
+) needs { std.sys.Net, std.sys.Process, PtyShim } {
     let start_ns = std.perf.now_ns()
     let req_res: Result<ExecReq, BsshError> = try { decode_exec_req(payload)? }
     let .Ok(req) = req_res else {
@@ -152,13 +188,16 @@ priv fn execute_stream_request(
         return
     }
 
+    let tmo_ns = timeout_ms_to_ns(req.timeout_ms)
+    let deadline_ns: u64 = if tmo_ns > 0 { start_ns + tmo_ns } else { 0u64 }
+
     let cmd = std.sys.Command {
         program: req.argv[0].clone(),
         args: if req.argv.len() > 1 { req.argv.slice(1, req.argv.len()) } else { Vec.new() },
         cwd: req.cwd.clone(),
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
-        timeout_ns: req.timeout_ms * 1_000_000u64,
+        timeout_ns: tmo_ns,
     }
     let spawn_opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Null,
@@ -188,10 +227,19 @@ priv fn execute_stream_request(
     let timed_out = false
     let net_broken = false
 
-    // Stream stdout chunks directly while draining stderr non-blockingly to prevent pipe deadlock
+    // Stream stdout chunks directly while draining stderr non-blockingly and enforcing total deadline
     while true {
         out_buf.clear()
-        let rd_res: Result<u64, std.sys.IoError> = try { child.read_stdout_some(mut out_buf)? }
+        let rd_res: Result<u64, std.sys.IoError> = if deadline_ns > 0 {
+            let now = std.perf.now_ns()
+            if now >= deadline_ns {
+                timed_out = true
+                break
+            }
+            try { child.read_stdout_within(mut out_buf, deadline_ns - now)? }
+        } else {
+            try { child.read_stdout_some(mut out_buf)? }
+        }
         match rd_res {
             .Ok(n) => {
                 if n > 0 {
@@ -229,7 +277,16 @@ priv fn execute_stream_request(
     if !timed_out && !net_broken {
         while true {
             err_buf.clear()
-            let erd_res: Result<u64, std.sys.IoError> = try { child.read_stderr_some(mut err_buf)? }
+            let erd_res: Result<u64, std.sys.IoError> = if deadline_ns > 0 {
+                let now = std.perf.now_ns()
+                if now >= deadline_ns {
+                    timed_out = true
+                    break
+                }
+                try { child.read_stderr_within(mut err_buf, deadline_ns - now)? }
+            } else {
+                try { child.read_stderr_some(mut err_buf)? }
+            }
             match erd_res {
                 .Ok(n) => {
                     if n == 0 {
@@ -253,8 +310,32 @@ priv fn execute_stream_request(
         }
     }
 
+    // If child closed stdout/stderr early while still running, wait up to remaining deadline so we
+    // can still perform graceful SIGTERM -> grace -> SIGKILL on the process group if it overruns.
+    if !timed_out && !net_broken && deadline_ns > 0 {
+        let now = std.perf.now_ns()
+        if now >= deadline_ns {
+            timed_out = true
+        } else {
+            let w_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                child.wait_within(deadline_ns - now)?
+            }
+            match w_res {
+                .Ok(.Some(_)) => (),
+                .Ok(.None) => {
+                    timed_out = true
+                }
+                .Err(ioe) => {
+                    if ioe.kind is .TimedOut {
+                        timed_out = true
+                    }
+                }
+            }
+        }
+    }
+
     let exit_code: u8 = if timed_out || net_broken {
-        std.sys.IoChild.abort(move child)
+        terminate_io_child_pgid(move child)
         if timed_out { 124u8 } else { 1u8 }
     } else {
         let ex_res: Result<std.sys.Exit, std.sys.IoError> = try {
@@ -279,7 +360,7 @@ priv fn execute_stream_request(
             code: exit_code,
             timed_out,
             elapsed_us,
-            err_msg: if timed_out { "command timed out" } else { "" },
+            err_msg: if timed_out { "command timed out after ${req.timeout_ms}ms" } else { "" },
         }
         let _ = send_best_effort(fd, tx_lock, FT_EXEC_EXIT, 0u16, stream_id, encode_exec_exit(ex_msg))
     }

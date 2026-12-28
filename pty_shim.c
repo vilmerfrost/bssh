@@ -549,6 +549,34 @@ int32_t bssh_pty_kill_pgid(int32_t pgid) {
     return 0;
 }
 
+// Signals a process group `-pgid` and `pgid` using portable signal kinds:
+// kind 0 = probe (sig 0), kind 1 = SIGTERM, kind 2 = SIGKILL.
+// Returns 1 if any target exists (or EPERM), 0 if ESRCH.
+int32_t bssh_pty_signal_pgid(int32_t pgid, int32_t kind) {
+    if (pgid <= 0) {
+        return 0;
+    }
+    int sig = 0;
+    if (kind == 1) {
+        sig = SIGTERM;
+    } else if (kind == 2) {
+        sig = SIGKILL;
+    } else if (kind != 0) {
+        return -EINVAL;
+    }
+    int r1 = kill(-(pid_t)pgid, sig);
+    int e1 = errno;
+    int r2 = kill((pid_t)pgid, sig);
+    int e2 = errno;
+    if (r1 == 0 || r2 == 0) {
+        return 1;
+    }
+    if ((r1 != 0 && e1 == EPERM) || (r2 != 0 && e2 == EPERM)) {
+        return 1;
+    }
+    return 0;
+}
+
 // Spawns a command in its own process group (`setsid`), returning exact child PID and non-blocking stdout/stderr fds.
 // `argv_nul` contains `argc` NUL-terminated strings concatenated back-to-back.
 // Optional `stdin_bytes` (length `stdin_len`) are written to the child's stdin pipe and closed immediately.
