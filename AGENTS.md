@@ -25,6 +25,6 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`bssh`)
-- The isolated C PTY shim lives in `pty_shim.c` (`Ffi { symbols: ["bssh_pty_*"] }` in `package.blood`); keep macOS and Linux PTY behavior intact and run `./bssh torture-check --all --json` (`22/22` torture checks).
+- The isolated C PTY shim lives in `pty_shim.c` (`Ffi { symbols: ["bssh_pty_*"] }` in `package.blood`); keep macOS and Linux PTY behavior intact and run `./bssh torture-check --all --json` (`23/23` torture checks).
 - When running commands on non-login remote shells, normalize `PATH` (`sh -c 'export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; ...'`). Preserve `BSSH_OFF=1` scoping (`exec`, `up`, `run`, `ping` exit `78`; `status` and `doctor` still run).
 - Stay 100% public-repo safe: never commit personal usernames, private hostnames, IP addresses, SSH private keys, tokens, or client names. Never touch `logo/` or `LICENSE`.
