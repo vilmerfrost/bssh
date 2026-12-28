@@ -1293,6 +1293,18 @@ pub fn generate_launchd_plist(
     web_host: str,
     no_web: bool,
 ) -> str {
+    generate_launchd_plist_session(bin_path, paths, port, web_port, web_host, no_web, false)
+}
+
+priv fn generate_launchd_plist_session(
+    bin_path: str,
+    paths: BsshPaths,
+    port: u16,
+    web_port: u16,
+    web_host: str,
+    no_web: bool,
+    background: bool,
+) -> str {
     let log_dir = std.path.join(paths.config_dir, "logs")
     let out_log = std.path.join(log_dir, "daemon.out.log")
     let err_log = std.path.join(log_dir, "daemon.err.log")
@@ -1301,6 +1313,9 @@ pub fn generate_launchd_plist(
     b.push_str("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
     b.push_str("<plist version=\"1.0\">\n<dict>\n")
     b.push_str("  <key>Label</key>\n  <string>com.bssh.daemon</string>\n")
+    if background {
+        b.push_str("  <key>LimitLoadToSessionType</key>\n  <string>Background</string>\n")
+    }
     b.push_str("  <key>ProgramArguments</key>\n  <array>\n")
     b.push_str("    <string>$bin_path</string>\n")
     b.push_str("    <string>daemon</string>\n")
@@ -1366,6 +1381,7 @@ pub struct ServiceOptions {
     pub web_port: u16 = DEFAULT_WEB_PORT,
     pub web_host: str = "127.0.0.1",
     pub no_web: bool = false,
+    pub background: bool = false,
 }
 
 pub fn run_service_command(
@@ -1397,7 +1413,7 @@ pub fn run_service_command(
     }
 
     let manifest = if os_kind == "macos" {
-        generate_launchd_plist(bin_path, paths, opts.port, opts.web_port, opts.web_host, opts.no_web)
+        generate_launchd_plist_session(bin_path, paths, opts.port, opts.web_port, opts.web_host, opts.no_web, opts.background)
     } else {
         generate_systemd_unit(bin_path, paths, opts.port, opts.web_port, opts.web_host, opts.no_web)
     }

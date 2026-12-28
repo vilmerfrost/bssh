@@ -50,10 +50,10 @@ priv fn web_ui_body() -> str {
   </main>
   <div id="keys" role="toolbar" aria-label="Terminal keys, swipe for more">
     <div class="page">
-      <button type="button" data-k="esc">Esc</button><button type="button" data-k="tab">Tab</button><button type="button" id="key-ctrl" aria-pressed="false">Ctrl</button><button type="button" data-t="|">|</button><button type="button" data-t="/">/</button><button type="button" data-t="\">\</button><button type="button" data-t="~">~</button><button type="button" data-k="up" aria-label="Up">&uarr;</button><button type="button" data-k="down" aria-label="Down">&darr;</button><button type="button" id="key-drawer" aria-label="Open command drawer">&equiv;</button>
+      <button type="button" data-k="esc">Esc</button><button type="button" data-k="tab">Tab</button><button type="button" id="key-ctrl" aria-pressed="false">Ctrl</button><button type="button" id="key-paste" aria-label="Paste text">Paste</button><button type="button" data-t="/">/</button><button type="button" data-t="|">|</button><button type="button" data-t="~">~</button><button type="button" data-k="up" aria-label="Up">&uarr;</button><button type="button" data-k="down" aria-label="Down">&darr;</button><button type="button" id="key-drawer" aria-label="Open command drawer">&equiv;</button>
     </div>
     <div class="page">
-      <button type="button" data-t="`">`</button><button type="button" data-t="{">{</button><button type="button" data-t="}">}</button><button type="button" data-t="[">[</button><button type="button" data-t="]">]</button><button type="button" data-t="-">-</button><button type="button" data-t="_">_</button><button type="button" data-k="c" aria-label="Control C">^C</button><button type="button" data-k="d" aria-label="Control D">^D</button><button type="button" data-k="r" aria-label="Control R">^R</button>
+      <button type="button" data-t="`">`</button><button type="button" data-t="{">{</button><button type="button" data-t="}">}</button><button type="button" data-t="[">[</button><button type="button" data-t="]">]</button><button type="button" data-t="-">-</button><button type="button" data-t="\">\</button><button type="button" data-k="c" aria-label="Control C">^C</button><button type="button" data-k="d" aria-label="Control D">^D</button><button type="button" data-k="r" aria-label="Control R">^R</button>
     </div>
   </div>
 </div>

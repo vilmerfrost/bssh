@@ -392,6 +392,7 @@ priv fn cmd_service(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
     let web_port = DEFAULT_WEB_PORT
     let web_host = "127.0.0.1"
     let no_web = false
+    let background = false
     let as_json = false
 
     let i: u64 = 1
@@ -411,6 +412,8 @@ priv fn cmd_service(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             web_host = need_val(args, mut i, "--web-host")?
         } else if a == "--no-web" {
             no_web = true
+        } else if a == "--background" {
+            background = true
         } else if a == "--json" {
             as_json = true
         } else if action.is_empty() && !a.starts_with("-") {
@@ -432,6 +435,7 @@ priv fn cmd_service(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         web_port,
         web_host,
         no_web,
+        background,
     })?
     if as_json {
         write_stdout("${std.json.encode(r)}\n")?

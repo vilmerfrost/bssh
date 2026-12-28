@@ -122,6 +122,12 @@ document.addEventListener('click',e=>{
   if(!drawer.contains(b))focusTerm();
 });
 $('key-ctrl').addEventListener('click',()=>{setCtrl(!ctrl);focusTerm();});
+$('key-paste').addEventListener('click',()=>{
+  const ask=()=>{const t=window.prompt('Paste into terminal:');if(t)paste(t);focusTerm();};
+  if(navigator.clipboard&&navigator.clipboard.readText){
+    navigator.clipboard.readText().then(t=>{if(t){paste(t);focusTerm();}else ask();}).catch(ask);
+  }else ask();
+});
 // Keeps the on-screen keyboard open while its helper keys are tapped.
 $('keys').addEventListener('mousedown',e=>e.preventDefault());
 
