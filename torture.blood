@@ -1989,7 +1989,7 @@ priv fn check_16_service_manifests_doctor_and_zero_arg_mcp(
     "launchd+systemd dry-run manifests verified, doctor ok in ${doc.elapsed_ms}ms, zero-key-arg MCP (bssh_doctor, bssh_sessions, bssh_run, bssh_fleet) passed with 0 key leaks"
 }
 
-/// Runs the complete isolated loopback adversarial security & stress torture suite (32 checks).
+/// Runs the complete isolated loopback adversarial security & stress torture suite (37 checks).
 pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let tmp = try {
         std.r#test.TempDir.with_prefix("bssh_torture_")?
@@ -2041,7 +2041,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
 
     let stop_flag = Atomic.new(false)
     let conn_count = Atomic.new(0u64)
-    let checks: Vec<TortureCheckItem> = Vec.with_capacity(32)
+    let checks: Vec<TortureCheckItem> = Vec.with_capacity(37)
     let passed: u64 = 0
 
     // Transfer linear listeners cleanly into the daemon fork via one-shot channels
@@ -2379,6 +2379,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
 
         run_v11_checks(root, addr_str, key_path, kp, auth_keys, mut checks, mut passed)
         run_v12_checks(root, key_path, kp, auth_keys, mut checks, mut passed)
+        run_shell_checks(root, key_path, kp, auth_keys, mut checks, mut passed)
 
         stop_flag.store(true, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move daemon_task)

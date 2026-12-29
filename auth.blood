@@ -1,7 +1,7 @@
 namespace bssh
 
 /// Keep in step with `package.blood`.
-pub const BSSH_VERSION: str = "1.5.0"
+pub const BSSH_VERSION: str = "1.5.1"
 
 @derive(Eq, Show)
 pub enum BsshError {

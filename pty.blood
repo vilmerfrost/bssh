@@ -72,6 +72,13 @@ pub shareable extern service PtyShim {
     fn check_beneath(base: std.ffi.CStr, rel: std.ffi.CStr) -> i32 = "bssh_pty_check_beneath";
     fn place_beneath(base: std.ffi.CStr, rel: std.ffi.CStr, src: std.ffi.CStr, mode: u32) -> i32 = "bssh_pty_place_beneath";
     fn resolve_host(host: std.ffi.CStr, @ptr mut out: [u8], cap: u32) -> i32 = "bssh_pty_resolve_host";
+    // The user's own terminal.
+    fn tty_enter_raw(fd: i32) -> i32 = "bssh_tty_enter_raw";
+    fn tty_restore() -> i32 = "bssh_tty_restore";
+    fn tty_signals(on: i32) -> i32 = "bssh_tty_signals";
+    fn tty_get_winsize(fd: i32, mut out_rows: u16, mut out_cols: u16) -> i32 = "bssh_tty_get_winsize";
+    fn tty_install_winch() -> i32 = "bssh_tty_install_winch";
+    fn tty_take_winch() -> i32 = "bssh_tty_take_winch";
 }
 
 // --- Bounded Circular Scrollback Ring Buffer (256 KB/session) ---
@@ -528,11 +535,11 @@ priv fn find_session_idx(sessions: [PtySession], name: str) -> Option<u64> {
     .None
 }
 
+/// An empty `shell` is passed on as it is: `bssh_pty_spawn` then starts the user's login shell.
 priv fn spawn_pty_os(shell: str, cwd: str, rows: u16, cols: u16) -> Result<(i32, i32), str> needs { PtyShim } {
     provide { std.mem.Arena } {
-        let sh_str = if shell.is_empty() { "/bin/sh" } else { shell }
         let sh_c = try {
-            std.ffi.CStr.from_str(sh_str)?
+            std.ffi.CStr.from_str(shell)?
         } catch {
             std.Malformed { .. } => return .Err("invalid NUL in shell path"),
         }
@@ -945,6 +952,8 @@ pub fn PtyManager.destroy(move m: PtyManager) needs { PtyShim } {
     }
 }
 
+/// Ends every shell before the daemon reloads. Clients are not told that their shell was killed:
+/// they lose the connection, as in any other restart, and `bssh shell` opens a fresh session.
 pub fn pty_mgr_kill_all(mgr: view Mutex<PtyManager>) needs { PtyShim } {
     let pairs: Vec<(i32, i32)> = mgr.with { mut m =>
         let out: Vec<(i32, i32)> = Vec.with_capacity(m.sessions.len())
@@ -953,7 +962,7 @@ pub fn pty_mgr_kill_all(mgr: view Mutex<PtyManager>) needs { PtyShim } {
                 let pid = sess.child_pid
                 let mfd = sess.master_fd
                 let PtySession { subscribers, .. } = move sess
-                release_all_subscribers(move subscribers, true)
+                release_all_subscribers(move subscribers, false)
                 out.push((pid, mfd))
             }
         }
@@ -964,32 +973,41 @@ pub fn pty_mgr_kill_all(mgr: view Mutex<PtyManager>) needs { PtyShim } {
     }
 }
 
+/// The session `name` only while it still runs `child_pid`: a session killed and opened again under
+/// the same name is another one, and may even have got the old descriptor number.
+priv fn find_running_idx(sessions: [PtySession], name: str, child_pid: i32) -> Option<u64> {
+    match find_session_idx(sessions, name) {
+        .Some(i) if sessions[i].child_pid == child_pid && sessions[i].master_fd >= 0 => .Some(i),
+        _ => .None,
+    }
+}
+
 /// Moves up to `max_reads` pieces of terminal output into the ring and to all subscribers.
-/// Returns whether the terminal reached end of file.
+/// Returns whether the terminal reached end of file. Reads under the lock (it never blocks): a
+/// session is taken off the list before its descriptor is closed, so the descriptor is still ours.
 priv fn pump_pty_output(
     mgr: view Mutex<PtyManager>,
     name: str,
-    master_fd: i32,
+    child_pid: i32,
     max_reads: u64,
     mut read_buf: [u8; 8192],
 ) -> bool needs { PtyShim } {
     for _ in 0..max_reads {
-        let n = PtyShim.read_fd(master_fd, mut read_buf, 8192u32, 0)
-        if n < 0 {
-            return true
-        }
-        if n == 0 {
-            return false
-        }
-        let data_vec = read_buf[0..n.to_u64()].to_vec()
-        mgr.with { mut m =>
-            if find_session_idx(m.sessions, name) is .Some(idx) {
+        let n = mgr.with { mut m =>
+            let .Some(idx) = find_running_idx(m.sessions, name, child_pid) else { return 0i32 }
+            let got = PtyShim.read_fd(m.sessions[idx].master_fd, mut read_buf, 8192u32, 0)
+            if got > 0 {
+                let data_vec = read_buf[0..got.to_u64()].to_vec()
                 m.sessions[idx].last_activity_ns = std.perf.now_ns()
                 m.sessions[idx].scrollback.push(data_vec)
                 for sub in m.sessions[idx].subscribers {
                     let _ = sub.sink.try_send(PtyEvent.Data { bytes: data_vec.clone() })
                 }
             }
+            got
+        }
+        if n <= 0 {
+            return n < 0
         }
     }
     false
@@ -1027,13 +1045,12 @@ pub fn run_pty_pump(mgr: view Mutex<PtyManager>, stop_flag: Atomic<bool>) needs 
         }
 
         for i in 0..count {
-            let mfd = fds[i]
             let sname = names[i]
             let cpid = pids[i]
             let eof = false
 
             if prc > 0 && ready[i] != 0u8 {
-                eof = pump_pty_output(mgr, sname, mfd, 8, mut read_buf)
+                eof = pump_pty_output(mgr, sname, cpid, 8, mut read_buf)
             }
 
             // Check if child exited (non-blocking WNOHANG)
@@ -1041,7 +1058,7 @@ pub fn run_pty_pump(mgr: view Mutex<PtyManager>, stop_flag: Atomic<bool>) needs 
             let ex_rc = PtyShim.poll_exit(cpid, mut exit_code_i)
             if ex_rc != 0 && !eof {
                 // Output written just before the exit is still queued in the terminal.
-                let _ = pump_pty_output(mgr, sname, mfd, 64, mut read_buf)
+                let _ = pump_pty_output(mgr, sname, cpid, 64, mut read_buf)
             }
             // The terminal closes slightly before the child can be reaped: wait for its exit code.
             for _ in 0..200 {
@@ -1058,7 +1075,7 @@ pub fn run_pty_pump(mgr: view Mutex<PtyManager>, stop_flag: Atomic<bool>) needs 
                     0u8
                 }
                 let fd_to_close = mgr.with { mut m =>
-                    if find_session_idx(m.sessions, sname) is .Some(idx) {
+                    if find_running_idx(m.sessions, sname, cpid) is .Some(idx) {
                         let old_fd = m.sessions[idx].master_fd
                         m.sessions[idx].master_fd = -1
                         m.sessions[idx].alive = false

@@ -1,0 +1,659 @@
+namespace bssh
+
+// --- Torture Checks 33-37 (bssh 1.5.1): Raw Terminal, Window Size, Login Shell, Restarts ---
+//
+// Each check runs the built `bssh shell` on a real terminal of its own, against real daemon
+// processes that are killed and started again. Without a binary only the unit tests cover this.
+
+priv const NO_SHELL_BINARY: str = "covered by the unit tests, no built binary"
+
+/// Sleeps without a clock service.
+priv fn nap(ms: i32) needs { PtyShim } {
+    let none: [i32; 1] = [-1i32]
+    let ready: [u8; 1] = [0u8]
+    let _ = PtyShim.poll_many(none, 0u32, ms, mut ready)
+}
+
+/// `run_bssh_bin` for a small script; returns its trimmed stdout.
+priv fn sh_out(ctx: V11Ctx, script: str, arg: str) -> str needs { std.sys.Process } fails { BsshError } {
+    run_bssh_bin("/bin/sh", ctx.root, ["-c", script.clone(), "sh", arg.clone()])?.1.trim()
+}
+
+/// Reads a file another process is about to write.
+priv fn await_file(path: str, timeout_ms: u64) -> str needs { std.sys.Fs, PtyShim } {
+    let end_ns = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    while std.perf.now_ns() < end_ns {
+        let text = read_or_empty(path)
+        if text.ends_with("\n") {
+            return text.trim()
+        }
+        nap(5)
+    }
+    ""
+}
+
+// --- A daemon process ---
+
+priv struct ShDaemon {
+    pid: i32,
+    out_fd: i32,
+    err_fd: i32,
+    addr: str,
+}
+
+/// Starts a real daemon on `port` with exactly the environment `env`.
+priv fn start_sh_daemon(ctx: V11Ctx, dir: str, port: u16, env: [str]) -> ShDaemon needs { std.sys.Fs, PtyShim } fails { BsshError } {
+    let auth = std.path.join(dir, "authorized_keys")
+    write_test_file(auth, encode_openssh_pubkey_line(ctx.kp.pubkey, "t"), 0o644u32)?
+    let state = std.path.join(dir, "state.json")
+    let _ = try_remove_file(state)
+    let addr = "127.0.0.1:$port"
+    let args: Vec<str> = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin:/usr/sbin:/sbin", "BLOODTOOLS_TELEMETRY=0"]
+    for e in env {
+        args.push(e.clone())
+    }
+    args.push((ctx.bin ?? "./bssh").clone())
+    let rest: Vec<str> = [
+        "daemon", "--listen", addr.clone(), "--authorized-keys", auth,
+        "--config-dir", std.path.join(dir, "daemon_cfg"), "--state-file", state.clone(),
+    ]
+    for a in rest {
+        args.push(a.clone())
+    }
+    let argv = std.bytes.Bytes.new()
+    for a in args {
+        argv.push_str(a)
+        argv.push_byte(0u8)
+    }
+    let d = ShDaemon { pid: -1i32, out_fd: -1i32, err_fd: -1i32, addr }
+    let rc = PtyShim.spawn_exec(argv, argv.len().to_u32(), args.len().to_u32(), c"", "", 0u32, mut d.pid, mut d.out_fd, mut d.err_fd)
+    expect(rc == 0i32, "a daemon process to start (rc=$rc)")?
+    if read_state_addr(state) is .None {
+        stop_sh_daemon(d)
+        fail BsshError.Io { msg: "the test daemon did not start" }
+    }
+    d
+}
+
+priv fn stop_sh_daemon(d: ShDaemon) needs { PtyShim } {
+    let _ = PtyShim.kill_reap(d.pid, d.out_fd)
+    let _ = PtyShim.close_fd(d.err_fd)
+}
+
+/// A home directory whose profiles are empty, so no test runs the developer's own ones.
+priv fn quiet_home(dir: str) -> str needs { std.sys.Fs } fails { BsshError } {
+    let home = std.path.join(dir, "home")
+    for f in [".zshrc", ".zprofile", ".bash_profile", ".bashrc", ".profile"] {
+        write_test_file(std.path.join(home, f), "\n", 0o644u32)?
+    }
+    home
+}
+
+// --- A person at a terminal ---
+
+/// A terminal window with `bssh shell` running in it. `seen` is everything it ever showed.
+priv struct ShTerm {
+    fd: i32,
+    pid: i32,
+    dir: str,
+    seen: str,
+}
+
+/// Opens a window of `rows`x`cols` and runs `bssh args` in it. A wrapper notes the terminal device,
+/// its settings before and after, the client's PID and its exit code in files below `dir`.
+priv fn open_sh_term(ctx: V11Ctx, dir: str, args: [str], rows: u16, cols: u16) -> ShTerm needs { std.sys.Fs, PtyShim } fails { BsshError } {
+    let quoted = ""
+    for a in args {
+        quoted.push(" '$a'")
+    }
+    let cfg = std.path.join(ctx.root, "sh_client")
+    let script = std.path.join(dir, "window")
+    write_test_file(
+        script,
+        "#!/bin/sh\ntrap : INT\ntty > '$dir/tty'\nstty -g > '$dir/before'\nsh -c 'echo $$$$ > \"$$1\"; shift; exec env \"$$@\"' sh '$dir/pid' 'BSSH_CONFIG_DIR=$cfg' BLOODTOOLS_TELEMETRY=0 '${ctx.bin ?? "./bssh"}'$quoted\nrc=$$?\nstty -g > '$dir/after'\necho $$rc > '$dir/rc'\n",
+        0o755u32,
+    )?
+    let t = ShTerm { fd: -1i32, pid: -1i32, dir: dir.clone(), seen: "" }
+    let rc = provide { std.mem.Arena } {
+        let path = try { std.ffi.CStr.from_str(script)? } catch { std.Malformed { .. } => fail BsshError.Config { msg: "bad path" } }
+        PtyShim.spawn(path, c"", rows, cols, mut t.fd, mut t.pid)
+    }
+    expect(rc == 0i32, "a terminal to open (rc=$rc)")?
+    t
+}
+
+priv fn close_sh_term(t: ShTerm) needs { PtyShim } {
+    let _ = PtyShim.kill_reap(t.pid, t.fd)
+}
+
+priv fn ShTerm.press(t: ShTerm, keys: str) needs { PtyShim } {
+    let _ = PtyShim.write_fd(t.fd, keys, keys.len().to_u32())
+}
+
+/// Reads the screen until `needle` shows up.
+priv fn ShTerm.sees(mut t: ShTerm, needle: str, timeout_ms: u64) -> bool needs { PtyShim } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let end_ns = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    while !t.seen.contains(needle) {
+        if std.perf.now_ns() >= end_ns {
+            return false
+        }
+        let n = PtyShim.read_fd(t.fd, mut buf, 4096u32, 20i32)
+        if n < 0 {
+            return false
+        }
+        t.seen.push(std.text.from_utf8_lossy(buf[0..n.to_u64()]))
+    }
+    true
+}
+
+priv fn ShTerm.must_see(mut t: ShTerm, needle: str, what: str) needs { PtyShim } fails { BsshError } {
+    if !t.sees(needle, 10_000) {
+        fail BsshError.Proto { msg: "expected $what; the terminal showed: ${t.seen}" }
+    }
+}
+
+/// Runs a command that prints `tag` and a computed number, which the echo of the keys cannot fake.
+priv fn ShTerm.ready(mut t: ShTerm, tag: str) needs { PtyShim } fails { BsshError } {
+    t.press("echo $tag$$((40+2))\r")
+    t.must_see("${tag}42", "the remote shell to answer")?
+}
+
+/// `stty -g` output without `PENDIN` (`0x20000000`). macOS sets that bit itself when a terminal
+/// leaves raw mode and clears it on the next read: it is kernel state, not a setting.
+priv fn tty_settings(saved: str) -> str {
+    let out = ""
+    for field in saved.split(":") {
+        if !field.starts_with("lflag=") {
+            out.push(":$field")
+            continue
+        }
+        let v: u64 = 0
+        for i in 6..field.len() {
+            let c = field.byte(i)
+            v = v * 16u64 + (if c >= 97u8 { c - 87u8 } else { c - 48u8 }).to_u64()
+        }
+        out.push(":lflag=${v & ~0x2000_0000u64}")
+    }
+    out
+}
+
+/// The client's exit code, once it ended and left the terminal exactly as it found it.
+priv fn ShTerm.ended(mut t: ShTerm) -> str needs { std.sys.Fs, PtyShim } fails { BsshError } {
+    let rc_file = std.path.join(t.dir, "rc")
+    let end_ns = std.perf.now_ns() + 10_000_000_000u64
+    // Keep reading: a client blocks when nobody takes its output.
+    while !file_there(rc_file) && std.perf.now_ns() < end_ns {
+        let _ = t.sees("(never shown)", 20)
+        nap(5)
+    }
+    let rc = await_file(rc_file, 1_000)
+    expect(!rc.is_empty(), "the client to end; the terminal showed: ${t.seen}")?
+    let before = await_file(std.path.join(t.dir, "before"), 1_000)
+    let after = await_file(std.path.join(t.dir, "after"), 1_000)
+    expect(!before.is_empty() && tty_settings(before) == tty_settings(after),"the terminal settings to return after exit $rc: $before became $after")?
+    rc
+}
+
+priv fn count_of(text: str, needle: str) -> u64 {
+    text.split(needle).len() - 1
+}
+
+/// What `in_sh_term` does in its window.
+priv enum TermBody {
+    RawKeys,
+    LeaveBy { how: str },
+    Resize { addr: str },
+    FixedSize,
+    LateHost { port: u16, home: str },
+    CancelStart { key: str, code: str },
+    FailFast { needle: str },
+}
+
+/// Runs `body` in a new 31x97 window and closes the window on every path.
+priv fn in_sh_term(
+    ctx: V11Ctx,
+    dir: str,
+    args: [str],
+    body: TermBody,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
+    let t = open_sh_term(ctx, dir, args, 31u16, 97u16)?
+    let res: Result<str, BsshError> = try {
+        match body {
+            .RawKeys => shell_raw_keys(ctx, mut t)?,
+            .LeaveBy { how } => shell_leave_by(ctx, mut t, how)?,
+            .Resize { addr } => shell_resize(ctx, mut t, addr)?,
+            .FixedSize => {
+                t.ready("UP")?
+                let _ = PtyShim.resize(t.fd, 44u16, 122u16)
+                nap(100)
+                t.press("stty size\r")
+                t.must_see("30 100", "--rows and --cols to win over the window")?
+                ""
+            }
+            .LateHost { port, home } => shell_late_host(ctx, mut t, port, home)?,
+            .CancelStart { key, code } => {
+                nap(500)
+                let t0 = std.perf.now_ns()
+                t.press(key)
+                let rc = t.ended()?
+                let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+                expect(rc == code && ms < 1_500, "a cancelled start to exit $code at once, got $rc after ${ms}ms")?
+                rc
+            }
+            .FailFast { needle } => {
+                let t0 = std.perf.now_ns()
+                let rc = t.ended()?
+                let ms = (std.perf.now_ns() - t0) / 1_000_000u64
+                let _ = t.sees(needle, 200)
+                expect(rc == "1" && t.seen.contains(needle) && ms < 1_800, "exit 1 at once with '$needle', got $rc after ${ms}ms: ${t.seen}")?
+                rc
+            }
+        }
+    }
+    close_sh_term(t)
+    match res {
+        .Ok(d) => d,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn shell_args(ctx: V11Ctx, addr: str, session: str) -> Vec<str> {
+    ["shell", addr.clone(), "--key", ctx.key_path.clone(), "--session", session.clone()]
+}
+
+// --- Check 33: raw mode ---
+
+priv fn stty_words(ctx: V11Ctx, dir: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
+    let tty = await_file(std.path.join(dir, "tty"), 2_000)
+    sh_out(ctx, "stty -a < \"$$1\" | tr ';\\n' '  '", tty)?.split(" ")
+}
+
+priv fn shell_raw_keys(ctx: V11Ctx, mut t: ShTerm) -> str needs { std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
+    t.ready("UP")?
+    let modes = stty_words(ctx, t.dir)?
+    for m in ["-icanon", "-echo", "-isig", "-ixon", "-opost"] {
+        expect(modes.contains(m), "$m on the local terminal while the shell runs")?
+    }
+    // Backspace edits in the remote shell; the local terminal must not touch the prompt.
+    t.press("echo KEYab\x7f-ok\r")
+    t.must_see("KEYa-ok", "Backspace to reach the remote shell")?
+    // Ctrl-C ends the remote program, not bssh.
+    t.press("sleep 30\r")
+    nap(400)
+    t.press("\x03")
+    t.ready("INT")?
+    t.press("exit 7\r")
+    let rc = t.ended()?
+    expect(rc == "7", "the remote exit code, got $rc")?
+    rc
+}
+
+priv fn shell_leave_by(ctx: V11Ctx, mut t: ShTerm, how: str) -> str needs { std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
+    t.ready("UP")?
+    if how == "detach" {
+        t.press("\x1d")
+    } else {
+        let pid = await_file(std.path.join(t.dir, "pid"), 2_000)
+        let _ = sh_out(ctx, "kill -$how \"$$1\"", pid)?
+    }
+    t.ended()?
+}
+
+priv fn check_33_raw_mode(ctx: V11Ctx) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
+    let dir = std.path.join(ctx.root, "sh33")
+    let d = start_sh_daemon(ctx, dir, pick_free_port()?, ["HOME=${quiet_home(dir)?}", "SHELL=/bin/sh"])?
+    let res: Result<(), BsshError> = try {
+        let _ = in_sh_term(ctx, std.path.join(dir, "keys"), shell_args(ctx, d.addr, "keys"), .RawKeys)?
+        let ways: Vec<(str, str)> = [("detach", "0"), ("TERM", "143"), ("HUP", "129"), ("INT", "130")]
+        for (how, code) in ways {
+            let rc = in_sh_term(ctx, std.path.join(dir, how), shell_args(ctx, d.addr, "leave"), .LeaveBy { how: how.clone() })?
+            expect(rc == code, "exit $code after $how, got $rc")?
+        }
+    }
+    stop_sh_daemon(d)
+    if res is .Err(e) {
+        fail e.clone()
+    }
+    "local termios -icanon -echo -isig -ixon -opost in session, Backspace and Ctrl-C act remotely, settings identical after exit, Ctrl-], SIGTERM, SIGHUP, SIGINT"
+}
+
+// --- Check 34: window size ---
+
+/// The size the daemon has on record for `session`.
+priv fn listed_size(mut conn: ClientConn, session: str) -> (u16, u16) needs { std.sys.Net } fails { BsshError } {
+    for s in conn.list_sessions()? {
+        if s.name == session {
+            return (s.rows, s.cols)
+        }
+    }
+    (0u16, 0u16)
+}
+
+priv fn time_resizes(t: ShTerm, mut conn: ClientConn) -> (u64, u64) needs { std.sys.Net, PtyShim } fails { BsshError } {
+    let best_us: u64 = std.u64.MAX
+    let worst_us: u64 = 0
+    for k in 0..8u64 {
+        let (rows, cols) = (40u16 + k.to_u16(), 120u16 + k.to_u16())
+        nap(37)
+        let t0 = std.perf.now_ns()
+        expect(PtyShim.resize(t.fd, rows, cols) == 0i32, "the window to change")?
+        while listed_size(mut conn, "size")? != (rows, cols) {
+            expect(std.perf.now_ns() - t0 < 3_000_000_000u64, "${rows}x$cols to reach the daemon")?
+        }
+        let us = (std.perf.now_ns() - t0) / 1_000u64
+        best_us = std.num.min(best_us, us)
+        worst_us = std.num.max(worst_us, us)
+    }
+    (best_us, worst_us)
+}
+
+priv fn shell_resize(ctx: V11Ctx, mut t: ShTerm, addr: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } fails { BsshError } {
+    t.ready("UP")?
+    t.press("stty size\r")
+    t.must_see("31 97", "the session to start with the window's size")?
+    let conn = dial_host(addr, ctx.kp, ctx.trust)?
+    let timed: Result<(u64, u64), BsshError> = try { time_resizes(t, mut conn)? }
+    ClientConn.close(move conn)
+    let (best, worst) = match timed {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    // The client's poll timeout is 200 ms: only a wake-up by the signal itself is this fast.
+    expect(best < 20_000 && worst < 150_000, "a resize within 20ms, got best ${best}us worst ${worst}us")?
+    t.press("stty size\r")
+    t.must_see("47 127", "stty size to follow the window")?
+    "best ${best}us, worst ${worst}us"
+}
+
+priv fn check_34_window_size(ctx: V11Ctx) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
+    let dir = std.path.join(ctx.root, "sh34")
+    let d = start_sh_daemon(ctx, dir, pick_free_port()?, ["HOME=${quiet_home(dir)?}", "SHELL=/bin/sh"])?
+    let res: Result<str, BsshError> = try {
+        let timing = in_sh_term(ctx, std.path.join(dir, "live"), shell_args(ctx, d.addr, "size"), .Resize { addr: d.addr.clone() })?
+        let fixed = shell_args(ctx, d.addr, "fixed")
+        for a in ["--rows", "30", "--cols", "100"] {
+            fixed.push(a.clone())
+        }
+        let _ = in_sh_term(ctx, std.path.join(dir, "fixed"), fixed, .FixedSize)?
+        let (rc, _, err) = run_bssh_bin(ctx.bin ?? "./bssh", std.path.join(ctx.root, "sh_client"), shell_args(ctx, d.addr, "plain"))?
+        let conn = dial_host(d.addr, ctx.kp, ctx.trust)?
+        let plain: Result<(u16, u16), BsshError> = try { listed_size(mut conn, "plain")? }
+        ClientConn.close(move conn)
+        expect(rc == 0u8 && plain is .Ok(p) && p == (24u16, 80u16), "24x80 without a terminal: $err")?
+        timing
+    }
+    stop_sh_daemon(d)
+    match res {
+        .Ok(timing) => "starts at 31x97, 8 live resizes reach the remote terminal ($timing), stty size follows, --rows/--cols win, 24x80 without a terminal",
+        .Err(e) => fail e,
+    }
+}
+
+// --- Check 35: login shell ---
+
+/// First, second last and last field of this user's account: name, home, shell.
+priv fn account(ctx: V11Ctx) -> (str, str, str) needs { std.sys.Process } fails { BsshError } {
+    let line = sh_out(ctx, "getent passwd \"$$(id -u)\" 2>/dev/null || id -P", "")?
+    let f = line.split(":")
+    expect(f.len() >= 7, "an account entry")?
+    (f[0].clone(), f[f.len() - 2].clone(), f[f.len() - 1].clone())
+}
+
+priv struct ShellProbe {
+    shell: str = "",
+    keys: str = "echo UP$$((40+2))\n",
+    needle: str = "UP42",
+}
+
+/// Opens a session on `addr` and returns `(argv as ps shows it, output until needle)`.
+priv fn probe_shell(ctx: V11Ctx, addr: str, p: ShellProbe) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
+    let req = PtyOpenReq { name: "probe", shell: p.shell.clone(), cwd: "", rows: 24u16, cols: 200u16, attach_if_exists: false }
+    let sess = PtyClientSession.open_on(dial_host(addr, ctx.kp, ctx.trust)?, req)?
+    let res: Result<(str, str), BsshError> = try {
+        if !p.keys.is_empty() {
+            sess.send_input(p.keys)?
+        }
+        let out = sess.read_until(p.needle, 15_000)?
+        (sh_out(ctx, "ps -o args= -p \"$$1\"", "${sess.pid}")?, out)
+    }
+    PtyClientSession.detach_and_close(move sess)
+    let _ = kill_pty_by_name(addr, ctx.kp, "probe")?
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn login_shell_cases(ctx: V11Ctx, dir: str, sparse: str, bash: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
+    let (user, home, shell) = account(ctx)?
+    // $SHELL points nowhere: the account's shell counts, and it starts at home.
+    let own = basename_of(shell)
+    let (a1, o1) = probe_shell(ctx, sparse, ShellProbe { keys: "echo UP$$((40+2)); pwd\n", needle: "sh35/home" })?
+    expect(a1.starts_with("-$own"), "argv[0] '-$own' for the account's shell, got '$a1'")?
+    expect(o1.contains("UP42") && own != "sh", "the account's shell to answer at home")?
+    let (a2, _) = probe_shell(ctx, bash, ShellProbe {})?
+    expect(a2.starts_with("-bash"), "$$SHELL to win over the account, got '$a2'")?
+    let (a3, _) = probe_shell(ctx, bash, ShellProbe { shell: "/bin/sh" })?
+    expect(a3.starts_with("-sh"), "an explicit /bin/sh to be a login shell, got '$a3'")?
+
+    // Any other program keeps its own argv[0] and still gets a complete environment.
+    let tool = std.path.join(dir, "tool")
+    write_test_file(tool, "#!/bin/sh\necho \"ENV[$$HOME|$$USER|$$LOGNAME|$$SHELL|$$TERM]\"\nsleep 20\n", 0o755u32)?
+    let bare = start_sh_daemon(ctx, std.path.join(dir, "bare"), pick_free_port()?, [])?
+    let r: Result<(str, str), BsshError> = try { probe_shell(ctx, bare.addr, ShellProbe { shell: tool.clone(), keys: "", needle: "xterm-256color]" })? }
+    stop_sh_daemon(bare)
+    let (a4, o4) = match r {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+    expect(a4.contains(tool) && !a4.starts_with("-"), "a custom program without a login prefix")?
+    expect(o4.contains("ENV[$home|$user|$user|$shell|xterm-256color]"), "HOME, USER, LOGNAME and SHELL from the account")?
+    "-$own"
+}
+
+priv fn check_35_login_shell(ctx: V11Ctx) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
+    let dir = std.path.join(ctx.root, "sh35")
+    let home = quiet_home(dir)?
+    let sparse = start_sh_daemon(ctx, std.path.join(dir, "sparse"), pick_free_port()?, ["HOME=$home", "SHELL=/nonexistent/zsh"])?
+    let res: Result<str, BsshError> = try {
+        let bash = start_sh_daemon(ctx, std.path.join(dir, "bash"), pick_free_port()?, ["HOME=$home", "SHELL=/bin/bash"])?
+        let r: Result<str, BsshError> = try { login_shell_cases(ctx, dir, sparse.addr, bash.addr)? }
+        stop_sh_daemon(bash)
+        r?
+    }
+    stop_sh_daemon(sparse)
+    match res {
+        .Ok(own) => "empty shell -> account shell with argv[0] $own at home, SHELL=/bin/bash -> -bash, /bin/sh -> -sh, custom program unprefixed, sparse daemon env filled",
+        .Err(e) => fail e,
+    }
+}
+
+// --- Check 36: daemon restart ---
+
+priv fn restart_scenario(
+    ctx: V11Ctx,
+    dir: str,
+    env: [str],
+    mut d: ShDaemon,
+    mut t: ShTerm,
+    mut only: ShTerm,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
+    t.press("OLD=yes\r")
+    t.ready("UP")?
+    only.ready("UP")?
+    let pid = await_file(std.path.join(t.dir, "pid"), 2_000)
+    let port = parse_remote_addr(d.addr)?.port()
+
+    stop_sh_daemon(d)
+    d.pid = -1i32
+    nap(300)
+    // Typed for the old shell, so the new one must never see it.
+    t.press("echo GHOST\r")
+    let _ = PtyShim.resize(t.fd, 45u16, 111u16)
+    nap(100)
+    let t0 = std.perf.now_ns()
+    d = start_sh_daemon(ctx, dir, port, env)?
+    t.must_see("\r\n\x1b[2m[bssh: remote restarted — started fresh session 'boot']\x1b[0m\r\n","the restart notice on its own line")?
+    let back_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    t.press("echo \"OLD=[$$OLD] N$$((40+2))\"\r")
+    t.must_see("OLD=[] N42", "a fresh shell that takes commands")?
+    t.press("stty size\r")
+    t.must_see("45 111", "the fresh session to have the current window size")?
+    expect(await_file(std.path.join(t.dir, "pid"), 1_000) == pid && !file_there(std.path.join(t.dir, "rc")), "the same client process to stay")?
+    expect(count_of(t.seen, "started fresh session") == 1 && !t.seen.contains("GHOST"), "one notice and no stray keys: ${t.seen}")?
+
+    let orc = only.ended()?
+    let _ = only.sees("daemon restarted?", 500)
+    expect(orc == "1" && only.seen.contains("ended while disconnected"), "bssh attach to say that its session is gone, got $orc: ${only.seen}")?
+
+    // `bssh upgrade --restart-busy` reloads the daemon in place: the same recovery, not an exit.
+    t.seen = ""
+    let conn = dial_host(d.addr, ctx.kp, ctx.trust)?
+    let reload: Result<(), BsshError> = try { conn.reload_node()? }
+    ClientConn.close(move conn)
+    if reload is .Err(e) {
+        fail e.clone()
+    }
+    t.must_see("started fresh session 'boot'", "a fresh session after an in-place reload")?
+    t.ready("RELOADED")?
+
+    // Offline for good: Ctrl-C leaves, with the terminal intact.
+    stop_sh_daemon(d)
+    d.pid = -1i32
+    nap(400)
+    t.press("\x03")
+    let rc = t.ended()?
+    expect(rc == "130", "Ctrl-C while offline to exit 130, got $rc")?
+    "$back_ms"
+}
+
+priv fn check_36_daemon_restart(ctx: V11Ctx) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
+    let dir = std.path.join(ctx.root, "sh36")
+    let env: Vec<str> = ["HOME=${quiet_home(dir)?}", "SHELL=/bin/sh"]
+    let d = start_sh_daemon(ctx, dir, pick_free_port()?, env)?
+    let res: Result<str, BsshError> = try {
+        let made = PtyClientSession.open_on(
+            dial_host(d.addr, ctx.kp, ctx.trust)?,
+            PtyOpenReq { name: "only", shell: "", cwd: "", rows: 24u16, cols: 80u16, attach_if_exists: false },
+        )?
+        PtyClientSession.detach_and_close(move made)
+        let t = open_sh_term(ctx, std.path.join(dir, "shell"), shell_args(ctx, d.addr, "boot"), 31u16, 97u16)?
+        let r: Result<str, BsshError> = try {
+            let args = shell_args(ctx, d.addr, "only")
+            args[0] = "attach"
+            let only = open_sh_term(ctx, std.path.join(dir, "attach"), args, 31u16, 97u16)?
+            let inner: Result<str, BsshError> = try { restart_scenario(ctx, dir, env, mut d, mut t, mut only)? }
+            close_sh_term(only)
+            inner?
+        }
+        close_sh_term(t)
+        r?
+    }
+    if d.pid > 0 {
+        stop_sh_daemon(d)
+    }
+    match res {
+        .Ok(ms) => "daemon killed and restarted on its port: same client in a fresh session ${ms}ms after the restart began, current window size, 1 notice, stale keys dropped; an in-place reload recovers too; attach exits 1 with a reason; Ctrl-C offline exits 130 with settings restored",
+        .Err(e) => fail e,
+    }
+}
+
+// --- Check 37: host not up yet ---
+
+priv fn shell_late_host(ctx: V11Ctx, mut t: ShTerm, port: u16, home: str) -> str needs { std.sys.Fs, PtyShim } fails { BsshError } {
+    let t0 = std.perf.now_ns()
+    t.must_see("[bssh: waiting for 127.0.0.1:$port… Ctrl-C or Ctrl-] to cancel]", "a line about the wait")?
+    let told_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+    nap(300)
+    let d = start_sh_daemon(ctx, std.path.join(t.dir, "d"), port, ["HOME=$home", "SHELL=/bin/sh"])?
+    let r: Result<(), BsshError> = try {
+        t.ready("UP")?
+        expect(count_of(t.seen, "waiting for") == 1, "exactly one line about the wait")?
+        expect(told_ms >= 1_500, "no line before 2000ms, got ${told_ms}ms")?
+        t.press("exit\r")
+        let rc = t.ended()?
+        expect(rc == "0", "a normal exit, got $rc")?
+    }
+    stop_sh_daemon(d)
+    if r is .Err(e) {
+        fail e.clone()
+    }
+    "$told_ms"
+}
+
+priv fn check_37_startup_retry(ctx: V11Ctx) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
+    let dir = std.path.join(ctx.root, "sh37")
+    let home = quiet_home(dir)?
+    let port = pick_free_port()?
+    let told = in_sh_term(ctx, std.path.join(dir, "late"), shell_args(ctx, "127.0.0.1:$port", "late"), .LateHost { port, home: home.clone() })?
+
+    // Nothing listens here for the rest of the check.
+    let dead = "127.0.0.1:${pick_free_port()?}"
+    let _ = in_sh_term(ctx, std.path.join(dir, "ctrl_c"), shell_args(ctx, dead, "x"), .CancelStart { key: "\x03", code: "130" })?
+    let _ = in_sh_term(ctx, std.path.join(dir, "ctrl_bracket"), shell_args(ctx, dead, "x"), .CancelStart { key: "\x1d", code: "0" })?
+    for flag in ["--no-auto-reconnect", "--no-reconnect"] {
+        let args = shell_args(ctx, dead, "x")
+        args.push(flag.clone())
+        let _ = in_sh_term(ctx, std.path.join(dir, "once$flag"), args, .FailFast { needle: "bssh: error:" })?
+    }
+    let t0 = std.perf.now_ns()
+    let (rc, _, _) = run_bssh_bin(ctx.bin ?? "./bssh", std.path.join(ctx.root, "sh_client"), shell_args(ctx, dead, "x"))?
+    expect(rc == 1u8 && std.perf.now_ns() - t0 < 1_800_000_000u64, "a script without a terminal to fail at once, got $rc")?
+
+    // A refused key is no outage.
+    let d = start_sh_daemon(ctx, std.path.join(dir, "auth"), pick_free_port()?, ["HOME=$home", "SHELL=/bin/sh"])?
+    let stranger = std.path.join(dir, "stranger")
+    let r: Result<str, BsshError> = try {
+        let _ = write_keypair_files(stranger, "stranger")?
+        let args: Vec<str> = ["shell", d.addr.clone(), "--key", stranger.clone(), "--session", "x"]
+        let _ = in_sh_term(ctx, std.path.join(dir, "refused"), args, .FailFast { needle: "bssh: error:" })?
+        // A frozen host accepts the connection and never answers: Ctrl-C must not wait for that.
+        let _ = sh_out(ctx, "kill -STOP \"$$1\"", "${d.pid}")?
+        in_sh_term(ctx, std.path.join(dir, "frozen"), shell_args(ctx, d.addr, "x"), .CancelStart { key: "\x03", code: "130" })?
+    }
+    stop_sh_daemon(d)
+    if r is .Err(e) {
+        fail e.clone()
+    }
+    "client started before the daemon connects by itself, 1 line after ${told}ms, Ctrl-C (130, also while a frozen host blocks the dial) and Ctrl-] (0) cancel; --no-auto-reconnect, no terminal and a refused key fail at once"
+}
+
+/// Runs checks 33-37.
+pub fn run_shell_checks(
+    root: str,
+    key_path: str,
+    kp: Ed25519Keypair,
+    auth_keys: Vec<AuthorizedKey>,
+    mut checks: Vec<TortureCheckItem>,
+    mut passed: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } {
+    let ctx = V11Ctx {
+        root: root.clone(),
+        key_path: key_path.clone(),
+        kp,
+        auth_keys: auth_keys.clone(),
+        trust: HostTrust.in_dir(std.path.join(root, "sh_probe")),
+        bin: built_binary(),
+    }
+    let ready = ctx.bin is .Some(_)
+    for name in ["local_raw_mode_and_restore", "window_size_and_live_resize", "login_shell_resolution", "daemon_restart_fresh_session", "startup_retry_until_host_is_up"] {
+        let t0 = std.perf.now_ns()
+        let res: Result<str, BsshError> = try {
+            if !ready {
+                NO_SHELL_BINARY
+            } else if name == "local_raw_mode_and_restore" {
+                check_33_raw_mode(ctx)?
+            } else if name == "window_size_and_live_resize" {
+                check_34_window_size(ctx)?
+            } else if name == "login_shell_resolution" {
+                check_35_login_shell(ctx)?
+            } else if name == "daemon_restart_fresh_session" {
+                check_36_daemon_restart(ctx)?
+            } else {
+                check_37_startup_retry(ctx)?
+            }
+        }
+        record_check(name, t0, res, mut checks, mut passed)
+    }
+}

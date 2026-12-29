@@ -1536,7 +1536,7 @@ priv fn cmd_shell_or_attach(args: [str], attach_only: bool) -> u8 needs { std.sy
             session = need_val(args, mut i, "--session")?
         } else if a == "--auto-reconnect" {
             auto_reconnect = true
-        } else if a == "--no-auto-reconnect" {
+        } else if a == "--no-auto-reconnect" || a == "--no-reconnect" {
             auto_reconnect = false
         } else if a == "--shell" {
             shell = need_val(args, mut i, "--shell")?

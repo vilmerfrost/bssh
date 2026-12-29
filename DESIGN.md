@@ -32,7 +32,7 @@
 
 1. **Host identity (`auth.blood`, `proto.blood`, `known_hosts.blood`):** The client sets a flag in its hello. The daemon then adds its host key, its capability bits and a signature over the whole handshake transcript to the challenge it sends anyway, so the check costs no round trip. The client verifies this before it authenticates. A pinned host that offers no key is refused too, since an attacker could otherwise pose as a 0.1 daemon. A damaged `known_hosts` line is an error, because skipping it would unpin a host.
 
-2. **PTY resume (`pty.blood`, `shell.blood`):** The 256 KB ring counts every byte ever written. A client reattaches with `(session_id, last_seen_offset)` and gets only what follows, or the whole ring when the offset is too old or belongs to another session. Client and daemon exchange heartbeats, so a silent connection ends on both sides.
+2. **PTY resume (`pty.blood`, `shell.blood`):** The 256 KB ring counts every byte ever written. A client reattaches with `(session_id, last_seen_offset)` and gets only what follows, or the whole ring when the offset is too old or belongs to another session. Client and daemon exchange heartbeats, so a silent connection ends on both sides. Since 1.5.1 a session that vanished with its daemon is replaced by a fresh one of the same name. The client's terminal is raw, and a signal handler writes window changes to a pipe that the client polls next to the socket, so a resize never waits for a timeout.
 
 3. **File transfer (`transfer.blood`):** The receiver sends the hashes of the chunks it already has, and the sender makes one pass over the file and sends the rest. The receiver rebuilds the file beside the target, compares the SHA-256 of the whole file, syncs it to disk and renames it.
 

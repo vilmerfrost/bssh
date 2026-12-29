@@ -3,7 +3,9 @@
   <img src="logo/wordmark-light.svg" alt="bssh" height="56">
 </picture>
 
-## Version 1.5.0
+## Version 1.5.1
+
+`bssh shell` now behaves like a local terminal. Ctrl-C, Tab and Backspace act in the remote shell, the remote window follows yours, you get your own login shell, and a host that restarts gives you a fresh session. The login shell needs 1.5.1 on the remote machine too. [Details](#the-terminal)
 
 Run `bssh build -- uname -sm` with a configured host alias in place of `build`. Use `bssh exec --help` for connection options. `bssh status` reuses one authenticated connection for ping and session count. The mobile URL requires a token or passkey. JSON `web_auth` reports `disabled` when there is no listener.
 
@@ -48,6 +50,15 @@ blood build --release -o bssh    # built with Blood 0.0.26; one 3.8 MB binary
 ```
 
 Every everyday command defaults to `$BSSH_CONFIG_DIR` (`~/.config/bssh`), its `id_ed25519` key (or `~/.ssh/id_ed25519`), and the running local daemon (`127.0.0.1:7722`). Typos get smart Damerau-Levenshtein suggestions across subcommands, host aliases, and live PTY session names (`bssh shlel` -> `Did you mean: bssh shell?`).
+
+### The terminal
+
+- **Keys:** every key goes to the remote shell. Only Ctrl-] stays local: it detaches and leaves the session running. Your terminal settings return however `bssh` ends, also after `kill`.
+- **Window size:** the session starts with the size of your window and follows it while you resize. `--rows` and `--cols` set a fixed size. Without a terminal the size is 24x80.
+- **Login shell:** without `--shell` you get your own shell, started as a login shell in your home directory: `$SHELL` of the daemon, else the shell of your account, else `zsh` on macOS and `bash` on Linux, else `/bin/sh`. Missing `HOME`, `USER`, `LOGNAME` and `SHELL` are filled in from your account. The web app and MCP use the same rule.
+- **Host not up yet:** on a terminal, `bssh shell` waits for a host that does not answer and connects when it is back. After 2 seconds it says so once. A refused key, a changed host key or a wrong setting still ends it at once, and so does `--no-auto-reconnect` (or `--no-reconnect`).
+- **Host restarted:** the old shell is gone, so `bssh shell` opens a fresh session with the same name and says so. What you typed in the meantime is dropped, because it was meant for the old shell. `bssh attach` never creates a session: it ends with a message.
+- **Give up while offline:** Ctrl-C (exit code 130) or Ctrl-] (exit code 0).
 
 ## Offload Work to Another Machine
 
@@ -120,7 +131,7 @@ Copies stream in 1 MiB chunks and send only the chunks that changed. The whole f
 
 The new binary is checked for the right OS and CPU, uploaded beside the old one, verified by SHA-256 and started once with `--version` before it takes the old one's place. The old binary stays as `<bin>.prev`. The daemon then restarts itself with the same process ID, so `launchd` and `systemd` do not notice.
 
-- If shells or jobs are running, the new binary is installed but the restart waits. `--restart-busy` restarts anyway and ends them.
+- If shells or jobs are running, the new binary is installed but the restart waits. `--restart-busy` restarts anyway and ends them; an attached `bssh shell` then opens a fresh session.
 - `--force` accepts a binary whose header names another platform. It must still run on the host.
 - Hosts on bssh 0.1 can be upgraded the same way. Their restart takes a few seconds and leaves a small `<bin>.stage` directory behind.
 
@@ -135,7 +146,7 @@ The new binary is checked for the right OS and CPU, uploaded beside the old one,
 ```
 
 - **Host keys:** pins live in `$BSSH_CONFIG_DIR/known_hosts` (`0600`). The check happens inside the existing handshake and costs no extra round trip. A changed or missing key stops the command before the client authenticates. `BSSH_STRICT_HOST_KEY=1` makes strict mode the default. The pin belongs to the address you dial.
-- **Dropped connections:** `bssh shell` and `bssh attach` check the connection every second, reconnect by themselves and continue at the exact next output byte. What you type while offline is sent afterwards. If more than 256 KB went by in the meantime, `bssh` says how much was skipped. Scripts without a terminal do not reconnect unless you pass `--auto-reconnect`; `--no-auto-reconnect` turns it off.
+- **Dropped connections:** `bssh shell` and `bssh attach` check the connection every second, reconnect by themselves and continue at the exact next output byte. What you type while offline is sent afterwards, unless the [host restarted](#the-terminal). After 3 seconds `bssh` says once that it is reconnecting. If more than 256 KB went by in the meantime, `bssh` says how much was skipped. Scripts without a terminal do not reconnect unless you pass `--auto-reconnect`; `--no-auto-reconnect` turns it off.
 - **SSH tunnels:** `tunnel_ssh = "me@vps.example"` in `fleet.toml` or `hosts.toml` sends every connection to that host through `ssh`. It uses your normal ssh setup without prompts, so key login must already work. `addr` is then the daemon address as seen from the ssh host and defaults to `127.0.0.1:7722`. A tunnel closes by itself about five minutes after it was opened, once no connection uses it.
 
 ## Fleet Mesh Hub, 1-Click iPhone 15 Switcher & QR Pairing
@@ -241,7 +252,7 @@ Each finished call appends one JSON line to `~/.cache/bloodtools/telemetry.jsonl
 
 ```sh
 blood check && blood lint && blood test
-./bssh torture-check --all                                         # 32/32 isolated multi-daemon loopback torture checks
+./bssh torture-check --all                                         # 37/37 isolated multi-daemon loopback torture checks
 ```
 
 [Design](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md)

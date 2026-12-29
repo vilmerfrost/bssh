@@ -1,6 +1,6 @@
 namespace bssh
 
-// --- Interactive `bssh shell` / `bssh attach` with Heartbeats & Byte-Offset Resume ---
+// --- Interactive `bssh shell` / `bssh attach`: Raw Terminal, Window Size, Heartbeats & Resume ---
 
 /// Ping the daemon after this long without hearing from it.
 pub const SHELL_PING_IDLE_MS: u64 = 1_000
@@ -10,8 +10,12 @@ pub const SHELL_BACKOFF_MIN_MS: u64 = 50
 pub const SHELL_BACKOFF_MAX_MS: u64 = 2_000
 /// Stay silent about short drops; mention an outage once after this long.
 priv const SHELL_QUIET_OUTAGE_MS: u64 = 3_000
+/// The same for a host that does not answer when the shell starts.
+priv const SHELL_QUIET_START_MS: u64 = 2_000
 /// Keystrokes kept while offline.
 priv const SHELL_MAX_PENDING_INPUT: u64 = 65_536
+/// Exit code after Ctrl-C while offline, as for any interrupted program.
+priv const SHELL_EXIT_INTERRUPTED: u8 = 130u8
 
 pub struct ShellOptions {
     pub addr: str,
@@ -19,10 +23,12 @@ pub struct ShellOptions {
     pub session: str = "main",
     /// Attach to an existing session instead of creating a missing one.
     pub attach_only: bool = false,
+    /// Empty means the remote user's login shell.
     pub shell: str = "",
     pub cwd: str = "",
-    pub rows: u16 = 24u16,
-    pub cols: u16 = 80u16,
+    /// `0` follows the local terminal window.
+    pub rows: u16 = 0u16,
+    pub cols: u16 = 0u16,
     pub auto_reconnect: bool = true,
 }
 
@@ -41,6 +47,12 @@ priv enum StreamEnd {
     Lost { why: str },
 }
 
+priv enum ShellLink {
+    Up { s: PtyClientSession },
+    /// The user stopped waiting; the program ends with this code.
+    GaveUp { code: u8 },
+}
+
 /// Reattaches at the exact byte after `cursor.seq_next`, in one round trip after the handshake.
 pub fn resume_pty_session(
     addr: str,
@@ -48,13 +60,8 @@ pub fn resume_pty_session(
     trust: HostTrust,
     cursor: PtyCursor,
 ) -> PtyClientSession needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } fails { BsshError } {
-    let deadline_ns = std.perf.now_ns() + SHELL_DEAD_MS * 1_000_000u64
-    let conn = match dial_host_deadline(addr, kp, trust, deadline_ns)? {
-        .Some(c) => move c,
-        .None => fail BsshError.Io { msg: "connection to $addr timed out" },
-    }
     PtyClientSession.attach_on(
-        move conn,
+        dial_shell_host(addr, kp, trust, true)?,
         PtyAttachReq {
             name: cursor.session.clone(),
             rows: cursor.rows,
@@ -66,6 +73,31 @@ pub fn resume_pty_session(
     )?
 }
 
+/// With `bounded`, a host that does not answer in time is an error the caller can retry.
+priv fn dial_shell_host(
+    addr: str,
+    kp: Ed25519Keypair,
+    trust: HostTrust,
+    bounded: bool,
+) -> ClientConn needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process } fails { BsshError } {
+    let deadline_ns = if bounded { std.perf.now_ns() + SHELL_DEAD_MS * 1_000_000u64 } else { 0u64 }
+    match dial_host_deadline(addr, kp, trust, deadline_ns)? {
+        .Some(c) => move c,
+        .None => fail BsshError.Io { msg: "connection to $addr timed out" },
+    }
+}
+
+/// The size to ask for: `--rows`/`--cols` when given, else the local window, else 24x80.
+priv fn shell_window(opts: ShellOptions) -> (u16, u16) needs { PtyShim } {
+    let rows: u16 = 0u16
+    let cols: u16 = 0u16
+    if PtyShim.tty_get_winsize(0i32, mut rows, mut cols) != 0i32 && PtyShim.tty_get_winsize(1i32, mut rows, mut cols) != 0i32 {
+        rows = 24u16
+        cols = 80u16
+    }
+    (if opts.rows > 0u16 { opts.rows } else { rows }, if opts.cols > 0u16 { opts.cols } else { cols })
+}
+
 priv fn write_shell_output(bytes: [u8]) -> bool needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out(bytes)?
@@ -75,25 +107,38 @@ priv fn write_shell_output(bytes: [u8]) -> bool needs { std.sys.Stdio } {
     }
 }
 
-/// Offset of Ctrl-] (`0x1D`), the local detach key, in typed input.
-priv fn find_detach_key(input: [u8]) -> Option<u64> {
-    for i in 0..input.len() {
-        if input[i] == 0x1Du8 {
-            return .Some(i)
+/// One dim status line of its own. The terminal is raw, so the line starts and ends with CR LF.
+priv fn shell_notice(msg: str) needs { std.sys.Stdio } {
+    let line = if std.sys.Stdio.is_tty(2) { "\x1b[2m[bssh: $msg]\x1b[0m" } else { "[bssh: $msg]" }
+    std.sys.Stdio.eprintln("\r\n$line\r")
+}
+
+/// Whether typed input holds Ctrl-] (`0x1D`), the local detach key.
+priv fn has_detach_key(input: [u8]) -> bool {
+    has_key(input, 0x1Du8)
+}
+
+priv fn has_key(input: [u8], key: u8) -> bool {
+    for b in input {
+        if b == key {
+            return true
         }
     }
-    .None
+    false
 }
 
 /// Moves bytes both ways until the shell exits, the user detaches, or the connection dies.
-/// Input that could not be sent stays in `pending` for the next connection.
+/// Input that could not be sent stays in `pending` for the next connection. `winch_fd` becomes
+/// readable when the local window changes; the remote terminal then follows at once.
 priv fn pump_shell(
+    opts: ShellOptions,
     mut s: PtyClientSession,
     mut pending: std.bytes.Bytes,
     is_tty: bool,
+    winch_fd: i32,
 ) -> StreamEnd needs { std.sys.Net, std.sys.Stdio, PtyShim } fails { BsshError } {
-    let fds: [i32; 2] = [s.conn.fd.borrow().raw_fd(), 0i32]
-    let ready: [u8; 2] = [0u8; 2]
+    let fds: [i32; 3] = [s.conn.fd.borrow().raw_fd(), 0i32, winch_fd]
+    let ready: [u8; 3] = [0u8; 3]
     let in_buf: [u8; 4096] = [0u8; 4096]
     let last_rx = std.perf.now_ns()
     let ping_sent: Option<u64> = .None
@@ -119,8 +164,17 @@ priv fn pump_shell(
             }
         }
 
-        let _ = PtyShim.poll_many(fds, 2u32, 200i32, mut ready)
+        let _ = PtyShim.poll_many(fds, 3u32, 200i32, mut ready)
         let now = std.perf.now_ns()
+        if ready[2] != 0u8 && PtyShim.tty_take_winch() != 0i32 {
+            let (rows, cols) = shell_window(opts)
+            if rows != s.rows || cols != s.cols {
+                let sent: Result<(), BsshError> = try { s.resize(rows, cols)? }
+                if sent is .Err(e) {
+                    return .Lost { why: "$e" }
+                }
+            }
+        }
         if ready[0] != 0u8 {
             let got = try { std.sys.Net.recv(s.conn.fd, mut s.conn.rbuf)? } catch { std.sys.IoError { .. } => 0u64 }
             if got == 0 {
@@ -147,7 +201,7 @@ priv fn pump_shell(
                 return .Detached
             }
             let nu = n.to_u64()
-            if is_tty && find_detach_key(in_buf[0..nu]) is .Some(_) {
+            if is_tty && has_detach_key(in_buf[0..nu]) {
                 return .Detached
             }
             pending.push_bytes(in_buf[0..nu])
@@ -156,18 +210,19 @@ priv fn pump_shell(
     .Detached
 }
 
-/// Waits `ms` between attempts while still listening to the keyboard.
-/// Returns `false` when the user detached (Ctrl-]) or stdin ended.
-priv fn wait_offline(ms: u64, mut pending: std.bytes.Bytes, is_tty: bool) -> bool needs { PtyShim } {
+/// Waits `ms` between attempts while still listening to the keyboard. Returns the exit code when
+/// the user gave up: Ctrl-C, Ctrl-], or the end of stdin.
+priv fn wait_offline(ms: u64, mut pending: std.bytes.Bytes, is_tty: bool) -> Option<u8> needs { PtyShim } {
     let in_buf: [u8; 4096] = [0u8; 4096]
     let end_ns = std.perf.now_ns() + ms * 1_000_000u64
     while true {
         let now = std.perf.now_ns()
         if now >= end_ns {
-            return true
+            return .None
         }
         let left_ms = (end_ns - now) / 1_000_000u64 + 1u64
-        if pending.len() >= SHELL_MAX_PENDING_INPUT {
+        let full = pending.len() >= SHELL_MAX_PENDING_INPUT
+        if full && !is_tty {
             let none: [i32; 1] = [-1i32]
             let ready: [u8; 1] = [0u8]
             let _ = PtyShim.poll_many(none, 0u32, left_ms.to_i32(), mut ready)
@@ -175,59 +230,165 @@ priv fn wait_offline(ms: u64, mut pending: std.bytes.Bytes, is_tty: bool) -> boo
         }
         let n = PtyShim.read_fd(0i32, mut in_buf, 4096u32, left_ms.to_i32())
         if n < 0 {
-            return false
+            return .Some(0u8)
         }
         let nu = n.to_u64()
-        if is_tty && find_detach_key(in_buf[0..nu]) is .Some(_) {
-            return false
+        if is_tty && has_detach_key(in_buf[0..nu]) {
+            return .Some(0u8)
         }
-        pending.push_bytes(in_buf[0..nu])
-    }
-    true
-}
-
-/// Retries with exponential backoff until the session is back. `.None` means the user gave up.
-/// Refused identities, revoked keys and vanished sessions are final, never retried.
-priv fn reconnect_shell(
-    opts: ShellOptions,
-    kp: Ed25519Keypair,
-    trust: HostTrust,
-    cursor: PtyCursor,
-    mut pending: std.bytes.Bytes,
-    is_tty: bool,
-) -> Option<PtyClientSession> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, PtyShim } fails { BsshError } {
-    let lost_ns = std.perf.now_ns()
-    let backoff_ms = SHELL_BACKOFF_MIN_MS
-    let told = false
-    while true {
-        let res: Result<PtyClientSession, BsshError> = try { resume_pty_session(opts.addr, kp, trust, cursor)? }
-        match move res {
-            .Ok(s) => return .Some(move s),
-            .Err(BsshError.HostKey { msg }) => fail BsshError.HostKey { msg },
-            .Err(BsshError.Auth { msg }) => fail BsshError.Auth { msg },
-            .Err(BsshError.Config { msg }) => fail BsshError.Config { msg },
-            .Err(BsshError.Proto { msg }) => {
-                if msg.contains("session not found") {
-                    fail BsshError.Proto { msg: "session '${cursor.session}' ended while disconnected (daemon restarted?)" }
-                }
-            }
-            .Err(_) => (),
+        if is_tty && has_key(in_buf[0..nu], 0x03u8) {
+            return .Some(SHELL_EXIT_INTERRUPTED)
         }
-        if !told && (std.perf.now_ns() - lost_ns) / 1_000_000u64 >= SHELL_QUIET_OUTAGE_MS {
-            std.sys.Stdio.eprintln("\r\n[bssh: connection lost, reconnecting; Ctrl-] gives up]\r")
-            told = true
+        // Past the limit a person's keys are dropped, but Ctrl-C and Ctrl-] still work.
+        if !full {
+            pending.push_bytes(in_buf[0..nu])
         }
-        if !wait_offline(backoff_ms, mut pending, is_tty) {
-            return .None
-        }
-        backoff_ms = std.num.min(backoff_ms * 2u64, SHELL_BACKOFF_MAX_MS)
     }
     .None
 }
 
-/// Runs an interactive persistent shell. A dropped connection resumes at the exact next output
-/// byte: nothing is printed twice, and nothing is skipped unless more than the daemon's ring
-/// buffer went by.
+/// Whether a failed first connection can heal by itself: nobody listens yet, no route, a timeout,
+/// or a tunnel whose far end is still down. Local files and refused ssh logins do not heal.
+priv fn is_transient_dial_error(e: BsshError, trust: HostTrust) -> bool {
+    match e {
+        BsshError.Io { msg } => {
+            let config_dir = std.path.parent(trust.known_hosts_path) ?? trust.known_hosts_path
+            !msg.starts_with(config_dir) && !msg.contains("Permission denied") && !msg.contains("Host key verification failed")
+        }
+        BsshError.Proto { msg } => msg == "unexpected EOF from peer",
+        _ => false,
+    }
+}
+
+/// One attempt to get a session: resumes `cursor`, or opens (`bssh attach`: joins) `opts.session`.
+priv fn try_shell_link(
+    opts: ShellOptions,
+    kp: Ed25519Keypair,
+    trust: HostTrust,
+    cursor: Option<PtyCursor>,
+    bounded: bool,
+) -> PtyClientSession needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } fails { BsshError } {
+    // Nobody reads the keyboard while this blocks, so Ctrl-C has to be a signal meanwhile.
+    let _ = PtyShim.tty_signals(1i32)
+    defer { let _ = PtyShim.tty_signals(0i32) }
+    // The window may have changed while there was no connection.
+    let (rows, cols) = shell_window(opts)
+    if cursor is .Some(c) {
+        let now = PtyCursor { session: c.session.clone(), session_id: c.session_id, seq_next: c.seq_next, rows, cols }
+        return resume_pty_session(opts.addr, kp, trust, now)?
+    }
+    let conn = dial_shell_host(opts.addr, kp, trust, bounded)?
+    if opts.attach_only {
+        return PtyClientSession.attach_on(move conn, PtyAttachReq { name: opts.session.clone(), rows, cols, heartbeat: true })?
+    }
+    PtyClientSession.open_on(
+        move conn,
+        PtyOpenReq {
+            name: opts.session.clone(),
+            shell: opts.shell.clone(),
+            cwd: opts.cwd.clone(),
+            rows,
+            cols,
+            attach_if_exists: true,
+            heartbeat: true,
+        },
+    )?
+}
+
+/// Connects, or reconnects at `cursor`, and retries with exponential backoff while the host is
+/// away. On a terminal the first connection waits too, unless reconnecting is off. Refused
+/// identities, revoked keys and wrong settings are final, never retried.
+///
+/// When the daemon restarted, the old shell is gone: a fresh one takes its place. Keys typed in the
+/// meantime are dropped then, because they were meant for the program that ran before.
+priv fn link_shell(
+    opts: ShellOptions,
+    kp: Ed25519Keypair,
+    trust: HostTrust,
+    mut cursor: Option<PtyCursor>,
+    mut pending: std.bytes.Bytes,
+    is_tty: bool,
+) -> ShellLink needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, PtyShim } fails { BsshError } {
+    let first = cursor is .None
+    let patient = !first || (is_tty && opts.auto_reconnect)
+    let quiet_ms = if first { SHELL_QUIET_START_MS } else { SHELL_QUIET_OUTAGE_MS }
+    let t0 = std.perf.now_ns()
+    let backoff_ms = SHELL_BACKOFF_MIN_MS
+    let told = false
+    let fresh = false
+    while true {
+        let res: Result<PtyClientSession, BsshError> = try { try_shell_link(opts, kp, trust, cursor, patient)? }
+        match move res {
+            .Ok(s) => {
+                // Somebody else may have opened the new session first: another id says so.
+                if cursor is .Some(c) && c.session_id != 0 && s.session_id != c.session_id {
+                    fresh = true
+                }
+                if fresh {
+                    pending.clear()
+                    shell_notice("remote restarted — started fresh session '${opts.session}'")
+                } else if told && !first {
+                    let _ = redraw_shell(mut s)
+                }
+                return .Up { s: move s }
+            }
+            .Err(e) => {
+                if first {
+                    if !patient || !is_transient_dial_error(e, trust) {
+                        fail e
+                    }
+                } else if e is BsshError.HostKey { .. } | BsshError.Auth { .. } | BsshError.Config { .. } {
+                    fail e
+                } else if e is BsshError.Proto { msg } {
+                    if msg.contains("session not found") {
+                        if opts.attach_only {
+                            fail BsshError.Proto { msg: "session '${opts.session}' ended while disconnected (daemon restarted?)" }
+                        }
+                        cursor = .None
+                        fresh = true
+                        continue
+                    }
+                    if msg.starts_with("pty open failed") {
+                        fail e
+                    }
+                }
+            }
+        }
+        let away_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+        if !told && away_ms >= quiet_ms {
+            if first {
+                shell_notice("waiting for ${opts.addr}… Ctrl-C or Ctrl-] to cancel")
+            } else {
+                shell_notice("connection lost, reconnecting… Ctrl-C or Ctrl-] gives up")
+            }
+            told = true
+        }
+        // The last quiet wait ends exactly when it is time to say something.
+        let wait_ms = if told { backoff_ms } else { std.num.min(backoff_ms, quiet_ms - away_ms) }
+        if wait_offline(wait_ms, mut pending, is_tty) is .Some(code) {
+            return .GaveUp { code }
+        }
+        backoff_ms = std.num.min(backoff_ms * 2u64, SHELL_BACKOFF_MAX_MS)
+    }
+    .GaveUp { code: 0u8 }
+}
+
+/// A notice moved the cursor below the prompt. A size change and back makes the remote program
+/// draw its prompt or screen again. Returns `false` when the connection is already gone again; the
+/// caller's next read then finds out, too.
+priv fn redraw_shell(mut s: PtyClientSession) -> bool needs { std.sys.Net } {
+    let (rows, cols) = (s.rows, s.cols)
+    let sent: Result<(), BsshError> = try {
+        s.resize(std.num.max(rows, 2u16) - 1u16, cols)?
+        s.resize(rows, cols)?
+    }
+    sent is .Ok(_)
+}
+
+/// Runs an interactive persistent shell. On a terminal the keyboard is raw, so Ctrl-C, Tab and
+/// Backspace act in the remote shell, and the old settings return on every way out. A dropped
+/// connection resumes at the exact next output byte: nothing is printed twice, and nothing is
+/// skipped unless more than the daemon's ring buffer went by.
 pub fn run_pty_interactive(
     opts: ShellOptions,
 ) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, PtyShim } fails { BsshError } {
@@ -235,28 +396,42 @@ pub fn run_pty_interactive(
     let kp = load_ed25519_keypair(opts.key_path)?
     let trust = HostTrust.from_env("")
     let is_tty = std.sys.Stdio.is_tty(0)
-    let rows = if opts.rows > 0u16 { opts.rows } else { 24u16 }
-    let cols = if opts.cols > 0u16 { opts.cols } else { 80u16 }
-
-    let conn = dial_host(opts.addr, kp, trust)?
-    let sess = if opts.attach_only {
-        PtyClientSession.attach_on(move conn, PtyAttachReq { name: opts.session.clone(), rows, cols, heartbeat: true })?
-    } else {
-        PtyClientSession.open_on(
-            move conn,
-            PtyOpenReq {
-                name: opts.session.clone(),
-                shell: opts.shell.clone(),
-                cwd: opts.cwd.clone(),
-                rows,
-                cols,
-                attach_if_exists: true,
-                heartbeat: true,
-            },
-        )?
+    if !is_tty {
+        return run_shell_link(opts, kp, trust, false, -1i32)?
     }
+    let winch_fd = PtyShim.tty_install_winch()
+    let raw_rc = PtyShim.tty_enter_raw(0i32)
+    defer { let _ = PtyShim.tty_restore() }
+    if raw_rc != 0i32 {
+        fail BsshError.Io { msg: "cannot switch the terminal to raw mode (rc=$raw_rc)" }
+    }
+    run_shell_link(opts, kp, trust, true, winch_fd)?
+}
+
+priv fn run_shell_link(
+    opts: ShellOptions,
+    kp: Ed25519Keypair,
+    trust: HostTrust,
+    is_tty: bool,
+    winch_fd: i32,
+) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, PtyShim } fails { BsshError } {
     let pending = std.bytes.Bytes.new()
+    let cursor: Option<PtyCursor> = .None
+    // The remote prompt is on screen: leave its line before anything else is printed.
+    let mid_line = false
+    defer { if is_tty && mid_line { std.sys.Stdio.eprintln("\r") } }
     while true {
+        let sess = match link_shell(opts, kp, trust, mut cursor, mut pending, is_tty)? {
+            .Up { s } => move s,
+            .GaveUp { code } => return code,
+        }
+        if cursor is .Some(c) && sess.session_id == c.session_id && sess.session_id != 0 {
+            let resumed_at = sess.seq_next - sess.replay.len()
+            if resumed_at > c.seq_next {
+                shell_notice("${resumed_at - c.seq_next} bytes of output scrolled out of the daemon buffer while offline")
+            }
+        }
+        mid_line = true
         if !write_shell_output(sess.replay) {
             PtyClientSession.detach_and_close(move sess)
             return 0u8
@@ -264,19 +439,21 @@ pub fn run_pty_interactive(
         if !sess.alive {
             let code = sess.exit_code
             PtyClientSession.detach_and_close(move sess)
+            mid_line = false
             return code
         }
-        let end_res: Result<StreamEnd, BsshError> = try { pump_shell(mut sess, mut pending, is_tty)? }
-        let cursor = PtyCursor {
+        let end_res: Result<StreamEnd, BsshError> = try { pump_shell(opts, mut sess, mut pending, is_tty, winch_fd)? }
+        cursor = .Some(PtyCursor {
             session: sess.name.clone(),
             session_id: sess.session_id,
             seq_next: sess.seq_next,
-            rows,
-            cols,
-        }
+            rows: sess.rows,
+            cols: sess.cols,
+        })
         match end_res {
             .Ok(.Exited { code }) => {
                 PtyClientSession.detach_and_close(move sess)
+                mid_line = false
                 return code
             }
             .Ok(.Detached) => {
@@ -286,7 +463,7 @@ pub fn run_pty_interactive(
             .Ok(.Lost { why }) => {
                 PtyClientSession.drop_abruptly(move sess)
                 if !opts.auto_reconnect {
-                    fail BsshError.Io { msg: "connection lost ($why); session '${cursor.session}' keeps running, reattach with `bssh attach`" }
+                    fail BsshError.Io { msg: "connection lost ($why); session '${opts.session}' keeps running, reattach with `bssh attach`" }
                 }
             }
             .Err(e) => {
@@ -294,19 +471,6 @@ pub fn run_pty_interactive(
                 fail e
             }
         }
-        match reconnect_shell(opts, kp, trust, cursor, mut pending, is_tty)? {
-            .None => return 0u8,
-            .Some(s) => {
-                sess = move s
-            }
-        }
-        if sess.session_id == cursor.session_id && sess.session_id != 0 {
-            let resumed_at = sess.seq_next - sess.replay.len()
-            if resumed_at > cursor.seq_next {
-                std.sys.Stdio.eprintln("\r\n[bssh: ${resumed_at - cursor.seq_next} bytes of output scrolled out of the daemon buffer while offline]\r")
-            }
-        }
     }
-    PtyClientSession.detach_and_close(move sess)
     0u8
 }

@@ -1,0 +1,156 @@
+namespace bssh
+
+// --- Unit Tests for the Interactive Shell (1.5.1): Raw Mode, Window Size, Login Shell, Retry Rules ---
+
+/// Everything `fd` delivers within `ms`.
+priv fn read_for(fd: i32, ms: u64) -> str needs { PtyShim } {
+    let out = std.bytes.Bytes.new()
+    let buf: [u8; 512] = [0u8; 512]
+    let end_ns = std.perf.now_ns() + ms * 1_000_000u64
+    while std.perf.now_ns() < end_ns {
+        let n = PtyShim.read_fd(fd, mut buf, 512u32, 20i32)
+        if n < 0 {
+            break
+        }
+        out.push_bytes(buf[0..n.to_u64()])
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "tty: raw mode stops local echo and line editing, restore brings them back" {
+    provide { std.sys.Host, PtyShim } {
+        let fd: i32 = -1
+        let pid: i32 = -1
+        // `cat` gives back what the terminal hands it; the terminal itself adds echo and CR.
+        assert PtyShim.spawn(c"/bin/cat", c"", 33u16, 99u16, mut fd, mut pid) == 0
+        assert PtyShim.write_fd(fd, "one\n", 4u32) == 4
+        let cooked = read_for(fd, 300)
+        assert cooked == "one\r\none\r\n"
+
+        assert PtyShim.tty_enter_raw(fd) == 0
+        assert PtyShim.tty_enter_raw(fd) == 0
+        assert PtyShim.write_fd(fd, "t\x7fwo", 4u32) == 4
+        let raw = read_for(fd, 300)
+        assert PtyShim.tty_signals(1i32) == 0
+        assert PtyShim.tty_signals(0i32) == 0
+        assert PtyShim.tty_restore() == 0
+        assert PtyShim.tty_restore() == 0
+        assert raw == "t\x7fwo"
+
+        assert PtyShim.write_fd(fd, "six\n", 4u32) == 4
+        let again = read_for(fd, 300)
+        let _ = PtyShim.kill_reap(pid, fd)
+        assert again == "six\r\nsix\r\n"
+        // No terminal: nothing to do, and that is fine.
+        assert PtyShim.tty_enter_raw(-1i32) == 0
+        assert PtyShim.tty_signals(1i32) == 0
+    }
+}
+
+test "tty: window size is read from terminals only, and a resize wakes the reader once" {
+    provide { std.sys.Host, PtyShim } {
+        let fd: i32 = -1
+        let pid: i32 = -1
+        assert PtyShim.spawn(c"/bin/cat", c"", 33u16, 99u16, mut fd, mut pid) == 0
+        let rows: u16 = 0u16
+        let cols: u16 = 0u16
+        assert PtyShim.tty_get_winsize(fd, mut rows, mut cols) == 0
+        assert rows == 33u16 && cols == 99u16
+        assert PtyShim.resize(fd, 50u16, 140u16) == 0
+        assert PtyShim.tty_get_winsize(fd, mut rows, mut cols) == 0
+        assert rows == 50u16 && cols == 140u16
+        let _ = PtyShim.kill_reap(pid, fd)
+        assert PtyShim.tty_get_winsize(-1i32, mut rows, mut cols) < 0
+
+        let wake = PtyShim.tty_install_winch()
+        assert wake >= 0 && PtyShim.tty_install_winch() == wake
+        assert PtyShim.tty_take_winch() == 0
+        assert run_bssh_bin("/bin/sh", "", ["-c", "kill -WINCH ${std.sys.Process.pid()}"])?.0 == 0u8
+        let fds: [i32; 1] = [wake]
+        let ready: [u8; 1] = [0u8]
+        assert PtyShim.poll_many(fds, 1u32, 2_000i32, mut ready) == 1
+        assert PtyShim.tty_take_winch() == 1
+        assert PtyShim.tty_take_winch() == 0
+
+        let fixed = shell_window(ShellOptions { addr: "", key_path: "", rows: 30u16, cols: 100u16 })
+        assert fixed == (30u16, 100u16)
+        let free = shell_window(ShellOptions { addr: "", key_path: "" })
+        assert free.0 > 0u16 && free.1 > 0u16
+    }
+}
+
+test "pty: an empty shell starts a login shell, another program keeps its name" {
+    provide { std.sys.Host, PtyShim } {
+        for (path, prefix) in [("", "-"), ("/bin/sh", "-sh"), ("/bin/cat", "/bin/cat")] {
+            let pair = match spawn_pty_os(path, "/", 24u16, 80u16) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln(e)
+                    (-1i32, -1i32)
+                }
+            }
+            assert pair.1 > 0
+            let argv = ""
+            // Until exec the child still shows this process's own name.
+            for _ in 0..200 {
+                argv = run_bssh_bin("/bin/sh", "", ["-c", "ps -o args= -p ${pair.1}"])?.1.trim()
+                if argv.starts_with(prefix) {
+                    break
+                }
+                nap(10)
+            }
+            let _ = PtyShim.kill_reap(pair.1, pair.0)
+            assert argv.starts_with(prefix)
+        }
+    }
+}
+
+test "pty: a session reopened right after a kill is not taken for the old one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
+        let mgr = Mutex.new(PtyManager.new())
+        let stop = Atomic.new(false)
+        let lost: u64 = 0
+        scope {
+            let pump = fork { run_pty_pump(mgr, stop) }
+            for _ in 0..60 {
+                let (resp, handle) = pty_mgr_open_or_attach(mgr, PtyOpenReq { name: "again", shell: "/bin/cat", cwd: "", rows: 24u16, cols: 80u16, attach_if_exists: false })
+                match move handle {
+                    .Some(h) => {
+                        let PtyAttachHandle { session_name, sub_id, ch, replay: _ } = move h
+                        pty_mgr_detach(mgr, session_name, sub_id)
+                        std.sync.Channel.release(move ch)
+                    }
+                    .None => (),
+                }
+                nap(17)
+                for s in pty_mgr_list(mgr) {
+                    if !resp.ok || !s.alive {
+                        lost = lost + 1
+                    }
+                }
+                let _ = pty_mgr_kill(mgr, "again")
+            }
+            stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move pump)
+        }
+        PtyManager.destroy(Mutex.into_inner(move mgr))
+        std.sys.Stdio.eprintln("lost $lost of 60")
+        assert lost == 0
+    }
+}
+
+test "shell: only outages are retried at the start" {
+    let trust = HostTrust.in_dir("/cfg")
+    for msg in ["127.0.0.1:1: io error", "connection to a timed out", "ssh tunnel to h failed: Connection refused"] {
+        assert is_transient_dial_error(BsshError.Io { msg: msg.clone() }, trust)
+    }
+    assert is_transient_dial_error(BsshError.Proto { msg: "unexpected EOF from peer" }, trust)
+    for msg in ["/cfg/known_hosts.lock: io error", "ssh tunnel to h failed: Permission denied (publickey)", "ssh tunnel to h failed: Host key verification failed."] {
+        assert !is_transient_dial_error(BsshError.Io { msg: msg.clone() }, trust)
+    }
+    assert !is_transient_dial_error(BsshError.Auth { msg: "authentication rejected" }, trust)
+    assert !is_transient_dial_error(BsshError.HostKey { msg: "changed" }, trust)
+    assert !is_transient_dial_error(BsshError.Config { msg: "invalid target address" }, trust)
+    assert !is_transient_dial_error(BsshError.Proto { msg: "pty open failed: x" }, trust)
+    assert has_detach_key("ab\x1d") && !has_detach_key("ab\x03") && has_key("\x03", 0x03u8)
+}

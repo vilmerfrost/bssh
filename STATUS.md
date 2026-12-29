@@ -1,7 +1,7 @@
 # bssh Status
 
-- **Version:** `1.5.0`
-- **Toolchain:** Blood `0.0.26` (pure stdlib + portable POSIX `pty_shim.c` for macOS/Linux `openpty`/`TIOCSWINSZ`/native OS telemetry/APFS `clonefile`/process-group teardown, one pinned package, `btelemetry`, for the local usage log, `3.8 MB` release binary)
+- **Version:** `1.5.1`
+- **Toolchain:** Blood `0.0.26` (pure stdlib + portable POSIX `pty_shim.c` for macOS/Linux `openpty`/`TIOCSWINSZ`/raw terminal mode/native OS telemetry/APFS `clonefile`/process-group teardown, one pinned package, `btelemetry`, for the local usage log, `3.8 MB` release binary)
 - **v1.1 Slice 1 is complete:** host-key pinning, byte-exact PTY resume, ssh tunnels, `offload`, `cp`/`pull` and `upgrade`.
 - **v1.1 Slice 2 is complete:** stdin forwarding, `--policy` fence, contained `offload --back`, `mirror`, reverse relay, `pair-phone`, passkeys and the new web app. Details are below.
 - **Status:** **Slice 4 Complete (Slices 0 -> 4 Shipped)** — Full Fleet Mesh Hub (`fleet.toml` declarative hosts + `@groups`, `76 µs` native OS `SYSINFO` telemetry with 0 shell spawns, parallel `@group` fan-out via `PoolTasks`), Agent Job Broker (`bssh pick-host` / `bssh run --group ... --auto-pick`, `max_jobs` concurrency caps, `bssh jobs`/`job-logs`/`cancel` with guaranteed 0-zombie process-group teardown, APFS CoW `--workspace-lane` isolated remote workspaces, daemon-enforced `--sudo` policy guard with default-deny/root-only/1-command/0-secret-echo), Federated Web Hub (`bssh hub`, pooled encrypted upstream tunnels, `/api/fleet`, `/api/hosts/:host/sessions`, `/api/hosts/:host/exec`, `/ws/pty/:host/:session`, `/api/clip`), 1-Click iPhone 15 Machine Switcher with Live Fleet Pulse Strip + silent `localStorage` auto-reconnect (`0` CDN URLs), multiplexed encrypted TCP port forwarding (`bssh port`), cross-machine clipboard (`bssh clip`), and expanded MCP (`bssh_pick_host`, `bssh_jobs`, `bssh_cancel`, `bssh_group_run`, `bssh_clip`, plus `group`/`auto_pick`/`workspace_lane` on `bssh_run`) all implemented, verified, and benchmarked on `main`.
@@ -18,6 +18,21 @@
 | **Slice 4:** Fleet Mesh Hub, 1-click multi-host iPhone switcher + auto-reconnect, `@groups` fan-out, live telemetry + `auto_pick` job broker, per-lane workspaces, safe sudo policy, port tunnels & clipboard | **Done** | `blood check` ok, `0` lint findings, **`25/25` tests passing**, **`22/22` torture suite**, **`76 µs` (`0.08 ms`) warm `SYSINFO` telemetry**, **`1.04 ms` (`1,040 µs`) federated hub WS host switch**, **`0` external CDN URLs**, **`3.91 MB` (`4,000 KB`) idle daemon RSS** |
 | **v1.1 Slice 1:** Host-key pinning, PTY byte-offset resume + auto-reconnect, ssh tunnels, `offload`, `cp`/`pull`, `upgrade` | **Done** | `blood check` ok, `0` lint findings, **`40/40` tests passing**, **`27/27` torture suite**, compatible with 0.1 clients and daemons |
 | **v1.1 Slice 2:** stdin forwarding, policy fence, `offload --back`, `mirror`, `agent-connect` relay, `pair-phone`, passkeys, web app with local echo and mission control | **Done** | `blood check` ok, `0` lint findings, **`57/57` tests passing**, **`32/32` torture suite**, compatible with v1.1 Slice 1 clients and daemons |
+| **1.5.1:** raw local terminal, live window size, login shell, fresh session after a restart, waiting for a host at the start | **Done** | `blood check` ok, `0` lint findings, **`66/66` tests passing**, **`37/37` torture suite**, on macOS arm64 and Linux x86_64 |
+
+## 1.5.1 Verification (Release Builds on macOS arm64 and Linux x86_64)
+
+New torture checks. Each runs `bssh shell` in a terminal of its own against real daemon processes:
+
+- **33 `local_raw_mode_and_restore`:** `stty` shows `-icanon -echo -isig -ixon -opost` while the shell runs; Backspace and Ctrl-C act in the remote shell; the settings are the same as before after a normal exit, Ctrl-], `SIGTERM`, `SIGHUP` and `SIGINT`.
+- **34 `window_size_and_live_resize`:** a 31x97 window gives a 31x97 session; 8 resizes reach the remote terminal in under `1 ms` each; `stty size` follows; `--rows`/`--cols` win; 24x80 without a terminal.
+- **35 `login_shell_resolution`:** the account's shell with a login `argv[0]` (`-zsh` on the Mac, `-bash` on Linux) in the home directory; `$SHELL` wins when it can run; a custom program keeps its name; a daemon without `HOME`, `USER`, `LOGNAME` and `SHELL` still gives a full environment.
+- **36 `daemon_restart_fresh_session`:** the daemon is killed and started again on its port; the same client process continues in a fresh session with the current window size and one notice, and keys typed for the old shell are dropped; the same holds when the daemon reloads in place, as in `bssh upgrade --restart-busy`; `bssh attach` exits `1` with the reason; Ctrl-C while offline exits `130`.
+- **37 `startup_retry_until_host_is_up`:** a client started before the daemon connects by itself after one line about the wait; Ctrl-C also works while a frozen host blocks the connection attempt; `--no-auto-reconnect`, a missing terminal and a refused key fail at once.
+
+Checked by hand: after an outage long enough for a notice, `bash` draws its prompt again below the notice.
+
+Also fixed: a session that was killed and opened again under the same name within a few milliseconds could be taken for the old one and closed (9 of 60 tries, now 0 of 60). `bssh upgrade --restart-busy` told attached clients that their shell was killed, so they ended instead of reconnecting.
 
 ## v1.1 Slice 2 Verification (Release Build, Loopback on One Mac)
 

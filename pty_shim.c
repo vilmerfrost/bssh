@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -89,6 +90,107 @@ static void bssh_sleep_ms(int ms) {
     }
 }
 
+extern char **environ;
+
+static const char *bssh_basename(const char *path) {
+    const char *slash = strrchr(path, '/');
+    return slash ? slash + 1 : path;
+}
+
+// A shell somebody can log in to: executable, and not the placeholder of a locked service account.
+static int bssh_usable_shell(const char *p) {
+    if (!p || p[0] == '\0' || access(p, X_OK) != 0) {
+        return 0;
+    }
+    const char *base = bssh_basename(p);
+    return strcmp(base, "nologin") != 0 && strcmp(base, "false") != 0;
+}
+
+// The user's own shell: $SHELL, then the account database, then the platform default.
+static const char *bssh_default_shell(const struct passwd *pw) {
+    const char *env_shell = getenv("SHELL");
+    if (bssh_usable_shell(env_shell)) {
+        return env_shell;
+    }
+    if (pw && bssh_usable_shell(pw->pw_shell)) {
+        return pw->pw_shell;
+    }
+#if defined(__APPLE__)
+    if (bssh_usable_shell("/bin/zsh")) return "/bin/zsh";
+#elif defined(__linux__)
+    if (bssh_usable_shell("/bin/bash")) return "/bin/bash";
+#endif
+    return "/bin/sh";
+}
+
+// Only shells known to read a leading '-' as "login shell" get one; other programs keep their path.
+static int bssh_is_login_shell(const char *base) {
+    static const char *const known[] = {"sh", "bash", "zsh", "fish", "ksh", "dash", "ash", "csh", "tcsh"};
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        if (strcmp(base, known[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int bssh_env_missing(const char *key) {
+    const char *v = getenv(key);
+    return !v || v[0] == '\0';
+}
+
+static void bssh_free_env(char **env) {
+    if (env) {
+        for (size_t i = 0; env[i]; i++) free(env[i]);
+        free(env);
+    }
+}
+
+// Copies the daemon's environment for a shell, sets TERM and fills in HOME, USER, LOGNAME and SHELL
+// where launchd or systemd left them out. Built before fork(): the child of a threaded process may
+// not allocate or ask the account database.
+static char **bssh_shell_env(const struct passwd *pw, const char *shell) {
+    const char *keys[5] = {"TERM", "HOME", "USER", "LOGNAME", "SHELL"};
+    const char *vals[5] = {
+        "xterm-256color",
+        pw && bssh_env_missing("HOME") ? pw->pw_dir : NULL,
+        pw && bssh_env_missing("USER") ? pw->pw_name : NULL,
+        pw && bssh_env_missing("LOGNAME") ? pw->pw_name : NULL,
+        bssh_env_missing("SHELL") ? shell : NULL,
+    };
+    size_t n = 0;
+    while (environ && environ[n]) n++;
+    char **out = calloc(n + 6, sizeof(char *));
+    if (!out) return NULL;
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        int replaced = 0;
+        for (int j = 0; j < 5; j++) {
+            size_t len = strlen(keys[j]);
+            if (vals[j] && strncmp(environ[i], keys[j], len) == 0 && environ[i][len] == '=') replaced = 1;
+        }
+        if (replaced) continue;
+        out[k] = strdup(environ[i]);
+        if (!out[k++]) {
+            bssh_free_env(out);
+            return NULL;
+        }
+    }
+    for (int j = 0; j < 5; j++) {
+        if (!vals[j]) continue;
+        size_t len = strlen(keys[j]) + strlen(vals[j]) + 2;
+        out[k] = malloc(len);
+        if (!out[k]) {
+            bssh_free_env(out);
+            return NULL;
+        }
+        (void)snprintf(out[k++], len, "%s=%s", keys[j], vals[j]);
+    }
+    return out;
+}
+
+// Starts `shell_path` on a new terminal. An empty path means the user's own login shell, which also
+// starts in the home directory when `cwd` is empty.
 int32_t bssh_pty_spawn(
     const char *shell_path,
     const char *cwd,
@@ -100,10 +202,42 @@ int32_t bssh_pty_spawn(
     if (!out_master_fd || !out_child_pid) {
         return -EINVAL;
     }
+
+    // Everything the child needs is prepared here, before fork().
+    struct passwd pw_rec;
+    struct passwd *pw = NULL;
+    const size_t pw_cap = 16384;
+    char *pw_buf = NULL;
+    if (bssh_env_missing("HOME") || bssh_env_missing("USER") || bssh_env_missing("LOGNAME")
+        || !bssh_usable_shell(getenv("SHELL"))) {
+        pw_buf = malloc(pw_cap);
+        if (!pw_buf) return -ENOMEM;
+        if (getpwuid_r(getuid(), &pw_rec, pw_buf, pw_cap, &pw) != 0) pw = NULL;
+    }
+    const int own_shell = !shell_path || shell_path[0] == '\0';
+    const char *user_shell = bssh_default_shell(pw);
+    const char *sh = own_shell ? user_shell : shell_path;
+    const char *home = !bssh_env_missing("HOME") ? getenv("HOME") : (pw ? pw->pw_dir : NULL);
+    const char *dir = cwd && cwd[0] != '\0' ? cwd : (own_shell ? home : NULL);
+    char login_name[16];
+    const char *base = bssh_basename(sh);
+    char *argv_exec[2] = {(char *)sh, NULL};
+    if (bssh_is_login_shell(base)) {
+        (void)snprintf(login_name, sizeof(login_name), "-%s", base);
+        argv_exec[0] = login_name;
+    }
+    char **env = bssh_shell_env(pw, user_shell);
+    if (!env) {
+        free(pw_buf);
+        return -ENOMEM;
+    }
+
     int master_fd = -1;
     int slave_fd = -1;
     int rc = bssh_open_pty_pair(&master_fd, &slave_fd, rows, cols);
     if (rc != 0) {
+        bssh_free_env(env);
+        free(pw_buf);
         return (int32_t)rc;
     }
 
@@ -117,13 +251,13 @@ int32_t bssh_pty_spawn(
         (void)fcntl(master_fd, F_SETFL, fl | O_NONBLOCK);
     }
 
-    const char *sh = (shell_path && shell_path[0] != '\0') ? shell_path : "/bin/sh";
-
     pid_t pid = fork();
     if (pid < 0) {
         int err = errno;
         close(master_fd);
         close(slave_fd);
+        bssh_free_env(env);
+        free(pw_buf);
         return -err;
     }
 
@@ -163,20 +297,18 @@ int32_t bssh_pty_spawn(
         signal(SIGTERM, SIG_DFL);
         signal(SIGTSTP, SIG_DFL);
 
-        if (cwd && cwd[0] != '\0') {
-            (void)chdir(cwd);
+        if (dir && chdir(dir) != 0) {
+            // A missing directory is no reason to refuse the shell: stay where the daemon runs.
         }
-        (void)setenv("TERM", "xterm-256color", 1);
-
-        char *argv_exec[2];
-        argv_exec[0] = (char *)sh;
-        argv_exec[1] = NULL;
+        environ = env;
         execvp(sh, argv_exec);
         _exit(127);
     }
 
     // Parent process
     close(slave_fd);
+    bssh_free_env(env);
+    free(pw_buf);
     *out_master_fd = (int32_t)master_fd;
     *out_child_pid = (int32_t)pid;
     return 0;
@@ -927,4 +1059,171 @@ int32_t bssh_pty_resolve_host(const char *host, uint8_t *out, uint32_t cap) {
     int rc = getnameinfo(res->ai_addr, res->ai_addrlen, (char *)out, cap, NULL, 0, NI_NUMERICHOST);
     freeaddrinfo(res);
     return rc == 0 ? (int32_t)strlen((char *)out) : -EINVAL;
+}
+
+// --- The user's own terminal (`bssh shell` / `bssh attach`) ---
+
+static struct termios bssh_tty_saved;
+static struct termios bssh_tty_raw;
+static int bssh_tty_fd = -1;
+static volatile sig_atomic_t bssh_tty_active = 0;
+static int bssh_winch_pipe[2] = {-1, -1};
+
+static int bssh_tty_apply(int fd, const struct termios *t) {
+    int rc;
+    do {
+        rc = tcsetattr(fd, TCSANOW, t);
+    } while (rc != 0 && errno == EINTR);
+    return rc == 0 ? 0 : -errno;
+}
+
+// Puts the terminal back as it was. Idempotent, and async-signal-safe: also called from handlers.
+int32_t bssh_tty_restore(void) {
+    if (!bssh_tty_active) {
+        return 0;
+    }
+    int saved_errno = errno;
+    // A background process would be stopped for changing the terminal; exiting raw is worse.
+    sigset_t ttou, old;
+    sigemptyset(&ttou);
+    sigaddset(&ttou, SIGTTOU);
+    (void)sigprocmask(SIG_BLOCK, &ttou, &old);
+    int rc = bssh_tty_apply(bssh_tty_fd, &bssh_tty_saved);
+    (void)sigprocmask(SIG_SETMASK, &old, NULL);
+    // Cleared last: a signal that lands before this line restores once more instead of not at all.
+    bssh_tty_active = 0;
+    errno = saved_errno;
+    return rc;
+}
+
+static void bssh_tty_at_exit(void) {
+    (void)bssh_tty_restore();
+}
+
+// Installed with SA_RESETHAND: raising the signal again ends the process the normal way.
+static void bssh_tty_on_fatal(int sig) {
+    (void)bssh_tty_restore();
+    (void)raise(sig);
+}
+
+// Switches a terminal to raw mode, so every key reaches the remote shell. Does nothing when `fd` is
+// no terminal. The old settings return through bssh_tty_restore, at exit and on fatal signals.
+int32_t bssh_tty_enter_raw(int32_t fd) {
+    static int hooked = 0;
+    if (!isatty(fd) || bssh_tty_active) {
+        return 0;
+    }
+    if (tcgetattr(fd, &bssh_tty_saved) != 0) {
+        return -errno;
+    }
+    bssh_tty_raw = bssh_tty_saved;
+    cfmakeraw(&bssh_tty_raw);
+    bssh_tty_fd = fd;
+    if (!hooked) {
+        static const int fatal[] = {SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGABRT};
+        hooked = 1;
+        (void)atexit(bssh_tty_at_exit);
+        for (size_t i = 0; i < sizeof(fatal) / sizeof(fatal[0]); i++) {
+            struct sigaction sa, was;
+            // Under nohup SIGHUP is ignored, and stays so.
+            if (sigaction(fatal[i], NULL, &was) != 0 || was.sa_handler == SIG_IGN) continue;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = bssh_tty_on_fatal;
+            sa.sa_flags = SA_RESETHAND;
+            sigemptyset(&sa.sa_mask);
+            (void)sigaction(fatal[i], &sa, NULL);
+        }
+    }
+    bssh_tty_active = 1;
+    int rc = bssh_tty_apply(fd, &bssh_tty_raw);
+    if (rc != 0) {
+        bssh_tty_active = 0;
+    }
+    return rc;
+}
+
+// Raw mode turns Ctrl-C into a plain byte, which nobody reads while a connection attempt blocks.
+// With `on` set, Ctrl-C is a signal for that time (and only Ctrl-C, not Ctrl-\ or Ctrl-Z).
+int32_t bssh_tty_signals(int32_t on) {
+    if (!bssh_tty_active) {
+        return 0;
+    }
+    struct termios t = bssh_tty_raw;
+    if (on) {
+        t.c_lflag |= ISIG;
+        t.c_cc[VINTR] = 3;
+        t.c_cc[VQUIT] = _POSIX_VDISABLE;
+        t.c_cc[VSUSP] = _POSIX_VDISABLE;
+#ifdef VDSUSP
+        t.c_cc[VDSUSP] = _POSIX_VDISABLE;
+#endif
+    }
+    return bssh_tty_apply(bssh_tty_fd, &t);
+}
+
+// Window size of a terminal. Fails for anything else, and for terminals that report 0x0.
+int32_t bssh_tty_get_winsize(int32_t fd, uint16_t *out_rows, uint16_t *out_cols) {
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    if (!out_rows || !out_cols) {
+        return -EINVAL;
+    }
+    if (ioctl(fd, TIOCGWINSZ, &ws) != 0) {
+        return -errno;
+    }
+    if (ws.ws_row == 0 || ws.ws_col == 0) {
+        return -ENOTTY;
+    }
+    *out_rows = ws.ws_row;
+    *out_cols = ws.ws_col;
+    return 0;
+}
+
+static void bssh_tty_on_winch(int sig) {
+    int saved_errno = errno;
+    (void)sig;
+    ssize_t n = write(bssh_winch_pipe[1], "w", 1);
+    (void)n; // A full pipe already wakes the reader.
+    errno = saved_errno;
+}
+
+// Watches for window resizes. Returns a descriptor that becomes readable at once when one happens,
+// so a poll() on it cannot miss a resize that lands just before the call. Safe to call again.
+int32_t bssh_tty_install_winch(void) {
+    if (bssh_winch_pipe[0] >= 0) {
+        return bssh_winch_pipe[0];
+    }
+    int p[2];
+    if (pipe(p) != 0) {
+        return -errno;
+    }
+    for (int i = 0; i < 2; i++) {
+        (void)fcntl(p[i], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(p[i], F_SETFL, O_NONBLOCK);
+    }
+    bssh_winch_pipe[0] = p[0];
+    bssh_winch_pipe[1] = p[1];
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = bssh_tty_on_winch;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGWINCH, &sa, NULL) != 0) {
+        return -errno;
+    }
+    return bssh_winch_pipe[0];
+}
+
+// Whether the window was resized since the last call. The pipe is the only flag: a resize during
+// this call leaves a byte behind and is reported next time.
+int32_t bssh_tty_take_winch(void) {
+    char buf[64];
+    int seen = 0;
+    if (bssh_winch_pipe[0] < 0) {
+        return 0;
+    }
+    while (read(bssh_winch_pipe[0], buf, sizeof(buf)) > 0) {
+        seen = 1;
+    }
+    return seen;
 }
