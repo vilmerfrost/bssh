@@ -233,6 +233,10 @@ eval "$(./bssh completion zsh)"                                    # also suppor
 
 MCP exposes `bssh_offload` (same options and report as `bssh offload --json`), `bssh_exec`, `bssh_sync`, `bssh_run` (with `group`, `auto_pick`, `need_ram_mb`, `workspace_lane`, `async`), `bssh_pick_host`, `bssh_jobs`, `bssh_cancel`, `bssh_group_run`, `bssh_clip`, `bssh_sessions`, `bssh_hosts`, `bssh_doctor`, and `bssh_fleet` — with secret redaction and `BSSH_OFF=1` fail-open.
 
+## Local Usage Log
+
+Each finished call appends one JSON line to `~/.cache/bloodtools/telemetry.jsonl` through [btelemetry](https://github.com/vilmerfrost/btelemetry): the subcommand, the local repository folder name, duration, peak memory, stdout bytes and exit code. It never records arguments, host names, remote commands or output, and nothing leaves the machine. A `bssh HOST -- CMD` call is logged as `host-shorthand`. Long-running commands such as `daemon` and `mcp` add their line when they exit. Set `BLOODTOOLS_TELEMETRY=0` to turn it off, or `BLOODTOOLS_TELEMETRY_FILE=PATH` to move it.
+
 ## Verification
 
 ```sh

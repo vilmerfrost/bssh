@@ -2326,26 +2326,92 @@ priv fn report_denied(rule: str, msg: str, as_json: bool) -> u8 needs { std.sys.
     EXIT_POLICY_DENIED
 }
 
+priv shareable service StdoutBytes {
+    fn add(n: u64);
+    fn total() -> u64;
+}
+
+priv layer StdoutBytes.Live: StdoutBytes {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn add(n: u64) { let _ = count.fetch_add(n, .Relaxed) }
+    fn total() -> u64 { count.load(.Relaxed) }
+}
+
+/// Counts the bytes of each successful stdout write. Everything else passes through unchanged.
+priv layer CountedStdio: std.sys.Stdio needs { std.sys.Stdio, StdoutBytes } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        StdoutBytes.add(bytes.len())
+    }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out_no_sigpipe(bytes)?
+        StdoutBytes.add(bytes.len())
+    }
+    ..
+}
+
+/// The telemetry label for the subcommand: always a constant, never a host alias or other input.
+priv fn telemetry_cmd(args: [str]) -> str {
+    if args.is_empty() { return "" }
+    let first = args[0]
+    if first == "-h" || first == "--help" || first == "help" { return "help" }
+    if first == "-V" || first == "--version" || first == "version" { return "version" }
+    for known in ["exec", "run", "sudo", "ping", "offload", "jobs", "job-logs", "cancel", "cp", "pull", "sync",
+        "mirror", "clip", "port", "shell", "attach", "ls", "kill", "qr", "pair-phone", "passkeys", "up", "down",
+        "status", "doctor", "service", "hosts", "fleet", "pick-host", "update", "upgrade", "keygen", "known-hosts",
+        "daemon", "mux", "hub", "agent-connect", "completion", "mcp", "torture-check"] {
+        if first == known { return known.clone() }
+    }
+    "host-shorthand"
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PtyShim, btelemetry.TelemetrySys } {
         std.sys.Process.ignore_sigpipe()
-        let res: Result<u8, BsshError> = try {
-            let (flags, args) = split_trust_flags(std.os.args())?
-            provide { TrustFlagEnv(flags) } {
-                dispatch(args)?
+        let span = btelemetry.begin("bssh", "")
+        let (code, out_bytes) = provide { StdoutBytes.Live, CountedStdio } {
+            let res: Result<u8, BsshError> = try {
+                let (flags, args) = split_trust_flags(std.os.args())?
+                span.cmd = telemetry_cmd(args)
+                provide { TrustFlagEnv(flags) } {
+                    dispatch(args)?
+                }
             }
+            let status = match res {
+                .Ok(code) => code,
+                .Err(BsshError.Policy { rule, msg }) => report_denied(rule, msg, wants_json(std.os.args())),
+                .Err(BsshError.Config { msg }) => {
+                    std.sys.Stdio.eprintln("bssh: error: $msg\nTry bssh build -- uname -sm")
+                    2u8
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("bssh: error: ${error_text(e)}")
+                    1u8
+                }
+            }
+            (status, StdoutBytes.total())
         }
-        match res {
-            .Ok(code) => code,
-            .Err(BsshError.Policy { rule, msg }) => report_denied(rule, msg, wants_json(std.os.args())),
-            .Err(BsshError.Config { msg }) => {
-                std.sys.Stdio.eprintln("bssh: error: $msg\nTry bssh build -- uname -sm")
-                2u8
-            }
-            .Err(e) => {
-                std.sys.Stdio.eprintln("bssh: error: ${error_text(e)}")
-                1u8
-            }
+        btelemetry.finish_with_bytes(span, out_bytes, code)
+        code
+    }
+}
+
+test "telemetry_labels_are_constant_and_stdout_bytes_exact" {
+    assert telemetry_cmd([]) == "" && telemetry_cmd(["exec", "build", "--", "secret"]) == "exec"
+    assert telemetry_cmd(["-V"]) == "version" && telemetry_cmd(["private-host", "--", "ls"]) == "host-shorthand"
+    provide { std.sys.Stdio.Capture } {
+        provide { StdoutBytes.Live, CountedStdio } {
+            write_stdout("four")?
+            write_stdout("é\n")?
+            std.sys.Stdio.eprintln("not counted")
+            assert StdoutBytes.total() == 7
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "fouré\n"
+    }
+    provide { std.sys.Stdio.BrokenPipe } {
+        provide { StdoutBytes.Live, CountedStdio } {
+            assert (try write_stdout("lost")).is_err()
+            assert StdoutBytes.total() == 0
         }
     }
 }

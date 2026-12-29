@@ -34,6 +34,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - The web app is `web_ui.blood` (markup), `web_ui_style.blood`, `web_ui_term.blood` (terminal and local echo) and `web_ui_app.blood`. No external requests: torture check 31 enforces it.
 - `BSSH_VERSION` (`auth.blood`) and `version` in `package.blood` must match.
 - When running commands on non-login remote shells, normalize `PATH` (`sh -c 'export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; ...'`). Preserve `BSSH_OFF=1` scoping (`exec`, `up`, `run`, `ping`, `offload`, `cp`, `pull`, `upgrade`, `mirror`, `agent-connect` exit `78`; `status` and `doctor` still run).
+- Telemetry: `main` records one `btelemetry` event per finished call and counts stdout in `CountedStdio`, so write stdout only through `std.sys.Stdio`. Add a new subcommand to `telemetry_cmd` as a constant and never pass arguments or host names as labels; anything else is `host-shorthand`. `cli_telemetry_bssh` checks the release binary. Keep a warm `status` below 5 ms with recording on.
 - Stay 100% public-repo safe: never commit personal usernames, private hostnames, IP addresses, SSH private keys, tokens, or client names. Never touch `logo/` or `LICENSE`.
 
 Build with `blood build --release -o bssh` before the release test run. The `cli_contract_bssh` test exercises that binary when present. It checks `--help` and an unknown flag on every subcommand.
