@@ -89,6 +89,7 @@ pub struct StatusResult {
     pub addr: str,
     pub web_addr: str,
     pub web_url: str,
+    pub web_auth: str = "disabled",
     pub active_sessions: u64,
     pub config_dir: str,
 }
@@ -947,7 +948,10 @@ pub fn run_status_command() -> StatusResult needs { std.sys.Env, std.sys.Net, st
             .None => 0i32,
         },
     }
-    let addr = default_daemon_addr(paths)
+    let addr = match st_opt {
+        .Some(st) if !st.addr.is_empty() => st.addr.clone(),
+        _ => "127.0.0.1:${DEFAULT_DAEMON_PORT}",
+    }
     let web_addr = match st_opt {
         .Some(st) => st.web_addr.clone(),
         .None => "",
@@ -964,18 +968,16 @@ pub fn run_status_command() -> StatusResult needs { std.sys.Env, std.sys.Net, st
     let healthy = false
 
     if fs_exists_quiet(paths.key_path) {
-        let pr: Result<u64, BsshError> = try {
-            ping_direct_once(addr, paths.key_path, HostTrust.from_env(""))?
-        }
-        if pr is .Ok(us) {
-            healthy = true
-            rtt_us = us
-            let ls_res: Result<Vec<PtySessionInfo>, BsshError> = try {
-                run_pty_list_command(addr, paths.key_path)?
+        let probe = try { dial_from_env(addr, paths.key_path)? }
+        if move probe is .Ok(conn) {
+            if (try conn.ping_once()) is .Ok(us) {
+                healthy = true
+                rtt_us = us
+                if (try check_killswitch()).is_ok() {
+                    if (try conn.list_sessions()) is .Ok(sessions) { active_sessions = sessions.len() }
+                }
             }
-            if ls_res is .Ok(sessions) {
-                active_sessions = sessions.len()
-            }
+            ClientConn.close(move conn)
         }
     }
 
@@ -987,6 +989,7 @@ pub fn run_status_command() -> StatusResult needs { std.sys.Env, std.sys.Net, st
         rtt_us,
         addr,
         web_addr,
+        web_auth: mobile_auth(web_url),
         web_url,
         active_sessions,
         config_dir: paths.config_dir,
@@ -1777,4 +1780,14 @@ pub fn run_fleet_command(
     ssh_config_override: str,
 ) -> FleetReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
     run_fleet_for_config("", ssh_config_override)
+}
+
+// A web listener always resolves a token before bind, including on loopback.
+priv fn mobile_auth(url: str) -> str {
+    if url.is_empty() { "disabled" } else { "token/passkey required" }
+}
+
+test "mobile_auth_is_explicit" {
+    assert mobile_auth("") == "disabled"
+    assert mobile_auth("http://127.0.0.1/") == "token/passkey required"
 }

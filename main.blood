@@ -110,7 +110,21 @@ priv struct BypassJson {
 }
 
 priv fn usage_text() -> str {
-    "bssh ${BSSH_VERSION} — Blood speed-of-light remote exec, persistent PTY, mobile PWA bridge, delta sync & MCP\n\n"
+    r#"Use this instead of raw ssh/scp for fast multiplexed remote builds
+  bssh <host> -- CMD
+  bssh build -- uname -sm
+  bssh build --cwd /tmp -- pwd
+  bssh build --timeout 5m -- blood check
+
+Use a configured host alias in place of build.
+Run         exec run sudo ping offload jobs job-logs cancel
+Transfer    cp pull sync mirror clip port
+Sessions    shell attach ls kill qr pair-phone passkeys
+Manage      up down status doctor service hosts fleet pick-host update upgrade
+Configure   keygen known-hosts daemon mux hub agent-connect completion mcp torture-check
+
+Run bssh COMMAND --help for flags. Arguments after -- go to the remote command.
+"#
 }
 
 priv fn write_stdout(s: str) needs { std.sys.Stdio } fails { BsshError } {
@@ -123,60 +137,54 @@ priv fn write_stdout(s: str) needs { std.sys.Stdio } fails { BsshError } {
 
 priv fn write_help() needs { std.sys.Stdio } fails { BsshError } {
     write_stdout(usage_text())?
-    write_stdout("Everyday Zero-Flag Commands:\n")?
-    write_stdout("  bssh up [--port 7722] [--web-port 7780] [--web-host AUTO|IP] [--no-web] [--json]\n")?
-    write_stdout("  bssh down [--json]\n")?
-    write_stdout("  bssh status [--json]\n")?
-    write_stdout("  bssh shell [ADDR] [--session NAME] [--key PATH] [--shell PATH] [--cwd PATH] [--rows N] [--cols N] [--no-auto-reconnect]\n")?
-    write_stdout("  bssh attach [ADDR|SESSION] [--session NAME] [--key PATH] [--rows N] [--cols N] [--no-auto-reconnect]\n")?
-    write_stdout("  bssh ls [ADDR] [--key PATH] [--json]\n")?
-    write_stdout("  bssh kill [ADDR|SESSION] [--session NAME] [--key PATH] [--json]\n")?
-    write_stdout("  bssh qr [--url URL] [--web-addr IP:PORT] [--token PATH] [--json]\n")?
-    write_stdout("  bssh <host_alias> [--timeout DURATION] [--fallback-ssh] [-- CMD...]   (drop-in ssh shorthand with mux reuse)\n\n")?
-    write_stdout("Remote Execution, Sync, Fleet Mesh & Broker Operations:\n")?
-    write_stdout("  bssh exec [ADDR|@GROUP] [-n|--no-stdin] [--key PATH] [--cwd PATH] [--timeout DURATION] [--timeout-ms N] [--sudo] [--mux-sock PATH] [--ssh-config PATH] [--fallback-ssh] [--json] -- CMD [ARGS...]\n")?
-    write_stdout("  bssh run [ADDR|@GROUP] [-n|--no-stdin] [--group NAME --auto-pick] [--need-ram-mb N] [--workspace-lane LANE] [--async] [--key PATH] [--sync LOCAL:REMOTE] [--sync-delete] [--filter] [--cwd PATH] [--timeout DURATION] [--timeout-ms N] [--mux-sock PATH] [--ssh-config PATH] [--fallback-ssh] [--json] -- CMD [ARGS...]\n")?
-    write_stdout("  Note: exec and run on one host forward piped or redirected stdin (not with --async, --sudo or @GROUP); -n turns it off.\n")?
-    write_stdout("  bssh update @GROUP [--dry-run] [--key PATH] [--json]\n")?
-    write_stdout("  bssh pick-host [--group NAME] [--need-ram-mb N] [--key PATH] [--json]\n")?
-    write_stdout("  bssh jobs [ADDR] [--key PATH] [--json]\n")?
-    write_stdout("  bssh job-logs <JOB_ID> [ADDR] [--key PATH] [--json]\n")?
-    write_stdout("  bssh cancel <JOB_ID> [ADDR] [--key PATH] [--json]\n")?
-    write_stdout("  bssh sudo [ADDR] [--role root|worker] [--dry-run] [--stdin-env VAR] [--cwd PATH] [--timeout DURATION] [--timeout-ms N] [--key PATH] [--json] -- CMD [ARGS...]\n")?
-    write_stdout("  Note: --timeout accepts human durations (500ms, 5s, 2m, 1h, or bare seconds like 30; > 0). Enforced both remotely (process-group SIGTERM->SIGKILL) and client-side (hard socket deadline), exiting 124 on timeout.\n")?
-    write_stdout("  bssh hub [--host 127.0.0.1] [--port 7722] [--web-port 7780] [--web-host 127.0.0.1] [--no-relays] [--host-name NAME] [--max-jobs N] [--allow-sudo] [--allow-public] [--config-dir DIR]\n")?
-    write_stdout("  bssh agent-connect --relay HUB:PORT --name NAME [--key PATH] [--max-jobs N] [--allow-sudo] [--config-dir DIR] [--json]   (dial out to a hub from behind NAT)\n")?
-    write_stdout("  bssh pair-phone --public-url https://NAME | --host-ip PUBLIC_IPV4 [--json]   (reverse-proxy block + one-time QR)\n")?
-    write_stdout("  bssh passkeys list | remove ID [--json]\n")?
-    write_stdout("  bssh port <ADDR> --local 127.0.0.1:LPORT --remote 127.0.0.1:RPORT [--key PATH] [--allow-public]\n")?
-    write_stdout("  bssh clip get|set [ADDR] [--text STR] [--key PATH] [--json]\n")?
-    write_stdout("  bssh ping [ADDR] [--key PATH] [--count N] [--mux-sock PATH] [--json]\n")?
-    write_stdout("  bssh sync LOCAL_DIR HOST:REMOTE_DIR [--workspace-lane LANE] [--key PATH] [--delete] [--dry-run] [--json]\n")?
-    write_stdout("  bssh mirror LOCAL_DIR HOST:REMOTE_DIR [--interval-ms 250] [--once] [--key PATH] [--json]   (keep sending changes while you edit)\n")?
-    write_stdout("  bssh offload HOST | --group NAME --auto-pick [--os linux|macos] [--arch x86_64|arm64] [--dir DIR] [--lane NAME] [--pull REMOTE_REL[:LOCAL]]... [--back REL[,REL]]... [--timeout DURATION] [--raw] [--need-ram-mb N] [--key PATH] [--json] (--cmd 'SCRIPT' | -- CMD [ARGS...])\n")?
-    write_stdout("  bssh cp SRC DST [--key PATH] [--json]   (one side is HOST:PATH; SHA-256 verified, keeps the exec bit, refuses secrets)\n")?
-    write_stdout("  bssh pull HOST:REMOTE_PATH [LOCAL_PATH] [--key PATH] [--json]\n")?
-    write_stdout("  bssh upgrade HOST|@GROUP --bin PATH [--dry-run] [--force] [--restart-busy] [--key PATH] [--json]\n")?
-    write_stdout("  bssh known-hosts list | remove HOST [--json]\n")?
-    write_stdout("  bssh hosts [--ssh-config PATH] [--alias NAME] [--json]\n")?
-    write_stdout("  bssh fleet [--ssh-config PATH] [--json]\n")?
-    write_stdout("  bssh doctor [--json]\n")?
-    write_stdout("  bssh completion zsh|bash|fish\n")?
-    write_stdout("  bssh service install|uninstall|status [--os macos|linux] [--dry-run] [--out PATH] [--port N] [--web-port N] [--json]\n")?
-    write_stdout("  bssh mcp [--ssh-config PATH] [--mux-dir PATH]\n")?
-    write_stdout("  bssh keygen --out PATH [--comment TEXT] [--json]\n")?
-    write_stdout("  bssh daemon --listen 127.0.0.1:PORT --authorized-keys PATH [--web-listen IP:PORT] [--web-token PATH | --web-token-env VAR] [--host-name NAME] [--max-jobs N] [--allow-sudo] [--accept-relays] [--config-dir DIR] [--pid-file PATH] [--state-file PATH] [--idle-timeout-s N] [--allow-public]\n")?
-    write_stdout("  bssh mux --addr ADDR --key PATH --sock PATH [--idle-timeout-s N]\n")?
-    write_stdout("  bssh torture-check [--all] [--json]\n\n")?
-    write_stdout("Connection flags for every command (before any --):\n")?
-    write_stdout("  --strict-host-key       refuse hosts without a pinned key (BSSH_STRICT_HOST_KEY=1); default: pin on first use\n")?
-    write_stdout("  --accept-new-host-key   replace the pinned key of this host once (BSSH_ACCEPT_NEW_HOST_KEY=1)\n")?
-    write_stdout("  --via-ssh USER@HOST     reach one host's daemon through an ssh tunnel (BSSH_VIA_SSH; per host: tunnel_ssh in fleet.toml)\n")?
-    write_stdout("  --policy FILE           refuse hosts, directories, commands and timeouts the TOML file does not allow, exit 77 (BSSH_POLICY; both must allow)\n")?
+}
+
+priv fn command_help(sub: str) -> str {
+    if sub == "up" { return "bssh up [--port 7722] [--web-port 7780] [--web-host AUTO|IP] [--no-web] [--json]\n" }
+    if sub == "down" { return "bssh down [--json]\n" }
+    if sub == "status" { return "bssh status [--json]\nThe mobile URL requires a token or passkey. JSON reports web_auth.\n" }
+    if sub == "shell" { return "bssh shell [ADDR] [--session NAME] [--key PATH] [--shell PATH] [--cwd PATH] [--rows N] [--cols N] [--no-auto-reconnect]\n" }
+    if sub == "attach" { return "bssh attach [ADDR|SESSION] [--session NAME] [--key PATH] [--rows N] [--cols N] [--no-auto-reconnect]\n" }
+    if sub == "ls" { return "bssh ls [ADDR] [--key PATH] [--json]\n" }
+    if sub == "kill" { return "bssh kill [ADDR|SESSION] [--session NAME] [--key PATH] [--json]\n" }
+    if sub == "qr" { return "bssh qr [--url URL] [--web-addr IP:PORT] [--token PATH] [--json]\n" }
+    if sub == "exec" { return "bssh exec [ADDR|@GROUP] [-n|--no-stdin] [--key PATH] [--cwd PATH] [--timeout DURATION] [--timeout-ms N] [--sudo] [--mux-sock PATH] [--ssh-config PATH] [--fallback-ssh] [--json] -- CMD [ARGS...]\n" }
+    if sub == "run" { return "bssh run [ADDR|@GROUP] [-n|--no-stdin] [--group NAME --auto-pick] [--need-ram-mb N] [--workspace-lane LANE] [--async] [--key PATH] [--sync LOCAL:REMOTE] [--sync-delete] [--filter] [--cwd PATH] [--timeout DURATION] [--timeout-ms N] [--mux-sock PATH] [--ssh-config PATH] [--fallback-ssh] [--json] -- CMD [ARGS...]\n" }
+    if sub == "update" { return "bssh update @GROUP [--dry-run] [--key PATH] [--json]\n" }
+    if sub == "pick-host" { return "bssh pick-host [--group NAME] [--need-ram-mb N] [--key PATH] [--json]\n" }
+    if sub == "jobs" { return "bssh jobs [ADDR] [--key PATH] [--json]\n" }
+    if sub == "job-logs" { return "bssh job-logs <JOB_ID> [ADDR] [--key PATH] [--json]\n" }
+    if sub == "cancel" { return "bssh cancel <JOB_ID> [ADDR] [--key PATH] [--json]\n" }
+    if sub == "sudo" { return "bssh sudo [ADDR] [--role root|worker] [--dry-run] [--stdin-env VAR] [--cwd PATH] [--timeout DURATION] [--timeout-ms N] [--key PATH] [--json] -- CMD [ARGS...]\n" }
+    if sub == "hub" { return "bssh hub [--host 127.0.0.1] [--port 7722] [--web-port 7780] [--web-host 127.0.0.1] [--no-relays] [--host-name NAME] [--max-jobs N] [--allow-sudo] [--allow-public] [--config-dir DIR]\n" }
+    if sub == "agent-connect" { return "bssh agent-connect --relay HUB:PORT --name NAME [--key PATH] [--max-jobs N] [--allow-sudo] [--config-dir DIR] [--json]   (dial out to a hub from behind NAT)\n" }
+    if sub == "pair-phone" { return "bssh pair-phone --public-url https://NAME | --host-ip PUBLIC_IPV4 [--json]   (reverse-proxy block + one-time QR)\n" }
+    if sub == "passkeys" { return "bssh passkeys list | remove ID [--json]\n" }
+    if sub == "port" { return "bssh port <ADDR> --local 127.0.0.1:LPORT --remote 127.0.0.1:RPORT [--key PATH] [--allow-public]\n" }
+    if sub == "clip" { return "bssh clip get|set [ADDR] [--text STR] [--key PATH] [--json]\n" }
+    if sub == "ping" { return "bssh ping [ADDR] [--key PATH] [--count N] [--mux-sock PATH] [--json]\n" }
+    if sub == "sync" { return "bssh sync LOCAL_DIR HOST:REMOTE_DIR [--workspace-lane LANE] [--key PATH] [--delete] [--dry-run] [--json]\n" }
+    if sub == "mirror" { return "bssh mirror LOCAL_DIR HOST:REMOTE_DIR [--interval-ms 250] [--once] [--key PATH] [--json]   (keep sending changes while you edit)\n" }
+    if sub == "offload" { return "bssh offload HOST | --group NAME --auto-pick [--os linux|macos] [--arch x86_64|arm64] [--dir DIR] [--lane NAME] [--pull REMOTE_REL[:LOCAL]]... [--back REL[,REL]]... [--timeout DURATION] [--raw] [--need-ram-mb N] [--key PATH] [--json] (--cmd 'SCRIPT' | -- CMD [ARGS...])\n" }
+    if sub == "cp" { return "bssh cp SRC DST [--key PATH] [--json]   (one side is HOST:PATH; SHA-256 verified, keeps the exec bit, refuses secrets)\n" }
+    if sub == "pull" { return "bssh pull HOST:REMOTE_PATH [LOCAL_PATH] [--key PATH] [--json]\n" }
+    if sub == "upgrade" { return "bssh upgrade HOST|@GROUP --bin PATH [--dry-run] [--force] [--restart-busy] [--key PATH] [--json]\n" }
+    if sub == "known-hosts" { return "bssh known-hosts list | remove HOST [--json]\n" }
+    if sub == "hosts" { return "bssh hosts [--ssh-config PATH] [--alias NAME] [--json]\n" }
+    if sub == "fleet" { return "bssh fleet [--ssh-config PATH] [--json]\n" }
+    if sub == "doctor" { return "bssh doctor [--json]\n" }
+    if sub == "completion" { return "bssh completion zsh|bash|fish\n" }
+    if sub == "service" { return "bssh service install|uninstall|status [--os macos|linux] [--dry-run] [--out PATH] [--port N] [--web-port N] [--json]\n" }
+    if sub == "mcp" { return "bssh mcp [--ssh-config PATH] [--mux-dir PATH]\n" }
+    if sub == "keygen" { return "bssh keygen --out PATH [--comment TEXT] [--json]\n" }
+    if sub == "daemon" { return "bssh daemon --listen 127.0.0.1:PORT --authorized-keys PATH [--web-listen IP:PORT] [--web-token PATH | --web-token-env VAR] [--host-name NAME] [--max-jobs N] [--allow-sudo] [--accept-relays] [--config-dir DIR] [--pid-file PATH] [--state-file PATH] [--idle-timeout-s N] [--allow-public]\n" }
+    if sub == "mux" { return "bssh mux --addr ADDR --key PATH --sock PATH [--idle-timeout-s N]\n" }
+    if sub == "torture-check" { return "bssh torture-check [--all] [--json]\n" }
+    usage_text()
 }
 
 priv fn need_val(args: [str], mut i: u64, flag: str) -> str fails { BsshError } {
-    if i + 1 >= args.len() {
+    if i + 1 >= args.len() || args[i+1].starts_with("--") || args[i+1].is_empty() {
         fail BsshError.Config { msg: "missing value for $flag" }
     }
     i = i + 1
@@ -334,7 +342,7 @@ priv fn cmd_status(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.
         write_stdout("bssh daemon: RUNNING (pid=${st.pid}, rss=${st.rss_kb}KB, rtt=${st.rtt_us}us, sessions=${st.active_sessions})\n")?
         write_stdout("  daemon: ${st.addr}\n")?
         if !st.web_url.is_empty() {
-            write_stdout("  mobile: ${st.web_url}\n")?
+            write_stdout("  mobile: ${st.web_url}  auth: ${st.web_auth}\n")?
         }
     } else {
         write_stdout("bssh daemon: STOPPED (expected ${st.addr}; run `bssh up`)\n")?
@@ -378,6 +386,7 @@ priv fn cmd_completion(args: [str]) -> u8 needs { std.sys.Stdio } fails { BsshEr
     if args.len() < 2 {
         fail BsshError.Config { msg: "completion requires a shell: zsh, bash, or fish" }
     }
+    if args.len() > 2 { fail BsshError.Config { msg: "unexpected completion argument: ${args[2]}" } }
     let script = generate_completion_script(args[1])?
     write_stdout(script)?
     0u8
@@ -2024,6 +2033,7 @@ priv fn cmd_host_shorthand(
         i = i + 1
     }
 
+    if in_cmd && argv.is_empty() { fail BsshError.Config { msg: "missing command after --" } }
     let fence = Fence.from_env()?
     fence.check_host(resolved.input, resolved.alias, resolved.addr)?
     if argv.is_empty() {
@@ -2169,10 +2179,25 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
         return 0u8
     }
     let sub = args[0]
+    for a in args {
+        if a == "--" { break }
+        if a == "--help" || a == "-h" {
+            let page = command_help(sub)
+            write_stdout(page)?
+            if page != usage_text() {
+                if sub == "exec" || sub == "run" || sub == "sudo" || sub == "offload" {
+                    write_stdout("Timeout examples include 500ms, 5s, 2m and 1h. Timeout exits 124.\n")?
+                }
+                write_stdout("Connection options before --\n  --strict-host-key       Refuse unpinned hosts\n  --accept-new-host-key   Replace a pinned host key once\n  --via-ssh USER@HOST     Tunnel to the daemon\n  --policy FILE           Enforce command and host rules. Denials exit 77.\n")?
+            }
+            return 0u8
+        }
+    }
     if sub == "--help" || sub == "-h" || sub == "help" {
         write_help()?
         0u8
     } else if sub == "version" || sub == "--version" || sub == "-V" {
+        if args.len() > 1 { fail BsshError.Config { msg: "unexpected version argument: ${args[1]}" } }
         write_stdout("bssh ${BSSH_VERSION}\n")?
         0u8
     } else if sub == "up" {
@@ -2314,7 +2339,7 @@ pub fn main() -> u8 {
             .Ok(code) => code,
             .Err(BsshError.Policy { rule, msg }) => report_denied(rule, msg, wants_json(std.os.args())),
             .Err(BsshError.Config { msg }) => {
-                std.sys.Stdio.eprintln("bssh: error: $msg")
+                std.sys.Stdio.eprintln("bssh: error: $msg\nTry bssh build -- uname -sm")
                 2u8
             }
             .Err(e) => {

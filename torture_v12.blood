@@ -212,7 +212,7 @@ priv fn v12_fence(h: V12Hub) -> str needs { std.sys.Net, std.sys.Poll, std.sys.R
         let mark = std.path.join(h.ctx.root, "v12_mark")
         let cases: Vec<Vec<str>> = [
             // An address nobody listens on: 77 instead of a dial error proves nothing was dialed.
-            ["exec", "10.255.255.1:1", "--cwd", h.ctx.root.clone(), "--timeout", "5s", "--", "touch", mark.clone()],
+            ["exec", "198.51.100.1:1", "--cwd", h.ctx.root.clone(), "--timeout", "5s", "--", "touch", mark.clone()],
             ["exec", h.addr.clone(), "--cwd", "/", "--timeout", "5s", "--", "touch", mark.clone()],
             ["exec", h.addr.clone(), "--cwd", h.ctx.root.clone(), "--timeout", "5s", "--", "sh", "-c", "echo a; mkdir ${mark}"],
             ["exec", h.addr.clone(), "--cwd", h.ctx.root.clone(), "--timeout", "90s", "--", "touch", mark.clone()],
@@ -600,7 +600,7 @@ priv fn v12_mux_bypass(h: V12Hub, bin: str, policy: str) needs { std.sys.Process
     let port = h.addr.split(":")
     let sock = "/tmp/bssh_mux_p_${port[port.len() - 1]}.sock"
     let key = std.path.join(h.cfg, "id_ed25519")
-    let far = "10.255.255.1:1"
+    let far = "198.51.100.1:1"
     let start = "\"$$1\" mux --addr \"$$2\" --key \"$$3\" --sock \"$$4\" --idle-timeout-s 3 >/dev/null 2>&1 & n=0; while [ ! -S \"$$4\" ] && [ $$n -lt 100 ]; do sleep 0.05; n=$$((n + 1)); done"
     let _ = run_bssh_bin("/bin/sh", h.cfg, ["-c", start, "sh", bin.clone(), h.addr.clone(), key.clone(), sock.clone()])?
     let (warm, wout, werr) = run_bssh_bin(bin, h.cfg, ["exec", h.addr.clone(), "-n", "--mux-sock", sock.clone(), "--", "echo", "via-mux"])?
@@ -634,7 +634,7 @@ priv fn v12_ssh_config_bypass(h: V12Hub, bin: str, policy: str) needs { std.sys.
     let conf = std.path.join(h.cfg, "ssh_config")
     write_test_file(
         conf,
-        "Host web-far\n  HostName 10.255.255.1\nHost web-denied\n  HostName 10.255.255.2\nHost web-chain\n  HostName web-far\nHost web-proxy\n  HostName 127.0.0.1\n  ProxyJump 10.255.255.1\nHost web-good\n  HostName 127.0.0.1\n  Port 1\n",
+        "Host web-far\n  HostName 198.51.100.1\nHost web-denied\n  HostName 198.51.100.2\nHost web-chain\n  HostName web-far\nHost web-proxy\n  HostName 127.0.0.1\n  ProxyJump 198.51.100.1\nHost web-good\n  HostName 127.0.0.1\n  Port 1\n",
         0o600u32,
     )?
     for name in ["web-far", "web-denied", "web-chain", "web-proxy"] {
@@ -655,7 +655,7 @@ priv fn v12_bypasses(h: V12Hub) -> str needs { std.sys.Process, std.sys.Fs } fai
         return "covered by the policy unit tests, no built binary"
     }
     let hosts = std.path.join(h.cfg, "hosts_policy.toml")
-    write_test_file(hosts, "allowed_hosts = [\"127.0.0.1\", \"web-*\"]\ndenied_hosts = [\"10.255.255.2\"]\n", 0o600u32)?
+    write_test_file(hosts, "allowed_hosts = [\"127.0.0.1\", \"web-*\"]\ndenied_hosts = [\"198.51.100.2\"]\n", 0o600u32)?
     v12_mux_bypass(h, bin, hosts)?
     v12_ssh_config_bypass(h, bin, hosts)?
 

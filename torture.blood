@@ -770,12 +770,12 @@ priv fn check_8_ssh_config_alias_and_fallback(work_root: str) -> str needs { std
     cbuf.push_str("  IdentityFile ~/keys/prod_ed25519\n")
     cbuf.push_str("  ControlPersist 600\n\n")
     cbuf.push_str("Host app-staging\n")
-    cbuf.push_str("  HostName 10.20.30.40\n")
+    cbuf.push_str("  HostName 192.0.2.40\n")
     cbuf.push_str("  User staging\n")
     cbuf.push_str("  Port=2202\n")
     cbuf.push_str("  ProxyJump bastion.example\n\n")
     cbuf.push_str("Host prod-db\n")
-    cbuf.push_str("  HostName 10.20.30.99\n")
+    cbuf.push_str("  HostName 192.0.2.99\n")
     cbuf.push_str("  User dba\n")
     cbuf.push_str("  Port 5432\n\n")
     cbuf.push_str("Host *\n")
@@ -790,12 +790,12 @@ priv fn check_8_ssh_config_alias_and_fallback(work_root: str) -> str needs { std
     }
 
     let db = resolve_ssh_host_with_home(cfg, "prod-db", "/fixture/home")
-    if !db.matched || db.hostname != "10.20.30.99" || db.user != "dba" || db.port != 5432u16 {
+    if !db.matched || db.hostname != "192.0.2.99" || db.user != "dba" || db.port != 5432u16 {
         fail BsshError.Config { msg: "prod-db negated exclusion mismatch: host=${db.hostname} user=${db.user} port=${db.port}" }
     }
 
     let stg = resolve_ssh_host_with_home(cfg, "app-staging", "/fixture/home")
-    if !stg.matched || stg.hostname != "10.20.30.40" || stg.user != "staging" || stg.port != 2202u16 || stg.proxy_jump != "bastion.example" {
+    if !stg.matched || stg.hostname != "192.0.2.40" || stg.user != "staging" || stg.port != 2202u16 || stg.proxy_jump != "bastion.example" {
         fail BsshError.Config { msg: "app-staging resolution mismatch" }
     }
 
@@ -817,7 +817,7 @@ priv fn check_8_ssh_config_alias_and_fallback(work_root: str) -> str needs { std
         ["echo", "hello world"],
     )
     let joined = std.text.join(fb_args, " ")
-    if !joined.contains("ControlMaster=auto") || !joined.contains("ControlPersist=300") || !joined.contains("-p 2202") || !joined.contains("staging@10.20.30.40") {
+    if !joined.contains("ControlMaster=auto") || !joined.contains("ControlPersist=300") || !joined.contains("-p 2202") || !joined.contains("staging@192.0.2.40") {
         fail BsshError.Config { msg: "ControlMaster fallback argv invalid: $joined" }
     }
 

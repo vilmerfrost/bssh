@@ -81,10 +81,10 @@ priv fn refused_script(p: Policy, script: str) -> bool {
 
 test "policy: every key parses and mistakes are refused with a line number" {
     let p = parse_policy_toml(
-        "# agent\n[policy]\nallowed_hosts = [\n  \"build-*\", # one\n  \"10.0.0.5\",\n]\ndenied_hosts = ['prod']\nallowed_cwd_prefixes = [\"/srv/work\"]\nmax_timeout_ms = 60_000\nallow_back_pull = false\n",
+        "# agent\n[policy]\nallowed_hosts = [\n  \"build-*\", # one\n  \"192.0.2.5\",\n]\ndenied_hosts = ['prod']\nallowed_cwd_prefixes = [\"/srv/work\"]\nmax_timeout_ms = 60_000\nallow_back_pull = false\n",
         "t.toml",
     )?
-    assert p.allowed_hosts is .Some(h) && h.len() == 2 && h[1] == "10.0.0.5"
+    assert p.allowed_hosts is .Some(h) && h.len() == 2 && h[1] == "192.0.2.5"
     assert p.denied_hosts.len() == 1 && p.denied_hosts[0] == "prod"
     assert p.max_timeout_ms == 60_000 && !p.allow_back_pull
     let bad: Vec<str> = [
@@ -101,13 +101,13 @@ test "policy: every key parses and mistakes are refused with a line number" {
 }
 
 test "policy: hosts match by typed name, alias and address" {
-    let p = parse_policy_toml("allowed_hosts = [\"build-*\", \"10.0.0.5\"]\ndenied_hosts = [\"build-prod\"]", "t")?
+    let p = parse_policy_toml("allowed_hosts = [\"build-*\", \"192.0.2.5\"]\ndenied_hosts = [\"build-prod\"]", "t")?
     assert (try { p.check_host(["build-1"], [])? }) is .Ok(_)
-    assert (try { p.check_host(["10.0.0.5:7722"], [])? }) is .Ok(_)
-    assert (try { p.check_host(["other", "10.0.0.6:7722"], [])? }) is .Err(BsshError.Policy { .. })
+    assert (try { p.check_host(["192.0.2.5:7722"], [])? }) is .Ok(_)
+    assert (try { p.check_host(["other", "192.0.2.6:7722"], [])? }) is .Err(BsshError.Policy { .. })
     assert (try { p.check_host(["build-prod"], [])? }) is .Err(BsshError.Policy { .. })
     // A denied host stays denied when it is reached by its address.
-    assert (try { p.check_host(["10.0.0.5"], ["build-prod"])? }) is .Err(BsshError.Policy { .. })
+    assert (try { p.check_host(["192.0.2.5"], ["build-prod"])? }) is .Err(BsshError.Policy { .. })
     let none = parse_policy_toml("allowed_hosts = []", "t")?
     assert (try { none.check_host(["build-1"], [])? }) is .Err(BsshError.Policy { .. })
 }
@@ -167,7 +167,7 @@ test "policy: a mux socket and a raw mux address are refused" {
     assert (try { one.refuse_mux_sock("/tmp/s.sock")? }) is .Err(BsshError.Policy { .. })
     provide { std.sys.Host } {
         one.check_mux("127.0.0.1:7722")?
-        for addr in ["10.0.0.9:7722", "ssh+me@far/127.0.0.1:7722"] {
+        for addr in ["192.0.2.9:7722", "ssh+me@far/127.0.0.1:7722"] {
             assert (try { one.check_mux(addr)? }) is .Err(BsshError.Policy { .. })
         }
         let deny_only = Fence { policies: [parse_policy_toml("denied_hosts = [\"prod\"]", "t")?] }
@@ -183,14 +183,14 @@ priv fn refused_route(p: Policy, text: str, own_config: bool) -> bool {
 }
 
 test "policy: the address behind an ssh name is checked too" {
-    let p = parse_policy_toml("allowed_hosts = [\"web-*\", \"10.0.0.5\", \"fd00::5\"]\ndenied_hosts = [\"10.0.0.9\"]", "t")?
-    assert !refused_route(p, "user me\nhostname 10.0.0.5\nport 2222\n", false) && !refused_route(p, "hostname fd00::5\nport 22\n", false)
-    assert refused_route(p, "hostname 10.0.0.6\nport 22\n", false) && refused_route(p, "hostname 10.0.0.9\nport 22\n", false)
-    assert refused_route(p, "hostname 10.0.0.5\nproxycommand nc 10.0.0.6 22\n", false) && refused_route(p, "hostname 10.0.0.5\nproxyjump far\n", false)
+    let p = parse_policy_toml("allowed_hosts = [\"web-*\", \"192.0.2.5\", \"fd00::5\"]\ndenied_hosts = [\"192.0.2.9\"]", "t")?
+    assert !refused_route(p, "user me\nhostname 192.0.2.5\nport 2222\n", false) && !refused_route(p, "hostname fd00::5\nport 22\n", false)
+    assert refused_route(p, "hostname 192.0.2.6\nport 22\n", false) && refused_route(p, "hostname 192.0.2.9\nport 22\n", false)
+    assert refused_route(p, "hostname 192.0.2.5\nproxycommand nc 192.0.2.6 22\n", false) && refused_route(p, "hostname 192.0.2.5\nproxyjump far\n", false)
     // The user's own ssh config: the listed name is enough, but a denied address stays denied.
-    assert !refused_route(p, "hostname 10.0.0.6\nproxyjump hop\n", true) && refused_route(p, "hostname 10.0.0.9\n", true)
+    assert !refused_route(p, "hostname 192.0.2.6\nproxyjump hop\n", true) && refused_route(p, "hostname 192.0.2.9\n", true)
     let other = parse_policy_toml("max_timeout_ms = 5", "t")?
-    assert !refused_route(other, "hostname 10.0.0.6\nproxyjump hop\n", false)
+    assert !refused_route(other, "hostname 192.0.2.6\nproxyjump hop\n", false)
 }
 
 test "back: names are split, cleaned and contained" {

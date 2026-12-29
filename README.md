@@ -3,6 +3,12 @@
   <img src="logo/wordmark-light.svg" alt="bssh" height="56">
 </picture>
 
+## Version 1.5.0
+
+Run `bssh build -- uname -sm` with a configured host alias in place of `build`. Use `bssh exec --help` for connection options. `bssh status` reuses one authenticated connection for ping and session count. The mobile URL requires a token or passkey. JSON `web_auth` reports `disabled` when there is no listener.
+
+Use `bssh COMMAND --help` for usage. Invalid flags, repeated single-value options and missing inputs exit 2 with an example.
+
 `bssh` is a speed-of-light remote execution, cross-machine offload, content-addressed delta sync, verified file copy, persistent PTY terminal, federated multi-host mobile PWA hub, agent job broker, encrypted port forwarder, and MCP server written in [Blood](https://blood-lang.org). It reuses standard OpenSSH Ed25519 keys, encrypts every frame with ephemeral X25519 + ChaCha20-Poly1305, runs in **~4.7 MB** idle RAM, and falls back cleanly to stock `ssh` behind `BSSH_OFF=1`.
 
 > **Security note:** `bssh` binds to `127.0.0.1` (or your explicit Tailscale/WireGuard IP) by default and refuses `0.0.0.0`/`[::]` without `--allow-public`. Each daemon proves its own Ed25519 host key, and clients pin that key on first use and refuse a changed one. Daemons older than 1.1 have no host key and stay unverified until you [upgrade](#upgrade-the-fleet) them. Run `bssh` on localhost or a private VPN, and keep `ssh` installed.
@@ -25,7 +31,7 @@ These come from medians of 11 runs of `true` with `bssh` 0.1.0 and OpenSSH 10.5 
 ## Build
 
 ```sh
-blood build --release -o bssh    # built with Blood 0.0.25; one 3.8 MB binary
+blood build --release -o bssh    # built with Blood 0.0.26; one 3.8 MB binary
 ```
 
 ## Quick Start (Zero-Flag Daily Driver)

@@ -1309,21 +1309,24 @@ pub fn run_pty_list_command(
 ) -> Vec<PtySessionInfo> needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
     check_killswitch()?
     let conn = dial_from_env(addr_str, key_path)?
-    let res: Result<Vec<PtySessionInfo>, BsshError> = try {
-        let sid = conn.next_stream
-        conn.next_stream = conn.next_stream + 1u32
-        write_encrypted_frame(conn.fd, mut conn.tx, FT_PTY_LIST_REQ, 0u16, sid, "")?
-        let rf = read_encrypted_frame(conn.fd, mut conn.rbuf, mut conn.rx)?
-        if rf.frame_type != FT_PTY_LIST_RESP {
-            fail BsshError.Proto { msg: "unexpected pty list response frame ${rf.frame_type}" }
-        }
-        decode_pty_list_resp(rf.payload)?.sessions
-    }
+    let res: Result<Vec<PtySessionInfo>, BsshError> = try { conn.list_sessions()? }
     ClientConn.close(move conn)
     match res {
         .Ok(v) => v,
         .Err(e) => fail e,
     }
+}
+
+// A status probe can reuse the authenticated stream after its ping.
+pub fn ClientConn.list_sessions(mut conn: ClientConn) -> Vec<PtySessionInfo> needs { std.sys.Net } fails { BsshError } {
+    let sid = conn.next_stream
+    conn.next_stream = conn.next_stream + 1u32
+    write_encrypted_frame(conn.fd, mut conn.tx, FT_PTY_LIST_REQ, 0u16, sid, "")?
+    let rf = read_encrypted_frame(conn.fd, mut conn.rbuf, mut conn.rx)?
+    if rf.frame_type != FT_PTY_LIST_RESP || rf.stream_id != sid {
+        fail BsshError.Proto { msg: "unexpected pty list response frame ${rf.frame_type}" }
+    }
+    decode_pty_list_resp(rf.payload)?.sessions
 }
 
 pub fn run_pty_kill_command(

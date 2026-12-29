@@ -15,6 +15,7 @@ pub struct TrustFlags {
 /// Everything after `--` belongs to the remote command and stays untouched.
 pub fn split_trust_flags(args: [str]) -> (TrustFlags, Vec<str>) fails { BsshError } {
     let flags = TrustFlags {}
+    let seen = Set.new<str>()
     let rest: Vec<str> = Vec.with_capacity(args.len())
     let i: u64 = 0
     while i < args.len() {
@@ -25,6 +26,11 @@ pub fn split_trust_flags(args: [str]) -> (TrustFlags, Vec<str>) fails { BsshErro
                 i = i + 1
             }
             break
+        }
+        if a.starts_with("--") && a != "--pull" && a != "--back" {
+            let key = a.split("=")[0]
+            if !seen.insert(key.clone()) { fail BsshError.Config { msg: "repeated option $key" } }
+            if a == "${key}=" { fail BsshError.Config { msg: "missing value for $key" } }
         }
         if a == "--strict-host-key" {
             flags.strict = true

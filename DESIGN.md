@@ -1,6 +1,6 @@
 # bssh — Architecture & Design
 
-**Goal:** Build a native Blood (`0.0.25`) remote execution, content-addressed delta sync, and persistent terminal session plane that hits the physical speed of light (`1× RTT + <1 ms`) across multi-machine fleets (macOS, Linux desktops, VPSs, and mobile PWA access) with `<5 MB` idle RAM, reusing existing SSH keys (`~/.ssh/id_ed25519` / `authorized_keys`) and falling back cleanly to stock `ssh` behind `BSSH_OFF=1`.
+**Goal:** Build a native Blood (`0.0.26`) remote execution, content-addressed delta sync, and persistent terminal session plane that hits the physical speed of light (`1× RTT + <1 ms`) across multi-machine fleets (macOS, Linux desktops, VPSs, and mobile PWA access) with `<5 MB` idle RAM, reusing existing SSH keys (`~/.ssh/id_ed25519` / `authorized_keys`) and falling back cleanly to stock `ssh` behind `BSSH_OFF=1`.
 
 ---
 

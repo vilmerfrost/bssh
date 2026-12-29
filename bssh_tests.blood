@@ -469,14 +469,14 @@ test "pty_wire_codecs_roundtrip" {
 test "ssh_config_parser_and_controlmaster_args" {
     let text = "Host web-* !web-canary\n  User ops\n  Port 2200\n  IdentityFile ~/id_ops\nHost web-canary\n  HostName 192.0.2.10\n  User canary\nHost *\n  ControlMaster auto\n  ControlPersist 120\n"
     let cfg = parse_ssh_config(text)
-    let w1 = resolve_ssh_host_with_home(cfg, "web-01", "/home/alice")
+    let w1 = resolve_ssh_host_with_home(cfg, "web-01", "/fixture/profile")
     assert w1.user == "ops"
     assert w1.port == 2200u16
-    assert w1.identity_file == "/home/alice/id_ops"
+    assert w1.identity_file == "/fixture/profile/id_ops"
     assert w1.control_master == "auto"
     assert w1.control_persist == "120"
 
-    let canary = resolve_ssh_host_with_home(cfg, "web-canary", "/home/alice")
+    let canary = resolve_ssh_host_with_home(cfg, "web-canary", "/fixture/profile")
     assert canary.hostname == "192.0.2.10"
     assert canary.user == "canary"
     assert canary.port == 22u16
@@ -693,11 +693,11 @@ test "qr_code_iso_format_bits_versions_and_utf8_render" {
 
 test "hosts_toml_parser_completions_and_signed_pair_tokens" {
     let toml = "# fleet config\n[hosts.dev]\naddr = \"100.64.0.10:7722\"\nkey = \"~/keys/dev_ed25519\"\n\n[legacy]\nhostname = \"192.0.2.50\"\nuser = \"ops\"\nport = 2200\nfallback_ssh = true\n"
-    let parsed = parse_hosts_toml(toml, "/home/demo")
+    let parsed = parse_hosts_toml(toml, "/fixture/demo")
     assert parsed.len() == 2
     assert parsed[0].alias == "dev"
     assert parsed[0].addr == "100.64.0.10:7722"
-    assert parsed[0].key == "/home/demo/keys/dev_ed25519"
+    assert parsed[0].key == "/fixture/demo/keys/dev_ed25519"
     assert !parsed[0].fallback_ssh
     assert parsed[1].alias == "legacy"
     assert parsed[1].hostname == "192.0.2.50"
@@ -721,10 +721,10 @@ test "hosts_toml_parser_completions_and_signed_pair_tokens" {
 
 test "fleet_toml_groups_sysinfo_codec_and_scoring" {
     let toml = "# fleet mesh\n[[hosts]]\nname = \"home-pc\"\naddr = \"127.0.0.1:7723\"\nkey = \"~/keys/home\"\ntags = [\"linux\", \"gpu\"]\nmax_jobs = 8\nallow_sudo = false\n\n[[hosts]]\nname = \"vps-1\"\naddr = \"127.0.0.1:7724\"\ntags = [\"linux\", \"vps\"]\nmax_jobs = 4\n\n[groups]\nvps = [\"vps-1\"]\nlinux = [\"home-pc\", \"vps-1\"]\n"
-    let cfg = parse_fleet_toml(toml, "/home/demo")
+    let cfg = parse_fleet_toml(toml, "/fixture/demo")
     assert cfg.hosts.len() == 2
     assert cfg.hosts[0].name == "home-pc"
-    assert cfg.hosts[0].key == "/home/demo/keys/home"
+    assert cfg.hosts[0].key == "/fixture/demo/keys/home"
     assert cfg.hosts[0].max_jobs == 8u32
     assert resolve_fleet_group(cfg, "@linux").len() == 2
     assert resolve_fleet_group(cfg, "@vps").len() == 1
