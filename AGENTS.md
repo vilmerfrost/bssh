@@ -36,4 +36,4 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - When running commands on non-login remote shells, normalize `PATH` (`sh -c 'export PATH="$HOME/.local/bin:/opt/homebrew/bin:$PATH"; ...'`). Preserve `BSSH_OFF=1` scoping (`exec`, `up`, `run`, `ping`, `offload`, `cp`, `pull`, `upgrade`, `mirror`, `agent-connect` exit `78`; `status` and `doctor` still run).
 - Stay 100% public-repo safe: never commit personal usernames, private hostnames, IP addresses, SSH private keys, tokens, or client names. Never touch `logo/` or `LICENSE`.
 
-Build with `blood build --release -o bssh` before the release test run. The `cli_contract_bssh` test exercises that binary when present.
+Build with `blood build --release -o bssh` before the release test run. The `cli_contract_bssh` test exercises that binary when present. It checks `--help` and an unknown flag on every subcommand.

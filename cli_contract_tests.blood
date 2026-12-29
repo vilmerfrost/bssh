@@ -20,6 +20,7 @@ test "cli_contract_bssh" {
             assert help.contains("raw ssh/scp for fast multiplexed remote builds") && help.contains("build -- uname -sm")
             for sub in "exec run sudo ping offload jobs job-logs cancel cp pull sync mirror clip port shell attach ls kill qr pair-phone passkeys up down status doctor service hosts fleet pick-host update upgrade keygen known-hosts daemon mux hub agent-connect completion mcp torture-check version".split(" ") {
                 assert !cli_probe([sub.clone(), "--help"], 0u8)?.is_empty()
+                assert cli_probe([sub.clone(), "--bogus"], 2u8)?.contains("--bogus")
             }
             let bad: Vec<(Vec<str>, str)> = [
                 (["cp", "--unknown"], "--unknown"),
@@ -27,6 +28,7 @@ test "cli_contract_bssh" {
                 (["cp", "--key", "--json"], "--key"),
                 (["cp", "--json", "--json"], "--json"),
                 (["cp"], "SRC"),
+                (["passkeys", "remove", "--unknown"], "--unknown"),
             ]
             for (args, name) in bad {
                 let error = cli_probe(args, 2u8)?

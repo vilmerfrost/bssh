@@ -666,7 +666,10 @@ priv fn cmd_passkeys(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
     for i in 1..args.len() {
         if args[i] == "--json" {
             as_json = true
+        } else if args[i].starts_with("-") && !(pos.len() == 1 && pos[0] == "remove") {
+            fail BsshError.Config { msg: "unknown passkeys flag: ${args[i]}" }
         } else {
+            // A base64url ID after remove can start with a dash.
             pos.push(args[i].clone())
         }
     }
@@ -698,6 +701,9 @@ priv fn cmd_passkeys(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             list = move kept
             changed
         }?
+        if !removed && id.starts_with("--") {
+            fail BsshError.Config { msg: "unknown passkeys flag: $id" }
+        }
         if as_json {
             write_stdout("${std.json.encode(WebOkJson { ok: removed })}\n")?
         } else {
