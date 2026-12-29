@@ -444,6 +444,27 @@ priv fn append_bounded(mut dst: std.bytes.Bytes, chunk: [u8], max_bytes: u64) {
     }
 }
 
+/// The filter always keeps its first two lines. Send the stable prefix now,
+/// leaving line-ending and UTF-8 conversion to the final filter when needed.
+@derive(Copy)
+priv struct FilterProgress {
+    sent: u64 = 0,
+    lines: u64 = 0,
+}
+
+priv fn filter_stderr(mut raw: std.bytes.Bytes, mut progress: FilterProgress, data: [u8],
+    fd: std.os.Fd, tx_lock: view Mutex<CipherState>, stream_id: u32) -> bool needs { std.sys.Net } {
+    append_bounded(mut raw, data, MAX_REMOTE_CAPTURE_BYTES)
+    let start = progress.sent
+    while progress.lines < 2 && progress.sent < raw.len() {
+        let b = raw.view_of()[progress.sent]
+        if b == 13u8 || b >= 128u8 { break }
+        progress.sent = progress.sent + 1
+        if b == 10u8 { progress.lines = progress.lines + 1 }
+    }
+    start == progress.sent || send_chunks_best_effort(fd, tx_lock, FT_EXEC_STDERR, stream_id, raw.view_range(start, progress.sent))
+}
+
 /// Daemon-side execution of `FT_EXEC_FILTERED_REQ`:
 /// Captures full raw output remotely, saves a `0600` redacted raw log, runs lossless-error compression
 /// ON THE DAEMON BEFORE sending over the wire, and sends only compressed output + metrics.
@@ -515,8 +536,7 @@ pub fn execute_filtered_stream_request(
 
     let raw_out = std.bytes.Bytes.with_capacity(8192)
     let raw_err = std.bytes.Bytes.with_capacity(2048)
-    let out_chunk = std.bytes.Bytes.with_capacity(16384)
-    let err_chunk = std.bytes.Bytes.with_capacity(4096)
+    let progress = FilterProgress {}
     let timed_out = false
     let client_gone = false
     if stdin_ch is .Some(ch) {
@@ -527,7 +547,7 @@ pub fn execute_filtered_stream_request(
             { n => send_stdin_ack(fd, tx_lock, stream_id, n) },
             { is_err, data =>
                 if is_err {
-                    append_bounded(mut raw_err, data, MAX_REMOTE_CAPTURE_BYTES)
+                    return filter_stderr(mut raw_err, mut progress, data, fd, tx_lock, stream_id)
                 } else {
                     append_bounded(mut raw_out, data, MAX_REMOTE_CAPTURE_BYTES)
                 }
@@ -538,69 +558,17 @@ pub fn execute_filtered_stream_request(
         client_gone = end.broken
     }
 
-    while !timed_out && !client_gone {
-        out_chunk.clear()
-        let rd_res: Result<u64, std.sys.IoError> = if deadline_ns > 0 {
-            let now = std.perf.now_ns()
-            if now >= deadline_ns {
-                timed_out = true
-                break
-            }
-            try { child.read_stdout_within(mut out_chunk, deadline_ns - now)? }
-        } else {
-            try { child.read_stdout_some(mut out_chunk)? }
-        }
-        match rd_res {
-            .Ok(n) => {
-                if n > 0 {
-                    append_bounded(mut raw_out, out_chunk, MAX_REMOTE_CAPTURE_BYTES)
-                }
-                err_chunk.clear()
-                let erd: Result<u64, std.sys.IoError> = try { child.read_stderr_within(mut err_chunk, 0)? }
-                if erd is .Ok(en) && en > 0 {
-                    append_bounded(mut raw_err, err_chunk, MAX_REMOTE_CAPTURE_BYTES)
-                }
-                if n == 0 {
-                    break
-                }
-            }
-            .Err(ioe) => {
-                if ioe.kind is .TimedOut {
-                    timed_out = true
-                }
-                break
-            }
-        }
-    }
-
     if !timed_out && !client_gone {
-        while true {
-            err_chunk.clear()
-            let erd_res: Result<u64, std.sys.IoError> = if deadline_ns > 0 {
-                let now = std.perf.now_ns()
-                if now >= deadline_ns {
-                    timed_out = true
-                    break
-                }
-                try { child.read_stderr_within(mut err_chunk, deadline_ns - now)? }
+        let end = drain_child_output(mut child, deadline_ns, { is_err, data =>
+            if is_err {
+                return filter_stderr(mut raw_err, mut progress, data, fd, tx_lock, stream_id)
             } else {
-                try { child.read_stderr_some(mut err_chunk)? }
+                append_bounded(mut raw_out, data, MAX_REMOTE_CAPTURE_BYTES)
             }
-            match erd_res {
-                .Ok(n) => {
-                    if n == 0 {
-                        break
-                    }
-                    append_bounded(mut raw_err, err_chunk, MAX_REMOTE_CAPTURE_BYTES)
-                }
-                .Err(ioe) => {
-                    if ioe.kind is .TimedOut {
-                        timed_out = true
-                    }
-                    break
-                }
-            }
-        }
+            true
+        })
+        timed_out = end.timed_out
+        client_gone = end.broken
     }
 
     if !timed_out && !client_gone && deadline_ns > 0 {
@@ -668,8 +636,8 @@ pub fn execute_filtered_stream_request(
     if !f_out.filtered.is_empty() {
         let _ = send_chunks_best_effort(fd, tx_lock, FT_EXEC_STDOUT, stream_id, f_out.filtered)
     }
-    if !f_err.filtered.is_empty() {
-        let _ = send_chunks_best_effort(fd, tx_lock, FT_EXEC_STDERR, stream_id, f_err.filtered)
+    if f_err.filtered.len() > progress.sent {
+        let _ = send_chunks_best_effort(fd, tx_lock, FT_EXEC_STDERR, stream_id, f_err.filtered[progress.sent..f_err.filtered.len()])
     }
 
     let elapsed_us = (std.perf.now_ns() - start_ns) / 1000u64
@@ -787,7 +755,7 @@ pub fn ClientConn.exec_filtered_capture_deadline(
     let deadline_ns: u64 = if explicit_deadline_ns > 0 {
         explicit_deadline_ns
     } else if req.timeout_ms > 0 {
-        t0 + timeout_ms_to_ns(req.timeout_ms + client_timeout_grace_ms(req.timeout_ms))
+        t0 + client_timeout_ns(req.timeout_ms)
     } else {
         0u64
     }
@@ -879,7 +847,7 @@ pub fn ClientConn.exec_filtered_direct_deadline(
     let deadline_ns: u64 = if explicit_deadline_ns > 0 {
         explicit_deadline_ns
     } else if req.timeout_ms > 0 {
-        t0 + timeout_ms_to_ns(req.timeout_ms + client_timeout_grace_ms(req.timeout_ms))
+        t0 + client_timeout_ns(req.timeout_ms)
     } else {
         0u64
     }
@@ -984,7 +952,7 @@ pub fn exec_filtered_via_mux_fd(
     defer std.sys.Net.close_quiet(move mfd)
     let t0 = std.perf.now_ns()
     let deadline_ns: u64 = if req.timeout_ms > 0 {
-        t0 + timeout_ms_to_ns(req.timeout_ms + client_timeout_grace_ms(req.timeout_ms))
+        t0 + client_timeout_ns(req.timeout_ms)
     } else {
         0u64
     }
@@ -1082,6 +1050,70 @@ priv fn effective_run_dir(opts: RunOptions) -> str {
     }
 }
 
+/// Sync and submit on the same authenticated connection. Never queue a job after failed prep.
+priv fn prepare_run(mut conn: ClientConn, opts: RunOptions) -> (str, str, u64, u64, u64) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let do_sync = !opts.sync_local.is_empty() && !opts.sync_remote.is_empty()
+    let has_lane = !opts.workspace_lane.is_empty()
+    let sync_ms: u64 = 0
+    let sync_transferred: u64 = 0
+    let sync_skipped: u64 = 0
+    let target_remote_dir = opts.sync_remote.clone()
+    let run_cwd = effective_run_dir(opts)
+    let ws_dir = ""
+
+    if has_lane {
+        let base_dir = if !opts.sync_remote.is_empty() {
+            opts.sync_remote.clone()
+        } else if !opts.cwd.is_empty() {
+            opts.cwd.clone()
+        } else {
+            "/tmp/bssh_lanes"
+        }
+        let prep = conn.prepare_workspace_lane(base_dir, opts.workspace_lane)?
+        target_remote_dir = prep.lane_dir.clone()
+        ws_dir = prep.lane_dir.clone()
+        if opts.cwd.is_empty() || do_sync {
+            run_cwd = prep.lane_dir
+        }
+    }
+
+    if do_sync {
+        let st0 = std.perf.now_ns()
+        let srep = conn.sync_dir(
+            opts.sync_local,
+            target_remote_dir,
+            SyncOptions { delete_extra: opts.sync_delete, dry_run: false },
+        )?
+        sync_ms = (std.perf.now_ns() - st0) / 1_000_000u64
+        sync_transferred = srep.files_transferred
+        sync_skipped = srep.files_skipped
+    }
+    (run_cwd, ws_dir, sync_ms, sync_transferred, sync_skipped)
+}
+
+priv fn check_run(opts: RunOptions, argv: [str]) needs { std.sys.Env, std.sys.Fs } fails { BsshError } {
+    let fence = enter_fenced()?
+    fence.refuse_mux_sock(opts.mux_sock)?
+    fence.check_exec(effective_run_dir(opts), argv, opts.timeout_ms)?
+    if !opts.sync_remote.is_empty() {
+        fence.check_dir(opts.sync_remote)?
+    }
+    if opts.sync_local.is_empty() != opts.sync_remote.is_empty() {
+        fail BsshError.Config { msg: "sync_local and sync_remote must be supplied together" }
+    }
+}
+
+pub fn run_async(addr: str, key: str, opts: RunOptions, argv: Vec<str>) -> JobSubmitResp needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    check_run(opts, argv)?
+    let conn = dial_from_env(addr, key)?
+    defer ClientConn.close(move conn)
+    let (cwd, _, _, _, _) = prepare_run(mut conn, opts)?
+    conn.submit_job(JobSubmitReq {
+        lane: opts.workspace_lane.clone(), cwd, timeout_ms: opts.timeout_ms,
+        filter: opts.filter, async_mode: true, argv: argv.clone(),
+    })?
+}
+
 /// High-level single-flight `bssh run`:
 /// In ONE authenticated encrypted session: optionally delta-syncs `--sync` -> executes `<cmd>` remotely
 /// -> optionally compresses output on the daemon before crossing the wire -> returns exact exit code + stats!
@@ -1092,12 +1124,7 @@ pub fn run_single_flight(
     argv: Vec<str>,
     stream_to_stdio: bool,
 ) -> RunResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
-    let fence = enter_fenced()?
-    fence.refuse_mux_sock(opts.mux_sock)?
-    fence.check_exec(effective_run_dir(opts), argv, opts.timeout_ms)?
-    if !opts.sync_remote.is_empty() {
-        fence.check_dir(opts.sync_remote)?
-    }
+    check_run(opts, argv)?
     let total_t0 = std.perf.now_ns()
 
     // Optional explicit SSH ControlMaster fallback
@@ -1257,40 +1284,7 @@ pub fn run_single_flight(
         }
     }
     let res: Result<RunResult, BsshError> = try {
-        let sync_ms: u64 = 0
-        let sync_transferred: u64 = 0
-        let sync_skipped: u64 = 0
-        let target_remote_dir = opts.sync_remote.clone()
-        let run_cwd = eff_cwd.clone()
-        let ws_dir = ""
-
-        if has_lane {
-            let base_dir = if !opts.sync_remote.is_empty() {
-                opts.sync_remote.clone()
-            } else if !opts.cwd.is_empty() {
-                opts.cwd.clone()
-            } else {
-                "/tmp/bssh_lanes"
-            }
-            let prep = conn.prepare_workspace_lane(base_dir, opts.workspace_lane)?
-            target_remote_dir = prep.lane_dir.clone()
-            ws_dir = prep.lane_dir.clone()
-            if opts.cwd.is_empty() || do_sync {
-                run_cwd = prep.lane_dir
-            }
-        }
-
-        if do_sync {
-            let st0 = std.perf.now_ns()
-            let srep = conn.sync_dir(
-                opts.sync_local,
-                target_remote_dir,
-                SyncOptions { delete_extra: opts.sync_delete, dry_run: false },
-            )?
-            sync_ms = (std.perf.now_ns() - st0) / 1_000_000u64
-            sync_transferred = srep.files_transferred
-            sync_skipped = srep.files_skipped
-        }
+        let (run_cwd, ws_dir, sync_ms, sync_transferred, sync_skipped) = prepare_run(mut conn, opts)?
 
         let et0 = std.perf.now_ns()
         if opts.filter {

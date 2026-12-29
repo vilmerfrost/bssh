@@ -1,6 +1,6 @@
 Package {
     name: "bssh"
-    version: "1.5.1"
+    version: "1.5.2"
     entry: "bssh.main"
     ffi: Ffi {
         symbols: ["bssh_pty_*", "bssh_tty_*"]

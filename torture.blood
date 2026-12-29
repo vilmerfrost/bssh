@@ -943,24 +943,12 @@ priv fn check_9_mcp_roundtrip_and_fail_open(
     "all 5 MCP tools + Content-Length & newline framing + malformed (-32700) + BSSH_OFF=1 fail-open verified (0 crashes, 0 key leaks)"
 }
 
-priv fn read_process_rss_kb(pid: i32) -> u64 needs { std.sys.Process } fails { BsshError } {
-    let cmd = std.sys.Command {
-        program: "ps",
-        args: ["-o", "rss=", "-p", "$pid"],
-        cwd: "",
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
-        timeout_ns: 3_000_000_000u64,
-    }
-    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail io_err(e) }
-    let txt = std.text.from_utf8_lossy(out.stdout).trim()
-    try {
-        std.num.parse_u64(txt)?
-    } catch {
-        std.Malformed { .. } => fail BsshError.Io { msg: "unexpected ps rss output: $txt" },
-        std.Overflow { .. } => fail BsshError.Io { msg: "ps rss overflow: $txt" },
-    }
+priv fn read_process_rss_kb(pid: i32) -> u64 needs { PtyShim } fails { BsshError } {
+    let kb = ux_read_rss_kb(pid)
+    if kb == 0 { fail BsshError.Io { msg: "could not read process RSS" } }
+    kb
 }
+
 
 priv fn check_10_web_auth_and_origin_rejection(
     web_addr: str,
@@ -1228,6 +1216,8 @@ priv fn check_12_pwa_offline_zero_cdn_and_rss(
         "Tab",
         "^C",
         "^D",
+        "old.el.remove()",
+        "fleetPending=loadFleet().finally",
         "Sessions",
     ]
     for needle in must_html {
@@ -1989,7 +1979,7 @@ priv fn check_16_service_manifests_doctor_and_zero_arg_mcp(
     "launchd+systemd dry-run manifests verified, doctor ok in ${doc.elapsed_ms}ms, zero-key-arg MCP (bssh_doctor, bssh_sessions, bssh_run, bssh_fleet) passed with 0 key leaks"
 }
 
-/// Runs the complete isolated loopback adversarial security & stress torture suite (37 checks).
+/// Runs the complete isolated loopback adversarial security & stress torture suite (39 checks).
 pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let tmp = try {
         std.r#test.TempDir.with_prefix("bssh_torture_")?
@@ -2041,7 +2031,7 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
 
     let stop_flag = Atomic.new(false)
     let conn_count = Atomic.new(0u64)
-    let checks: Vec<TortureCheckItem> = Vec.with_capacity(37)
+    let checks: Vec<TortureCheckItem> = Vec.with_capacity(39)
     let passed: u64 = 0
 
     // Transfer linear listeners cleanly into the daemon fork via one-shot channels
@@ -2185,6 +2175,14 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
                 checks.push(TortureCheckItem { name: "mcp_roundtrip_and_fail_open", passed: true, detail, elapsed_ms: d9 })
             }
             .Err(e) => checks.push(TortureCheckItem { name: "mcp_roundtrip_and_fail_open", passed: false, detail: "$e", elapsed_ms: d9 }),
+        }
+
+        // Exercise the HTTP deadline while independent checks run, after
+        // the connection-count checks have finished.
+        let limits = fork {
+            let start = std.perf.now_ns()
+            let res: Result<str, BsshError> = try { check_38_web_and_stream(web_addr, web_token, addr_str, kp, root, key_path)? }
+            (std.perf.now_ns() - start, res)
         }
 
         // Check 10 (Slice 2)
@@ -2380,6 +2378,11 @@ pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, st
         run_v11_checks(root, addr_str, key_path, kp, auth_keys, mut checks, mut passed)
         run_v12_checks(root, key_path, kp, auth_keys, mut checks, mut passed)
         run_shell_checks(root, key_path, kp, auth_keys, mut checks, mut passed)
+        let (elapsed38, r38) = std.tasks.Task.join_ok(move limits)
+        record_check("web_limits_and_stderr_progress", std.perf.now_ns() - elapsed38, r38, mut checks, mut passed)
+        let t39 = std.perf.now_ns()
+        let r39: Result<str, BsshError> = try { check_39_agent_contract(root, addr_str, key_path)? }
+        record_check("async_lane_and_agent_contract", t39, r39, mut checks, mut passed)
 
         stop_flag.store(true, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move daemon_task)

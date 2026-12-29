@@ -1,0 +1,157 @@
+namespace bssh
+
+// Both live exit and an attach after exit must finish without a browser close reply.
+priv fn check_exited_bridge(web: str, path: str, headers: str) needs { std.sys.Net, std.sys.Random, PtyShim } fails { BsshError } {
+    for attempt in 0..2 {
+        let ws = WsClientConn.connect(web, path, headers)?
+        defer WsClientConn.close(move ws)
+        if attempt == 0 { ws.send_binary("printf 'REPLAY-%s\\n' OK; exit 23\r")? }
+        let output = std.bytes.Bytes.new()
+        let exited = false
+        let closed = false
+        for _ in 0..128 {
+            let .Some(fr) = ws.read_frame_timeout(3000)? else { break }
+            if fr.opcode == WS_OP_BINARY {
+                output.push_bytes(fr.payload)
+            } else if fr.opcode == WS_OP_TEXT {
+                let msg = std.text.from_utf8_lossy(fr.payload)
+                exited = msg.contains("\"exit\"") && msg.contains("\"code\":23")
+            } else if fr.opcode == WS_OP_CLOSE {
+                closed = true
+                break
+            }
+        }
+        expect(exited && closed && std.text.from_utf8_lossy(output.view_of()).contains("REPLAY-OK"), "PTY replay, exit 23 and close ($attempt)")?
+        // The server should already have shut down the socket.
+        let _ = PtyShim.socket_limit(ws.fd.borrow().raw_fd(), 1000u32)
+        let eof = try { std.sys.Net.recv(ws.fd, mut ws.rbuf)? } catch { e => fail io_err(e) }
+        expect(eof == 0, "WebSocket EOF before browser reply")?
+    }
+}
+
+priv fn check_progress(addr: str, kp: Ed25519Keypair, filtered: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random, PtyShim } fails { BsshError } {
+    let c = ClientConn.connect(addr, kp)?
+    defer ClientConn.close(move c)
+    let argv: Vec<str> = ["/bin/sh", "-c", "echo EARLY >&2; sleep 1; echo DONE"]
+    let wire = if filtered {
+        encode_filtered_exec_req(FilteredExecReq { cwd: "", timeout_ms: 4000, save_raw_log: false, argv })
+    } else {
+        encode_exec_req(ExecReq { cwd: "", timeout_ms: 0, argv })
+    }
+    let kind = if filtered { FT_EXEC_FILTERED_REQ } else { FT_EXEC_REQ }
+    let _ = PtyShim.socket_limit(c.fd.borrow().raw_fd(), 4000u32)
+    let start = std.perf.now_ns()
+    write_encrypted_frame(c.fd, mut c.tx, kind, 0u16, 1u32, wire)?
+    let first = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+    expect(first.frame_type == FT_EXEC_STDERR && std.perf.now_ns() - start < 800_000_000u64, "stderr before sleeping child wakes")?
+    let err = std.text.from_utf8_lossy(first.payload)
+    let out = ""
+    while true {
+        let f = read_encrypted_frame(c.fd, mut c.rbuf, mut c.rx)?
+        if f.frame_type == FT_EXEC_STDERR { err.push(std.text.from_utf8_lossy(f.payload)) }
+        else if f.frame_type == FT_EXEC_STDOUT { out.push(std.text.from_utf8_lossy(f.payload)) }
+        else { break }
+    }
+    expect(err == "EARLY\n" && out == "DONE\n", "exact output without duplicated progress")?
+}
+
+priv fn check_38_web_and_stream(web: str, token: str, addr: str, kp: Ed25519Keypair, root: str, key: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
+    let sa = parse_remote_addr(web)?
+    let idle = try { std.sys.Net.connect(sa, .None)? } catch { e => fail io_err(e) }
+    defer std.sys.Net.close_quiet(move idle)
+    let _ = PtyShim.socket_limit(idle.borrow().raw_fd(), 12_000u32)
+    try { std.sys.Net.send(idle, "GET / HTTP/1.1\r\n")? } catch { e => fail io_err(e) }
+    let headers = "Authorization: Bearer $token\r\nOrigin: http://$web\r\n"
+    let bad = http_client_request(web, HttpClientReq { method: "GET", path: "/api/sessions", extra_headers: "Authorization: aaaaaaé\r\n" }, "")?
+    expect(bad.status == 401u16, "non-ASCII authorization refused")?
+    let huge = http_client_request(web, HttpClientReq { method: "POST", path: "/api/hosts/local/exec", extra_headers: headers.clone() },
+        "{\"cmd\":\"echo ALIVE\",\"timeout_ms\":18446744073709551615}")?
+    expect(huge.status == 200u16 && std.text.from_utf8_lossy(huge.body).contains("ALIVE"), "bounded exec timeout")?
+    let open = http_client_request(web, HttpClientReq { method: "POST", path: "/api/sessions", extra_headers: headers.clone() },
+        "{\"name\":\"exit-local\",\"rows\":24,\"cols\":80}")?
+    expect(open.status == 201u16, "local PTY created")?
+    check_exited_bridge(web, "/ws/pty/exit-local", headers)?
+    let _ = http_client_request(web, HttpClientReq { method: "DELETE", path: "/api/sessions/exit-local", extra_headers: headers }, "")?
+    check_progress(addr, kp, false)?
+    check_progress(addr, kp, true)?
+    // The TCP handshake succeeds, but no server ever answers the protocol handshake.
+    let (silent, unreachable) = listen_loopback(0u16)?
+    defer std.sys.Net.close_quiet(move silent)
+    let start = std.perf.now_ns()
+    let probe = try { query_host_sysinfo(unreachable, key, HostTrust.in_dir(root))? }
+    expect(probe.is_err() && std.perf.now_ns() - start < 5_000_000_000u64, "bounded silent probe")?
+    let reply = std.bytes.Bytes.new()
+    let _ = try { std.sys.Net.recv(idle, mut reply)? } catch { e => fail io_err(e) }
+    expect(std.text.from_utf8_lossy(reply.view_of()).contains("400"), "incomplete HTTP request expired")?
+    "HTTP limits, exited PTY replay and early stderr in plain and filtered exec"
+}
+
+priv fn agent_call(cfg: McpConfig, name: str, args: str) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let reply = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}", cfg) ?? ""
+    try {
+        std.json.Cursor.new(reply).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
+    } catch { e => fail BsshError.Proto { msg: "$name response: ${e.format()}" } }
+}
+
+priv fn check_39_agent_contract(root: str, addr: str, key: str) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let dir = std.path.join(root, "agent-config")
+    let src = std.path.join(root, "agent-src")
+    let dst = std.path.join(root, "agent-dst")
+    let ssh = std.path.join(dir, "ssh-config")
+    write_test_file(ssh, "Host ssh-only\n  HostName 127.0.0.1\n  ProxyJump jump\n", 0o600u32)?
+    write_test_file(std.path.join(dir, "fleet.toml"), "[[hosts]]\nname = \"worker\"\naddr = \"$addr\"\nkey = \"$key\"\n", 0o600u32)?
+    write_test_file(std.path.join(dir, "hosts.toml"), "[hosts.direct]\naddr = \"$addr\"\n", 0o600u32)?
+    write_test_file(std.path.join(dir, "relays/test-link.json"), "{}", 0o600u32)?
+    write_test_file(std.path.join(src, "marker"), "SYNCED\n", 0o600u32)?
+    let cfg = McpConfig { config_dir: dir.clone(), ssh_config: ssh }
+    let hosts = agent_call(cfg, "bssh_hosts", "{}")?
+    for alias in ["worker", "direct", "relay+test-link", "ssh-only", "jump", "fallback_ssh"] {
+        expect(hosts.contains(alias), "inventory includes $alias")?
+    }
+    expect(!hosts.contains(key), "MCP omits key paths")?
+    let one = agent_call(cfg, "bssh_hosts", "{\"alias\":\"direct\"}")?
+    expect(one.contains("direct") && !one.contains("worker"), "MCP alias filter")?
+    let picked = pick_best_host(dir, "all", 0, key)?
+    expect(picked.ok && !picked.candidates.is_empty(), "local candidate")?
+    let os = picked.candidates[0].os.clone()
+    let arch = picked.candidates[0].arch.clone()
+    let other = if os == "linux" { "macos" } else { "linux" }
+    let rejected = agent_call(cfg, "bssh_pick_host", "{\"os\":\"$other\",\"arch\":\"$arch\"}")?
+    expect(rejected.contains("\"eligible\":false") && rejected.contains("\"os\":\"$os\"") && rejected.contains("\"arch\":\"$arch\""), "MCP platform rejection and fields")?
+    let args = "\"addr\":\"$addr\",\"key\":\"$key\""
+    let run = agent_call(cfg, "bssh_run", "{$args,\"async\":true,\"sync_local\":\"$src\",\"sync_remote\":\"$dst\",\"workspace_lane\":\"api\",\"timeout_ms\":18446744073709551615,\"cmd\":\"cat marker; pwd; head -c 20000 /dev/zero | tr '\\\\000' x; echo END\"}")?
+    let id = try { std.json.Cursor.new(run).field("job")?.field("job_id")?.as_str()? } catch { e => fail BsshError.Proto { msg: "job id: ${e.format()}" } }
+    let log_args = "$args,\"action\":\"logs\",\"job_id\":\"$id\""
+    let logs = ""
+    for _ in 0..200 {
+        logs = agent_call(cfg, "bssh_jobs", "{$log_args,\"tail_bytes\":0}")?
+        if logs.contains("END") { break }
+        s4_sleep_ms(20)
+    }
+    expect(logs.contains("SYNCED") && logs.contains("/lanes/api") && logs.contains("END"), "synced async workspace and full log")?
+    let tail = agent_call(cfg, "bssh_jobs", "{$log_args}")?
+    expect(tail.contains("END") && !tail.contains("SYNCED") && tail.len() < 17000, "default 16 KiB tail")?
+    let tiny = agent_call(cfg, "bssh_jobs", "{$log_args,\"tail_bytes\":4}")?
+    expect(tiny.contains("END") && !tiny.contains("xxxx"), "explicit log tail")?
+    if built_binary() is .Some(bin) {
+        let p = run_bssh_bin(bin, dir, ["pick-host", "--os", os, "--arch", arch, "--json"])?
+        expect(p.0 == 0 && p.1.contains("worker"), "CLI platform choice")?
+        let denied = run_bssh_bin(bin, dir, ["pick-host", "--os", other, "--json"])?
+        expect(denied.0 == 1 && denied.1.contains("\"eligible\":false"), "CLI rejects other platform")?
+        let j = run_bssh_bin(bin, dir, ["run", addr.clone(), "--key", key.clone(), "--async", "--sync", "$src:$dst", "--workspace-lane", "cli", "--json", "--", "/bin/sh", "-c", "cp marker result"])?
+        expect(j.0 == 0, "CLI async submit")?
+        let result = std.path.join(dst, ".bssh-workspaces/lanes/cli/result")
+        for _ in 0..200 {
+            if file_there(result) { break }
+            s4_sleep_ms(20)
+        }
+        expect(file_there(result), "CLI sync before async submit in lane")?
+        let missing = run_bssh_bin(bin, dir, ["exec", addr.clone(), "--key", std.path.join(dir, "absent"), "--json", "--", "true"])?
+        expect(missing.0 == 1 && missing.1.contains("\"exit_code\":1") && missing.1.contains("not found"), "I/O JSON error")?
+        for command in ["exec", "run", "ping", "sync", "ls", "jobs"] {
+            let bad = run_bssh_bin(bin, dir, [command.clone(), "--json", "--bogus"])?
+            expect(bad.0 == 2 && bad.1.contains("\"exit_code\":2") && bad.1.contains("\"ok\":false") && bad.1.contains("error"), "JSON error for $command")?
+        }
+    }
+    "merged host inventory, platform choice, CLI and MCP async sync, log tails and JSON failures"
+}

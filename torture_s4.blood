@@ -771,6 +771,7 @@ pub fn check_21_federated_hub_ws_switch_and_clipboard(
             {
                 fail BsshError.Proto { msg: "PWA HTML failed Slice 4 switcher/auto-reconnect/zero-CDN verification" }
             }
+            check_exited_bridge(hub_web_addr, "/ws/pty/node-b/work-b", ws_hdrs)?
 
             // 8. Clean up remote PTY sessions (0 zombies!)
             let _ = http_client_request(hub_web_addr, HttpClientReq { method: "DELETE", path: "/api/hosts/node-b/sessions/work-b", extra_headers: auth_hdr.clone() }, "")?

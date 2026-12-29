@@ -531,7 +531,7 @@ pub fn run_ssh_fallback_exec(
         cwd: "",
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
-        timeout_ns: req.timeout_ms * 1_000_000u64,
+        timeout_ns: timeout_ms_to_ns(req.timeout_ms),
     }
     let out_res: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
     match out_res {

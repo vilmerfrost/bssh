@@ -474,6 +474,45 @@ int32_t bssh_pty_close_fd(int32_t fd) {
     return 0;
 }
 
+uint64_t bssh_pty_pid_rss_kb(int32_t pid) {
+    if (pid <= 0) return 0;
+#ifdef __APPLE__
+    struct proc_taskinfo task;
+    if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &task, sizeof(task)) != sizeof(task)) return 0;
+    return task.pti_resident_size / 1024;
+#else
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/statm", pid);
+    FILE *f = fopen(path, "re");
+    if (!f) return 0;
+    unsigned long pages = 0;
+    int ok = fscanf(f, "%*s %lu", &pages);
+    fclose(f);
+    long size = sysconf(_SC_PAGESIZE);
+    return ok == 1 && size > 0 ? (uint64_t)pages * (uint64_t)size / 1024 : 0;
+#endif
+}
+
+// Both ends are nonblocking. A full pipe already has a pending wakeup.
+int32_t bssh_pty_wake_pipe(int32_t *writer) {
+    int p[2];
+    if (pipe(p) != 0) return -1;
+    for (int i = 0; i < 2; i++) {
+        if (fcntl(p[i], F_SETFD, FD_CLOEXEC) < 0 || fcntl(p[i], F_SETFL, O_NONBLOCK) < 0) {
+            close(p[0]);
+            close(p[1]);
+            return -1;
+        }
+    }
+    *writer = p[1];
+    return p[0];
+}
+
+void bssh_pty_wake(int32_t writer) {
+    if (writer < 0) return;
+    while (write(writer, "w", 1) < 0 && errno == EINTR) {}
+}
+
 int32_t bssh_pty_pid_alive(int32_t pid) {
     if (pid <= 0) {
         return 0;
@@ -584,10 +623,14 @@ int32_t bssh_pty_sysinfo(
     }
     vm_statistics64_data_t vm;
     mach_msg_type_number_t vcount = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &vcount) == KERN_SUCCESS) {
+    mach_port_t host = mach_host_self();
+    kern_return_t rc = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &vcount);
+    mach_port_deallocate(mach_task_self(), host);
+    if (rc == KERN_SUCCESS) {
         long psz = sysconf(_SC_PAGESIZE);
         if (psz <= 0) psz = 4096;
-        uint64_t avail_pages = (uint64_t)vm.free_count + (uint64_t)vm.inactive_count + (uint64_t)vm.speculative_count;
+        // free_count already includes speculative pages.
+        uint64_t avail_pages = (uint64_t)vm.free_count + (uint64_t)vm.inactive_count;
         mem_free_mb = (avail_pages * (uint64_t)psz) / (1024ULL * 1024ULL);
     }
     if (mem_free_mb > mem_total_mb && mem_total_mb > 0) {
@@ -925,6 +968,12 @@ int32_t bssh_pty_reexec(const char *path, const uint8_t *argv_nul, uint32_t argv
     (void)sigprocmask(SIG_SETMASK, &none, NULL);
     execv(path, argv_ptrs);
     return -errno;
+}
+
+// WebSockets can be quiet indefinitely. Keep the write limit for stalled readers.
+int32_t bssh_pty_allow_idle_reads(int32_t fd) {
+    struct timeval tv = {0, 0};
+    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 }
 
 // Bounds every later blocking send/recv on a socket (0 = no limit).

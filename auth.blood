@@ -1,7 +1,7 @@
 namespace bssh
 
 /// Keep in step with `package.blood`.
-pub const BSSH_VERSION: str = "1.5.1"
+pub const BSSH_VERSION: str = "1.5.2"
 
 @derive(Eq, Show)
 pub enum BsshError {
@@ -28,8 +28,33 @@ pub fn error_text(e: BsshError) -> str {
     }
 }
 
+priv fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .NotPermitted => "operation not permitted",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .NotEmpty => "directory not empty",
+        .Invalid => "invalid argument",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected EOF",
+        .TimedOut => "timed out",
+        .WouldBlock => "would block",
+        .Other { code } => {
+            if code == std.os.ECONNREFUSED { "connection refused" }
+            else if code == std.os.ECONNRESET { "connection reset" }
+            else if code == std.os.ETIMEDOUT { "timed out" }
+            else if code == std.os.ENETUNREACH { "network unreachable" }
+            else if code == std.os.EHOSTUNREACH { "host unreachable" }
+            else { "io error (errno $code)" }
+        }
+    }
+}
+
 pub fn io_err(e: std.sys.IoError) -> BsshError {
-    BsshError.Io { msg: "${e.path}: io error" }
+    BsshError.Io { msg: "${e.path}: ${io_reason(e.kind)}" }
 }
 
 pub fn errno_err(e: std.os.Errno, ctx: str) -> BsshError {
@@ -290,7 +315,7 @@ pub fn load_authorized_keys(path: str) -> Vec<AuthorizedKey> needs { std.sys.Fs 
     let text = try {
         std.sys.Fs.read_text(path)?
     } catch {
-        std.sys.IoError { path: p, .. } => fail BsshError.Io { msg: "cannot read authorized_keys: $p" },
+        std.sys.IoError { path: p, kind } => fail BsshError.Io { msg: "cannot read authorized_keys: $p: ${io_reason(kind)}" },
         std.Malformed { .. } => fail BsshError.Auth { msg: "authorized_keys is not valid UTF-8" },
     }
     let keys = parse_authorized_keys(text)?
@@ -435,7 +460,7 @@ pub fn load_ed25519_keypair(path: str) -> Ed25519Keypair needs { std.sys.Fs } fa
     let text = try {
         std.sys.Fs.read_text(path)?
     } catch {
-        std.sys.IoError { path: p, .. } => fail BsshError.Io { msg: "cannot read private key: $p" },
+        std.sys.IoError { path: p, kind } => fail BsshError.Io { msg: "cannot read private key: $p: ${io_reason(kind)}" },
         std.Malformed { .. } => fail BsshError.Auth { msg: "private key file is not valid UTF-8" },
     }
     parse_openssh_privkey_pem(text)?
@@ -637,7 +662,7 @@ pub fn resolve_web_token(
             let text = try {
                 std.sys.Fs.read_text(token_path)?
             } catch {
-                std.sys.IoError { path: p, .. } => fail BsshError.Io { msg: "cannot read web token file: $p" },
+                std.sys.IoError { path: p, kind } => fail BsshError.Io { msg: "cannot read web token file: $p: ${io_reason(kind)}" },
                 std.Malformed { .. } => fail BsshError.Config { msg: "web token file is not valid UTF-8" },
             }
             let trimmed = text.trim()

@@ -3,9 +3,15 @@
   <img src="logo/wordmark-light.svg" alt="bssh" height="56">
 </picture>
 
-## Version 1.5.1
+## Version 1.5.2
 
-`bssh shell` now behaves like a local terminal. Ctrl-C, Tab and Backspace act in the remote shell, the remote window follows yours, you get your own login shell, and a host that restarts gives you a fresh session. The login shell needs 1.5.1 on the remote machine too. [Details](#the-terminal)
+The hub rejects malformed authorization headers and caps timeouts at 365 days. HTTP requests have 10 seconds for headers and body. Fleet probes allow 2.5 seconds to connect and use the remaining time for socket I/O. The web app shares one outstanding fleet refresh.
+
+Terminal reattachment replays output before reporting the exit code, including on a remote hub. Each PTY subscriber can queue 64 chunks. Reconnect a slow client to replay the last 256 KiB. Scrolling a full 4,000-line terminal removes only the evicted rows. The daemon wakes the PTY pump by pipe and reads process memory without starting another program.
+
+Plain exec delivers stderr while stdout is quiet. Filtered runs send the stable prefix of the first two stderr lines early and filter the rest at completion. With `--json`, a configuration or transport failure before any output returns one object with `ok`, `error` and `exit_code`. I/O errors include the OS reason.
+
+`bssh shell` behaves like a local terminal. Ctrl-C, Tab and Backspace act in the remote shell, the remote window follows yours, you get your own login shell, and a host that restarts gives you a fresh session. The login shell needs a remote daemon from 1.5.1 or later. [Details](#the-terminal)
 
 Run `bssh build -- uname -sm` with a configured host alias in place of `build`. Use `bssh exec --help` for connection options. `bssh status` reuses one authenticated connection for ping and session count. The mobile URL requires a token or passkey. JSON `web_auth` reports `disabled` when there is no listener.
 
@@ -211,7 +217,7 @@ A public address puts the login page on the internet. A private VPN is safer.
 ./bssh exec @vps --timeout 30s -- uname -a                         # parallel @group fan-out via PoolTasks
 ./bssh run @linux --timeout 2m --filter -- blood test              # parallel @group run with daemon-side log filter
 ./bssh update @linux --dry-run                                     # parallel OS update preview across @group
-./bssh pick-host --group linux --need-ram-mb 4096 --json           # <1 ms live telemetry host placement
+./bssh pick-host --group linux --os linux --arch x86_64 --need-ram-mb 4096 --json
 ./bssh run --group linux --auto-pick --workspace-lane lane-1 \
   --sync ./app:/srv/app --timeout 5m --filter -- blood test        # auto-placed, CoW-isolated per-lane agent run
 ./bssh jobs                                                        # list active/recent brokered jobs
@@ -244,6 +250,11 @@ eval "$(./bssh completion zsh)"                                    # also suppor
 
 MCP exposes `bssh_offload` (same options and report as `bssh offload --json`), `bssh_exec`, `bssh_sync`, `bssh_run` (with `group`, `auto_pick`, `need_ram_mb`, `workspace_lane`, `async`), `bssh_pick_host`, `bssh_jobs`, `bssh_cancel`, `bssh_group_run`, `bssh_clip`, `bssh_sessions`, `bssh_hosts`, `bssh_doctor`, and `bssh_fleet` — with secret redaction and `BSSH_OFF=1` fail-open.
 
+- `bssh_hosts` lists fleet, hosts, relay and configured SSH aliases in CLI order. Use `alias` to select one. The response includes `source`, `addr` and `fallback_ssh`, and omits key paths.
+- `bssh_pick_host` accepts `os` and `arch`. Each candidate reports both fields, including rejected candidates.
+- `bssh run --async` and `bssh_run` with `async: true` prepare the workspace lane and finish sync before submitting the job. Supply `sync_local` and `sync_remote` together.
+- `bssh_jobs` with `action: "logs"` returns up to 16,384 bytes per stream by default. Set `tail_bytes` to change the limit or use `0` for the full stored log.
+
 ## Local Usage Log
 
 Each finished call appends one JSON line to `~/.cache/bloodtools/telemetry.jsonl` through [btelemetry](https://github.com/vilmerfrost/btelemetry): the subcommand, the local repository folder name, duration, peak memory, stdout bytes and exit code. It never records arguments, host names, remote commands or output, and nothing leaves the machine. A `bssh HOST -- CMD` call is logged as `host-shorthand`. Long-running commands such as `daemon` and `mcp` add their line when they exit. Set `BLOODTOOLS_TELEMETRY=0` to turn it off, or `BLOODTOOLS_TELEMETRY_FILE=PATH` to move it.
@@ -252,7 +263,7 @@ Each finished call appends one JSON line to `~/.cache/bloodtools/telemetry.jsonl
 
 ```sh
 blood check && blood lint && blood test
-./bssh torture-check --all                                         # 37/37 isolated multi-daemon loopback torture checks
+./bssh torture-check --all                                         # 39/39 isolated multi-daemon loopback torture checks
 ```
 
 [Design](DESIGN.md) · [Plan](PLAN.md) · [Status](STATUS.md)

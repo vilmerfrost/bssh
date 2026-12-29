@@ -151,7 +151,7 @@ priv fn command_help(sub: str) -> str {
     if sub == "exec" { return "bssh exec [ADDR|@GROUP] [-n|--no-stdin] [--key PATH] [--cwd PATH] [--timeout DURATION] [--timeout-ms N] [--sudo] [--mux-sock PATH] [--ssh-config PATH] [--fallback-ssh] [--json] -- CMD [ARGS...]\n" }
     if sub == "run" { return "bssh run [ADDR|@GROUP] [-n|--no-stdin] [--group NAME --auto-pick] [--need-ram-mb N] [--workspace-lane LANE] [--async] [--key PATH] [--sync LOCAL:REMOTE] [--sync-delete] [--filter] [--cwd PATH] [--timeout DURATION] [--timeout-ms N] [--mux-sock PATH] [--ssh-config PATH] [--fallback-ssh] [--json] -- CMD [ARGS...]\n" }
     if sub == "update" { return "bssh update @GROUP [--dry-run] [--key PATH] [--json]\n" }
-    if sub == "pick-host" { return "bssh pick-host [--group NAME] [--need-ram-mb N] [--key PATH] [--json]\n" }
+    if sub == "pick-host" { return "bssh pick-host [--group NAME] [--need-ram-mb N] [--os linux|macos] [--arch x86_64|arm64] [--key PATH] [--json]\n" }
     if sub == "jobs" { return "bssh jobs [ADDR] [--key PATH] [--json]\n" }
     if sub == "job-logs" { return "bssh job-logs <JOB_ID> [ADDR] [--key PATH] [--json]\n" }
     if sub == "cancel" { return "bssh cancel <JOB_ID> [ADDR] [--key PATH] [--json]\n" }
@@ -483,7 +483,7 @@ priv fn cmd_doctor(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.
     if rep.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_fleet(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+priv fn cmd_fleet(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let ssh_config = ""
     let as_json = false
     let i: u64 = 1
@@ -715,8 +715,10 @@ priv fn cmd_hub(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
     0u8
 }
 
-priv fn cmd_pick_host(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { BsshError } {
+priv fn cmd_pick_host(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let group = ""
+    let os_arg = ""
+    let arch_arg = ""
     let need_ram_mb: u64 = 0
     let key_override = ""
     let as_json = false
@@ -727,6 +729,12 @@ priv fn cmd_pick_host(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.s
             group = need_val(args, mut i, "--group")?
         } else if a == "--need-ram-mb" {
             need_ram_mb = parse_u64_flag(need_val(args, mut i, "--need-ram-mb")?, "--need-ram-mb")?
+        } else if a == "--os" {
+            if !os_arg.is_empty() { fail BsshError.Config { msg: "repeated --os" } }
+            os_arg = need_val(args, mut i, a)?
+        } else if a == "--arch" {
+            if !arch_arg.is_empty() { fail BsshError.Config { msg: "repeated --arch" } }
+            arch_arg = need_val(args, mut i, a)?
         } else if a == "--key" {
             key_override = need_val(args, mut i, "--key")?
         } else if a == "--json" {
@@ -736,7 +744,8 @@ priv fn cmd_pick_host(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.s
         }
         i = i + 1
     }
-    let res = pick_best_host("", group, need_ram_mb, key_override)?
+    let (os, arch) = normalize_platform(os_arg, arch_arg)
+    let res = pick_best_host_on("", group, need_ram_mb, key_override, Platform { os, arch })?
     if as_json {
         write_stdout("${std.json.encode(res)}\n")?
     } else if res.ok {
@@ -1417,12 +1426,19 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
     }
     let eff_fb = fallback_ssh || resolved.fallback_ssh
 
+    let sync_local = ""
+    let sync_remote = ""
+    if !sync_spec.is_empty() {
+        let (sl, sr) = parse_run_sync_spec(sync_spec)?
+        sync_local = sl
+        sync_remote = sr
+    }
+    let opts = RunOptions {
+        sync_local, sync_remote, sync_delete, workspace_lane, filter, cwd, timeout_ms,
+        mux_sock, ssh_config, fallback_ssh: eff_fb, stdin_fd,
+    }
     if async_mode {
-        let jresp = run_job_submit_command(
-            resolved.addr,
-            resolved.key_path,
-            JobSubmitReq { lane: workspace_lane, cwd, timeout_ms, filter, async_mode: true, argv },
-        )?
+        let jresp = run_async(resolved.addr, resolved.key_path, opts, argv)?
         if as_json {
             write_stdout("${std.json.encode(jresp)}\n")?
         } else if jresp.ok {
@@ -1433,34 +1449,8 @@ priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Pol
         return if jresp.ok { 0u8 } else { 1u8 }
     }
 
-    let sync_local = ""
-    let sync_remote = ""
-    if !sync_spec.is_empty() {
-        let (sl, sr) = parse_run_sync_spec(sync_spec)?
-        sync_local = sl
-        sync_remote = sr
-    }
-
     let run_res: Result<RunResult, BsshError> = try {
-        run_single_flight(
-            resolved.addr,
-            resolved.key_path,
-            RunOptions {
-                sync_local,
-                sync_remote,
-                sync_delete,
-                workspace_lane,
-                filter,
-                cwd,
-                timeout_ms,
-                mux_sock,
-                ssh_config,
-                fallback_ssh: eff_fb,
-                stdin_fd,
-            },
-            argv,
-            !as_json,
-        )?
+        run_single_flight(resolved.addr, resolved.key_path, opts, argv, !as_json)?
     }
     match run_res {
         .Err(BsshError.Bypassed { reason }) => {
@@ -2365,6 +2355,25 @@ priv fn telemetry_cmd(args: [str]) -> str {
     "host-shorthand"
 }
 
+@derive(std.Json)
+priv struct CliErrorJson {
+    ok: bool,
+    error: str,
+    exit_code: u8,
+}
+
+priv fn report_error(msg: str, code: u8) -> u8 needs { std.sys.Stdio, std.sys.Env, StdoutBytes } {
+    if StdoutBytes.total() == 0 && wants_json(std.os.args()) {
+        let j = std.json.encode(CliErrorJson { ok: false, error: msg.clone(), exit_code: code })
+        try { std.sys.Stdio.write_out("$j\n")? } catch {
+            e => std.sys.Stdio.eprintln("bssh: cannot write to stdout: ${error_text(io_err(e))}"),
+        }
+    }
+    let hint = if code == 2u8 { "\nTry bssh build -- uname -sm" } else { "" }
+    std.sys.Stdio.eprintln("bssh: error: $msg$hint")
+    code
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PtyShim, btelemetry.TelemetrySys } {
         std.sys.Process.ignore_sigpipe()
@@ -2380,14 +2389,8 @@ pub fn main() -> u8 {
             let status = match res {
                 .Ok(code) => code,
                 .Err(BsshError.Policy { rule, msg }) => report_denied(rule, msg, wants_json(std.os.args())),
-                .Err(BsshError.Config { msg }) => {
-                    std.sys.Stdio.eprintln("bssh: error: $msg\nTry bssh build -- uname -sm")
-                    2u8
-                }
-                .Err(e) => {
-                    std.sys.Stdio.eprintln("bssh: error: ${error_text(e)}")
-                    1u8
-                }
+                .Err(BsshError.Config { msg }) => report_error(msg, 2u8),
+                .Err(e) => report_error(error_text(e), 1u8),
             }
             (status, StdoutBytes.total())
         }

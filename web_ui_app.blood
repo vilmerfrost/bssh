@@ -149,7 +149,12 @@ function renderPills(){
     b.setAttribute('aria-label',label+(h.reachable?'':', offline')+(on&&linkState==='wait'?', reconnecting':''));
   });
 }
-async function refreshFleet(){
+let fleetPending=null;
+function refreshFleet(){
+  if(!fleetPending)fleetPending=loadFleet().finally(()=>{fleetPending=null;});
+  return fleetPending;
+}
+async function loadFleet(){
   const data=await api('GET','/api/fleet');
   if(Array.isArray(data.hosts))fleet=data.hosts;
   if(!fleet.some(h=>h.name===host)&&fleet.length&&!ws){host=fleet[0].name;session='';}

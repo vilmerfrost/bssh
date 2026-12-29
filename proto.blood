@@ -932,6 +932,10 @@ pub fn timeout_ms_to_ns(timeout_ms: u64) -> u64 {
     capped * 1_000_000u64
 }
 
+pub fn idle_timeout_ns(seconds: u64) -> u64 {
+    std.num.min(seconds, MAX_TIMEOUT_MS / 1000u64) * 1_000_000_000u64
+}
+
 /// Computes a bounded client-side grace window above the remote command deadline so a responsive
 /// daemon can complete `SIGTERM -> grace -> SIGKILL` and return an authoritative `FT_EXEC_EXIT` (124),
 /// while still guaranteeing a hard client unblock if the peer freezes or lacks remote timeout support.
@@ -942,6 +946,11 @@ pub fn client_timeout_grace_ms(timeout_ms: u64) -> u64 {
     let half = timeout_ms / 2u64
     let bounded = std.num.min(half, 250u64)
     std.num.max(bounded, 50u64)
+}
+
+pub fn client_timeout_ns(timeout_ms: u64) -> u64 {
+    let ms = std.num.min(timeout_ms, MAX_TIMEOUT_MS)
+    timeout_ms_to_ns(ms + client_timeout_grace_ms(ms))
 }
 
 priv fn is_ascii_digits(s: str) -> bool {

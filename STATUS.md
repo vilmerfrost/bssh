@@ -1,6 +1,6 @@
 # bssh Status
 
-- **Version:** `1.5.1`
+- **Version:** `1.5.2`
 - **Toolchain:** Blood `0.0.26` (pure stdlib + portable POSIX `pty_shim.c` for macOS/Linux `openpty`/`TIOCSWINSZ`/raw terminal mode/native OS telemetry/APFS `clonefile`/process-group teardown, one pinned package, `btelemetry`, for the local usage log, `3.8 MB` release binary)
 - **v1.1 Slice 1 is complete:** host-key pinning, byte-exact PTY resume, ssh tunnels, `offload`, `cp`/`pull` and `upgrade`.
 - **v1.1 Slice 2 is complete:** stdin forwarding, `--policy` fence, contained `offload --back`, `mirror`, reverse relay, `pair-phone`, passkeys and the new web app. Details are below.
@@ -19,6 +19,11 @@
 | **v1.1 Slice 1:** Host-key pinning, PTY byte-offset resume + auto-reconnect, ssh tunnels, `offload`, `cp`/`pull`, `upgrade` | **Done** | `blood check` ok, `0` lint findings, **`40/40` tests passing**, **`27/27` torture suite**, compatible with 0.1 clients and daemons |
 | **v1.1 Slice 2:** stdin forwarding, policy fence, `offload --back`, `mirror`, `agent-connect` relay, `pair-phone`, passkeys, web app with local echo and mission control | **Done** | `blood check` ok, `0` lint findings, **`57/57` tests passing**, **`32/32` torture suite**, compatible with v1.1 Slice 1 clients and daemons |
 | **1.5.1:** raw local terminal, live window size, login shell, fresh session after a restart, waiting for a host at the start | **Done** | `blood check` ok, `0` lint findings, **`66/66` tests passing**, **`37/37` torture suite**, on macOS arm64 and Linux x86_64 |
+| **1.5.2** | Implemented | Bounded daemon I/O, PTY wakeups and queues, WebSocket exit replay, early stderr, native RSS and agent commands |
+
+## 1.5.2 verification
+
+Run the 39 loopback checks with a current release binary. Check 21 reattaches to an exited remote PTY. Check 38 verifies a silent probe, malformed headers, timeout limits, local replay, stalled HTTP clients and stderr timing. Check 39 exercises merged MCP inventory, OS and architecture selection, async lane sync, log limits and CLI errors.
 
 ## 1.5.1 Verification (Release Builds on macOS arm64 and Linux x86_64)
 

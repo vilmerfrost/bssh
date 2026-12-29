@@ -22,7 +22,8 @@ pub fn tail_text(text: str, max: u64) -> str {
             break
         }
     }
-    std.text.from_utf8_lossy(std.bytes.of_str(text)[from..text.len()])
+    while from < text.len() && !text.is_char_boundary(from) { from = from + 1 }
+    text[from..text.len()].clone()
 }
 
 priv enum JobCall {

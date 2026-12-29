@@ -150,6 +150,60 @@ pub fn feed_child_stdin(
     StdinFeedEnd {}
 }
 
+/// IoChild buffers the sibling pipe while waiting. Give stderr a turn every
+/// 25 ms even when stdout is silent. After stdout EOF, block on stderr alone.
+pub fn drain_child_output(
+    mut child: std.sys.IoChild,
+    deadline_ns: u64,
+    on_output: |bool, [u8]| -> bool,
+) -> StdinFeedEnd {
+    let buf = std.bytes.Bytes.with_capacity(16384)
+    let out_open = true
+    let err_open = true
+    while out_open || err_open {
+        let now = std.perf.now_ns()
+        if deadline_ns > 0 && now >= deadline_ns { return StdinFeedEnd { timed_out: true } }
+        let left = if deadline_ns == 0 { std.u64.MAX } else { deadline_ns - now }
+        if out_open {
+            buf.clear()
+            let slice = std.num.min(left, 25_000_000u64)
+            let rd: Result<u64, std.sys.IoError> = try { child.read_stdout_within(mut buf, slice)? }
+            match rd {
+                .Ok(n) => {
+                    out_open = n > 0
+                    if out_open && !on_output(false, buf) { return StdinFeedEnd { broken: true } }
+                }
+                .Err(e) => { if !(e.kind is .TimedOut) { return StdinFeedEnd { broken: true } } }
+            }
+        }
+        // Limit consecutive reads so a continuous stderr writer cannot starve stdout.
+        for _ in 0..64 {
+            if !err_open { break }
+            let at = std.perf.now_ns()
+            if deadline_ns > 0 && at >= deadline_ns { return StdinFeedEnd { timed_out: true } }
+            buf.clear()
+            let rd: Result<u64, std.sys.IoError> = if out_open {
+                try { child.read_stderr_within(mut buf, 0)? }
+            } else if deadline_ns > 0 {
+                try { child.read_stderr_within(mut buf, deadline_ns - at)? }
+            } else {
+                try { child.read_stderr_some(mut buf)? }
+            }
+            match rd {
+                .Ok(n) => {
+                    err_open = n > 0
+                    if err_open && !on_output(true, buf) { return StdinFeedEnd { broken: true } }
+                }
+                .Err(e) => {
+                    if !(e.kind is .TimedOut) { return StdinFeedEnd { broken: true } }
+                    break
+                }
+            }
+        }
+    }
+    StdinFeedEnd {}
+}
+
 // --- Client Side ---
 
 /// Sends one exec request with `stdin_fd` attached and relays frames until the exit frame.
@@ -317,7 +371,7 @@ priv fn exec_deadline_from(t0: u64, timeout_ms: u64, explicit_deadline_ns: u64) 
     if explicit_deadline_ns > 0 {
         explicit_deadline_ns
     } else if timeout_ms > 0 {
-        t0 + timeout_ms_to_ns(timeout_ms + client_timeout_grace_ms(timeout_ms))
+        t0 + client_timeout_ns(timeout_ms)
     } else {
         0u64
     }

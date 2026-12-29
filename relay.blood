@@ -303,7 +303,7 @@ pub fn run_relay_streams(
             let got: Result<Option<Frame>, BsshError> = try { read_encrypted_frame_within(fd, mut rbuf, mut rx, RELAY_SILENCE_MS)? }
             let .Ok(.Some(f)) = got else { break }
             if f.frame_type == FT_PORT_OPEN_REQ {
-                let ch = std.sync.Channel.new<Vec<u8>>(0)
+                let ch = std.sync.Channel.new<Vec<u8>>(64)
                 let sink = ch.sink()
                 slots.with { mut v => v.push(DaemonPortSlot { stream_id: f.stream_id, sink: move sink }) }
                 match work_ch.try_send(RelayWork { stream_id: f.stream_id, rx_ch: move ch }) {

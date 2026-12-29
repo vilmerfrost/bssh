@@ -245,8 +245,6 @@ priv fn execute_stream_request(
         return
     }
 
-    let out_buf = std.bytes.Bytes.with_capacity(8192)
-    let err_buf = std.bytes.Bytes.with_capacity(4096)
     let timed_out = false
     let net_broken = false
 
@@ -262,87 +260,12 @@ priv fn execute_stream_request(
         net_broken = end.broken
     }
 
-    // Stream stdout chunks directly while draining stderr non-blockingly and enforcing total deadline
-    while !timed_out && !net_broken {
-        out_buf.clear()
-        let rd_res: Result<u64, std.sys.IoError> = if deadline_ns > 0 {
-            let now = std.perf.now_ns()
-            if now >= deadline_ns {
-                timed_out = true
-                break
-            }
-            try { child.read_stdout_within(mut out_buf, deadline_ns - now)? }
-        } else {
-            try { child.read_stdout_some(mut out_buf)? }
-        }
-        match rd_res {
-            .Ok(n) => {
-                if n > 0 {
-                    let sres: Result<(), BsshError> = try {
-                        send_chunks_locked(fd, tx_lock, FT_EXEC_STDOUT, stream_id, out_buf)?
-                    }
-                    if sres is .Err(_) {
-                        net_broken = true
-                        break
-                    }
-                }
-                // Non-blocking stderr drain
-                err_buf.clear()
-                let erd: Result<u64, std.sys.IoError> = try { child.read_stderr_within(mut err_buf, 0)? }
-                if erd is .Ok(en) && en > 0 {
-                    if !send_chunks_best_effort(fd, tx_lock, FT_EXEC_STDERR, stream_id, err_buf) {
-                        net_broken = true
-                        break
-                    }
-                }
-                if n == 0 {
-                    break
-                }
-            }
-            .Err(ioe) => {
-                if ioe.kind is .TimedOut {
-                    timed_out = true
-                }
-                break
-            }
-        }
-    }
-
-    // Drain remaining stderr if not timed out / broken
     if !timed_out && !net_broken {
-        while true {
-            err_buf.clear()
-            let erd_res: Result<u64, std.sys.IoError> = if deadline_ns > 0 {
-                let now = std.perf.now_ns()
-                if now >= deadline_ns {
-                    timed_out = true
-                    break
-                }
-                try { child.read_stderr_within(mut err_buf, deadline_ns - now)? }
-            } else {
-                try { child.read_stderr_some(mut err_buf)? }
-            }
-            match erd_res {
-                .Ok(n) => {
-                    if n == 0 {
-                        break
-                    }
-                    let sres: Result<(), BsshError> = try {
-                        send_chunks_locked(fd, tx_lock, FT_EXEC_STDERR, stream_id, err_buf)?
-                    }
-                    if sres is .Err(_) {
-                        net_broken = true
-                        break
-                    }
-                }
-                .Err(ioe) => {
-                    if ioe.kind is .TimedOut {
-                        timed_out = true
-                    }
-                    break
-                }
-            }
-        }
+        let end = drain_child_output(mut child, deadline_ns, { is_err, data =>
+            send_chunks_best_effort(fd, tx_lock, if is_err { FT_EXEC_STDERR } else { FT_EXEC_STDOUT }, stream_id, data)
+        })
+        timed_out = end.timed_out
+        net_broken = end.broken
     }
 
     // If child closed stdout/stderr early while still running, wait up to remaining deadline so we
@@ -979,7 +902,7 @@ pub fn handle_daemon_connection(
                 let txt = std.text.from_utf8_lossy(frame.payload)
                 match (try { std.json.decode<PortOpenReq>(txt)? }) {
                     .Ok(preq) => {
-                        let pch = std.sync.Channel.new<Vec<u8>>(0)
+                        let pch = std.sync.Channel.new<Vec<u8>>(64)
                         let psink = pch.sink()
                         port_slots.with { mut v =>
                             v.push(DaemonPortSlot { stream_id: sid, sink: move psink })
@@ -1300,7 +1223,7 @@ pub fn serve_daemon_full(
             if idle_timeout_s > 0 && active_conns.load(std.sync.Ordering.Relaxed) == 0 {
                 let now = std.perf.now_ns()
                 let last = last_activity_ns.load(std.sync.Ordering.Relaxed)
-                if now >= last && (now - last) >= idle_timeout_s * 1_000_000_000u64 {
+                if now >= last && (now - last) >= idle_timeout_ns(idle_timeout_s) {
                     break
                 }
             }
@@ -1316,6 +1239,7 @@ pub fn serve_daemon_full(
             std.tasks.Task.join_ok(move jt)
         }
         pump_stop.store(true, std.sync.Ordering.Release)
+        wake_pty_pump(pty_mgr)
         std.tasks.Task.join_ok(move pty_pump)
     }
     std.sync.Channel.close_drain(move conn_ch) { move item => close_daemon_conn_work(move item) }

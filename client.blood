@@ -259,7 +259,7 @@ pub fn ClientConn.exec_direct_capture_deadline(
     let deadline_ns: u64 = if explicit_deadline_ns > 0 {
         explicit_deadline_ns
     } else if req.timeout_ms > 0 {
-        t0 + timeout_ms_to_ns(req.timeout_ms + client_timeout_grace_ms(req.timeout_ms))
+        t0 + client_timeout_ns(req.timeout_ms)
     } else {
         0u64
     }
@@ -374,7 +374,7 @@ pub fn ClientConn.exec_direct_deadline(
     let deadline_ns: u64 = if explicit_deadline_ns > 0 {
         explicit_deadline_ns
     } else if req.timeout_ms > 0 {
-        t0 + timeout_ms_to_ns(req.timeout_ms + client_timeout_grace_ms(req.timeout_ms))
+        t0 + client_timeout_ns(req.timeout_ms)
     } else {
         0u64
     }
@@ -878,7 +878,7 @@ pub fn run_mux_agent_signaled(
             if idle_timeout_s > 0 {
                 let now = std.perf.now_ns()
                 let last = last_activity_ns.load(std.sync.Ordering.Relaxed)
-                if now >= last && (now - last) >= idle_timeout_s * 1_000_000_000u64 {
+                if now >= last && (now - last) >= idle_timeout_ns(idle_timeout_s) {
                     break
                 }
             }
@@ -991,7 +991,7 @@ pub fn exec_via_mux_fd(
     defer std.sys.Net.close_quiet(move mfd)
     let t0 = std.perf.now_ns()
     let deadline_ns: u64 = if req.timeout_ms > 0 {
-        t0 + timeout_ms_to_ns(req.timeout_ms + client_timeout_grace_ms(req.timeout_ms))
+        t0 + client_timeout_ns(req.timeout_ms)
     } else {
         0u64
     }
@@ -1120,7 +1120,7 @@ pub fn run_exec_command(
     let kp = load_ed25519_keypair(key_path)?
     let conn_deadline_ns: u64 = if req.timeout_ms > 0 { t0 + timeout_ms_to_ns(req.timeout_ms) } else { 0u64 }
     let exec_deadline_ns: u64 = if req.timeout_ms > 0 {
-        t0 + timeout_ms_to_ns(req.timeout_ms + client_timeout_grace_ms(req.timeout_ms))
+        t0 + client_timeout_ns(req.timeout_ms)
     } else {
         0u64
     }

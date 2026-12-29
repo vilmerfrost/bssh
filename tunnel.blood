@@ -178,15 +178,31 @@ pub struct DaemonPortSlot {
     pub sink: std.sync.Sink<Vec<u8>>,
 }
 
-pub fn daemon_port_dispatch(slots: view Mutex<Vec<DaemonPortSlot>>, stream_id: u32, move data: Vec<u8>) {
-    slots.with { mut v =>
-        for i in 0..v.len() {
-            if v[i].stream_id == stream_id {
-                let _ = v[i].sink.try_send(move data)
-                return
+pub fn daemon_port_dispatch(slots: view Mutex<Vec<DaemonPortSlot>>, stream_id: u32, move data: Vec<u8>) needs { std.tasks.Tasks } {
+    let retry: Option<(std.sync.Sink<Vec<u8>>, Vec<u8>)> = slots.with { v =>
+        for slot in v {
+            if slot.stream_id == stream_id {
+                if slot.sink.try_send(move data) is .Err(.Full { item }) {
+                    return .Some((slot.sink.share(), move item))
+                }
+                return .None
             }
         }
+        .None
     }
+    // TCP segmentation can fill 64 slots in one burst. Keep the original
+    // sink, release the slots lock and give the writer a scheduling turn.
+    let .Some((sink, chunk)) = move retry else { return }
+    defer std.sync.Sink.release(move sink)
+    for _ in 0..32 {
+        if !pause_ms(1) { break }
+        match sink.try_send(move chunk) {
+            .Err(.Full { item }) => { chunk = move item }
+            .Err(.Closed { .. }) | .Ok(_) => return,
+        }
+    }
+    // A missing chunk would corrupt the stream. Close it on sustained overload.
+    sink.close()
 }
 
 pub fn daemon_port_close_slot(slots: view Mutex<Vec<DaemonPortSlot>>, stream_id: u32) {

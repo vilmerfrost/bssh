@@ -1,0 +1,108 @@
+namespace bssh
+
+test "v152 bearer and copy-back prefixes cannot split multibyte text" {
+    for s in ["aaaaaaé", "aaaaa€", "aaaa😀", "BEARER�", "bearer"] {
+        assert extract_bearer_token(s).is_none()
+    }
+    assert (extract_bearer_token("  BeArEr  café ") ?? "") == "café"
+    assert !back_record_prefix("M.éx")
+    assert !back_record_prefix("M.")
+    assert back_record_prefix("M./é")
+}
+
+test "v152 zero, exact, overflowing and maximum timeout inputs" {
+    assert idle_timeout_ns(0) == 0 && client_timeout_ns(0) == 0
+    assert timeout_ms_to_ns(1) == 1_000_000u64
+    assert idle_timeout_ns(5) == 5_000_000_000u64
+    let cap = timeout_ms_to_ns(MAX_TIMEOUT_MS)
+    assert timeout_ms_to_ns(18_446_744_073_710u64) == cap
+    assert client_timeout_ns(std.u64.MAX) == cap && idle_timeout_ns(std.u64.MAX) == cap
+}
+
+test "v152 I/O diagnostics retain OS-specific causes" {
+    assert error_text(io_err(std.sys.IoError { path: "peer", kind: .Other { code: std.os.ECONNREFUSED } })) == "peer: connection refused"
+    assert error_text(io_err(std.sys.IoError { path: "peer", kind: .Other { code: std.os.ECONNRESET } })) == "peer: connection reset"
+    assert error_text(io_err(std.sys.IoError { path: "peer", kind: .TimedOut })) == "peer: timed out"
+    assert error_text(io_err(std.sys.IoError { path: "file", kind: .Denied })) == "file: permission denied"
+    assert error_text(io_err(std.sys.IoError { path: "pipe", kind: .BrokenPipe })) == "pipe: broken pipe"
+}
+
+test "v152 tail bytes never expand a partial character" {
+    assert tail_text("abcé", 1) == ""
+    assert tail_text("abcé", 2) == "é"
+    assert tail_text("abc\ndef", 5) == "def"
+    assert tail_text("abc", std.u64.MAX) == "abc"
+}
+
+test "v152 bounded fanout disconnects only the lagging subscriber" {
+    let slow = std.sync.Channel.new<PtyEvent>(64)
+    let live = std.sync.Channel.new<PtyEvent>(64)
+    let subs: Vec<PtySubscriber> = Vec.new()
+    subs.push(PtySubscriber { id: 1, sink: slow.sink() })
+    subs.push(PtySubscriber { id: 2, sink: live.sink() })
+    for i in 0..65 {
+        fan_out(mut subs, PtyEvent.Data { bytes: [i.to_u8()] })
+        assert live.try_recv() is .Ok(.Data { bytes }) && bytes[0] == i.to_u8()
+    }
+    assert subs.len() == 1 && subs[0].id == 2
+    for _ in 0..64 { assert slow.try_recv().is_ok() }
+    assert slow.try_recv() is .Err(.Closed)
+    release_all_subscribers(move subs, true)
+    assert live.try_recv() is .Ok(.Killed)
+    std.sync.Channel.release(move slow)
+    std.sync.Channel.release(move live)
+}
+
+test "v152 port overload closes the stream instead of dropping a middle chunk" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ch = std.sync.Channel.new<Vec<u8>>(1)
+        let items: Vec<DaemonPortSlot> = Vec.new()
+        items.push(DaemonPortSlot { stream_id: 7u32, sink: ch.sink() })
+        let slots = Mutex.new(move items)
+        daemon_port_dispatch(slots, 7u32, [1u8])
+        scope {
+            let reader = fork {
+                let _ = pause_ms(3)
+                ch.try_recv() is .Ok(first) && first[0] == 1u8
+            }
+            daemon_port_dispatch(slots, 7u32, [2u8])
+            assert std.tasks.Task.join_ok(move reader)
+        }
+        assert ch.try_recv() is .Ok(second) && second[0] == 2u8
+        daemon_port_dispatch(slots, 7u32, [3u8])
+        daemon_port_dispatch(slots, 7u32, [4u8])
+        assert ch.try_recv() is .Ok(bytes) && bytes[0] == 3u8
+        assert ch.try_recv() is .Err(.Closed)
+        daemon_port_close_all(slots)
+        let empty = Mutex.into_inner(move slots)
+        for slot in move empty { std.sync.Sink.release(move slot.sink) }
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "v152 wake pipe interrupts idle poll and telemetry reads this process" {
+    provide { std.sys.Host, PtyShim } {
+        let mgr = Mutex.new(PtyManager.new())
+        defer PtyManager.destroy(Mutex.into_inner(move mgr))
+        let fd = mgr.with { m => m.wake_read }
+        assert fd >= 0
+        let fds: [i32; 1] = [fd]
+        let ready: [u8; 1] = [0u8]
+        assert PtyShim.poll_many(fds, 1u32, 0, mut ready) == 0
+        wake_pty_pump(mgr)
+        assert PtyShim.poll_many(fds, 1u32, 0, mut ready) == 1
+        assert ux_read_rss_kb(std.sys.Process.pid().to_i32()) > 0
+        assert ux_read_rss_kb(-1) == 0
+        for _ in 0..64 {
+            let info = collect_local_sysinfo("local", 0u32, 0u32, 1u32, false, 0)
+            assert info.mem_total_mb > 0 && info.mem_free_mb <= info.mem_total_mb
+        }
+    }
+}
+
+test "v152 async sync needs both directories before dispatch" {
+    provide { std.sys.Host } {
+        let incomplete = RunOptions { sync_local: "src" }
+        assert (try check_run(incomplete, ["true"])) is .Err(BsshError.Config { .. })
+    }
+}

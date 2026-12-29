@@ -11,6 +11,8 @@ pub const MAX_JOB_LOG_BYTES: u64 = 1_048_576
 pub struct HostCandidateScore {
     pub name: str,
     pub addr: str,
+    pub os: str,
+    pub arch: str,
     pub eligible: bool,
     pub score: i64,
     pub rtt_us: u64,
@@ -41,6 +43,8 @@ pub fn score_host_candidate(t: FleetNodeTelemetry, need_ram_mb: u64) -> HostCand
         return HostCandidateScore {
             name: t.name.clone(),
             addr: t.addr.clone(),
+            os: t.os.clone(),
+            arch: t.arch.clone(),
             eligible: false,
             score: -1_000_000i64,
             rtt_us: t.rtt_us,
@@ -56,6 +60,8 @@ pub fn score_host_candidate(t: FleetNodeTelemetry, need_ram_mb: u64) -> HostCand
         return HostCandidateScore {
             name: t.name.clone(),
             addr: t.addr.clone(),
+            os: t.os.clone(),
+            arch: t.arch.clone(),
             eligible: false,
             score: -500_000i64,
             rtt_us: t.rtt_us,
@@ -70,6 +76,8 @@ pub fn score_host_candidate(t: FleetNodeTelemetry, need_ram_mb: u64) -> HostCand
         return HostCandidateScore {
             name: t.name.clone(),
             addr: t.addr.clone(),
+            os: t.os.clone(),
+            arch: t.arch.clone(),
             eligible: false,
             score: -250_000i64,
             rtt_us: t.rtt_us,
@@ -91,6 +99,8 @@ pub fn score_host_candidate(t: FleetNodeTelemetry, need_ram_mb: u64) -> HostCand
     HostCandidateScore {
         name: t.name.clone(),
         addr: t.addr.clone(),
+        os: t.os.clone(),
+        arch: t.arch.clone(),
         eligible: true,
         score,
         rtt_us: t.rtt_us,
@@ -124,7 +134,7 @@ pub fn pick_best_host(
     group_spec: str,
     need_ram_mb: u64,
     key_override: str,
-) -> PickHostResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) -> PickHostResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
     pick_best_host_on(config_dir_override, group_spec, need_ram_mb, key_override, Platform {})?
 }
 
@@ -135,7 +145,7 @@ pub fn pick_best_host_on(
     need_ram_mb: u64,
     key_override: str,
     want: Platform,
-) -> PickHostResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+) -> PickHostResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let fence = enter_fenced()?
     let paths = resolve_bssh_paths_for(config_dir_override)
     let fleet = load_fleet_config(config_dir_override)
@@ -677,7 +687,7 @@ pub fn job_mgr_drive_to_exit(
         }
         if h.timeout_ms > 0 {
             let now = std.perf.now_ns()
-            if now >= h.started_ns && (now - h.started_ns) >= h.timeout_ms * 1_000_000u64 {
+            if now >= h.started_ns && (now - h.started_ns) >= timeout_ms_to_ns(h.timeout_ms) {
                 timed_out = true
                 break
             }
@@ -1343,7 +1353,7 @@ pub fn daemon_handle_sudo(allow_sudo: bool, req: SudoReq) -> SudoResp needs { Pt
     let timed_out = false
 
     while true {
-        if (std.perf.now_ns() - start_ns) >= tmo_ms * 1_000_000u64 {
+        if (std.perf.now_ns() - start_ns) >= timeout_ms_to_ns(tmo_ms) {
             timed_out = true
             break
         }

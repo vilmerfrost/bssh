@@ -35,8 +35,9 @@ pub struct BsshHostConfig {
     pub ssh_port: u16,
     pub fallback_ssh: bool,
     pub source: str,
-    /// `user@host[:port]` whose ssh carries the connection; already folded into `addr`.
+    /// `user@host[:port]` whose ssh carries the connection, already folded into `addr`.
     pub tunnel_ssh: str = "",
+    @std.Json(omit_empty) pub proxy_jump: str = "",
 }
 
 pub struct ResolvedTarget {
@@ -515,6 +516,7 @@ pub fn load_all_hosts(
                         ssh_port: sh.port,
                         fallback_ssh: true,
                         source: "ssh_config",
+                        proxy_jump: sh.proxy_jump.clone(),
                     })
                 }
             }
@@ -688,28 +690,8 @@ pub fn detect_tailscale_ipv4(timeout_ms: u64) -> Option<str> needs { std.sys.Fs,
     .None
 }
 
-pub fn ux_read_rss_kb(pid: i32) -> u64 needs { std.sys.Process } {
-    if pid <= 0 {
-        return 0
-    }
-    let cmd = std.sys.Command {
-        program: "ps",
-        args: ["-o", "rss=", "-p", "$pid"],
-        cwd: "",
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
-        timeout_ns: 1_500_000_000u64,
-    }
-    let out_res: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
-    let .Ok(out) = out_res else { return 0 }
-    let txt = std.text.from_utf8_lossy(out.stdout).trim()
-    let parsed: Option<u64> = try {
-        .Some(std.num.parse_u64(txt)?)
-    } catch {
-        std.Malformed { .. } => .None,
-        std.Overflow { .. } => .None,
-    }
-    parsed ?? 0u64
+pub fn ux_read_rss_kb(pid: i32) -> u64 needs { PtyShim } {
+    PtyShim.pid_rss_kb(pid)
 }
 
 /// Fast direct single encrypted ping (no mux/process spawn overhead) for health checks & fleet probes.
@@ -717,9 +699,9 @@ pub fn ping_direct_once(
     addr_str: str,
     key_path: str,
     trust: HostTrust,
-) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
     let kp = load_ed25519_keypair(key_path)?
-    let conn = dial_host(addr_str, kp, trust)?
+    let conn = dial_probe(addr_str, kp, trust)?
     let res: Result<u64, BsshError> = try { conn.ping_once()? }
     ClientConn.close(move conn)
     match res {
@@ -1645,7 +1627,7 @@ priv fn probe_single_host(
     h: BsshHostConfig,
     default_key: str,
     trust: HostTrust,
-) -> FleetHostStatus needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process } {
+) -> FleetHostStatus needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } {
     if !h.addr.is_empty() && !h.fallback_ssh {
         let key = if !h.key.is_empty() { h.key.clone() } else { default_key.clone() }
         let pr: Result<u64, BsshError> = try {
@@ -1718,7 +1700,7 @@ priv fn probe_single_host(
 pub fn run_fleet_for_config(
     config_dir_override: str,
     ssh_config_override: str,
-) -> FleetReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+) -> FleetReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } {
     let t0 = std.perf.now_ns()
     let paths = resolve_bssh_paths_for(config_dir_override)
     let targets: Vec<BsshHostConfig> = Vec.new()
@@ -1778,7 +1760,7 @@ pub fn run_fleet_for_config(
 
 pub fn run_fleet_command(
     ssh_config_override: str,
-) -> FleetReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+) -> FleetReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } {
     run_fleet_for_config("", ssh_config_override)
 }
 

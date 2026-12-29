@@ -4,6 +4,10 @@ pub const PTY_SCROLLBACK_CAP: u64 = 262_144 // 256 KB bounded ring buffer per se
 pub const PTY_MAX_SESSIONS: u64 = 64
 
 pub shareable extern service PtyShim {
+    fn pid_rss_kb(pid: i32) -> u64 = "bssh_pty_pid_rss_kb";
+    fn wake_pipe(mut writer: i32) -> i32 = "bssh_pty_wake_pipe";
+    fn wake(writer: i32) = "bssh_pty_wake";
+    fn allow_idle_reads(fd: i32) -> i32 = "bssh_pty_allow_idle_reads";
     fn spawn(
         shell_path: std.ffi.CStr,
         cwd: std.ffi.CStr,
@@ -491,6 +495,8 @@ pub struct PtySession {
 }
 
 pub struct PtyManager {
+    wake_read: i32,
+    wake_write: i32,
     /// Names whose shell is being started right now.
     opening: Set<str>,
     sessions: Vec<PtySession>,
@@ -498,8 +504,12 @@ pub struct PtyManager {
     next_sub_id: u64,
 }
 
-pub fn PtyManager.new() -> PtyManager {
+pub fn PtyManager.new() -> PtyManager needs { PtyShim } {
+    let wake_write = -1i32
+    let wake_read = PtyShim.wake_pipe(mut wake_write)
     PtyManager {
+        wake_read,
+        wake_write,
         opening: Set.new(),
         sessions: Vec.new(),
         next_session_num: 1,
@@ -635,9 +645,7 @@ priv fn pty_mgr_open_now(
                 let (seq_start, replay) = m.sessions[idx].scrollback.snapshot_from(0)
                 let sub_id = m.next_sub_id
                 m.next_sub_id = m.next_sub_id + 1
-                let ch = std.sync.Channel.new<PtyEvent>(0)
-                let sink = ch.sink()
-                m.sessions[idx].subscribers.push(PtySubscriber { id: sub_id, sink: move sink })
+                let ch = subscribe_pty(mut m.sessions[idx], sub_id)
                 let resp = PtyOpenResp {
                     ok: true,
                     name: m.sessions[idx].name.clone(),
@@ -729,7 +737,7 @@ priv fn pty_mgr_open_now(
         }
         let sub_id = m.next_sub_id
         m.next_sub_id = m.next_sub_id + 1
-        let ch = std.sync.Channel.new<PtyEvent>(0)
+        let ch = std.sync.Channel.new<PtyEvent>(64)
         let sink = ch.sink()
         let subs: Vec<PtySubscriber> = Vec.new()
         subs.push(PtySubscriber { id: sub_id, sink: move sink })
@@ -746,6 +754,7 @@ priv fn pty_mgr_open_now(
             scrollback: ScrollbackRing.new(PTY_SCROLLBACK_CAP),
             subscribers: move subs,
         })
+        PtyShim.wake(m.wake_write)
         let resp = PtyOpenResp {
             ok: true,
             name: final_name.clone(),
@@ -767,6 +776,18 @@ priv fn pty_mgr_open_now(
             }),
         )
     }
+}
+
+priv fn subscribe_pty(mut session: PtySession, id: u64) -> std.sync.Channel<PtyEvent> {
+    let ch = std.sync.Channel.new<PtyEvent>(64)
+    let sink = ch.sink()
+    if session.alive {
+        session.subscribers.push(PtySubscriber { id, sink: move sink })
+    } else {
+        let _ = sink.try_send(PtyEvent.Exited { code: session.exit_code })
+        std.sync.Sink.release(move sink)
+    }
+    move ch
 }
 
 pub fn pty_mgr_attach(
@@ -800,9 +821,7 @@ pub fn pty_mgr_attach(
         let (seq_start, replay) = m.sessions[idx].scrollback.snapshot_from(known)
         let sub_id = m.next_sub_id
         m.next_sub_id = m.next_sub_id + 1
-        let ch = std.sync.Channel.new<PtyEvent>(0)
-        let sink = ch.sink()
-        m.sessions[idx].subscribers.push(PtySubscriber { id: sub_id, sink: move sink })
+        let ch = subscribe_pty(mut m.sessions[idx], sub_id)
         let resp = PtyAttachResp {
             ok: true,
             name: m.sessions[idx].name.clone(),
@@ -929,6 +948,7 @@ pub fn pty_mgr_kill(mgr: view Mutex<PtyManager>, name: str) -> PtyKillResp needs
             let mfd = removed.master_fd
             let PtySession { subscribers, .. } = move removed
             release_all_subscribers(move subscribers, true)
+            PtyShim.wake(m.wake_write)
             .Some((pid, mfd))
         } else {
             .None
@@ -942,6 +962,8 @@ pub fn pty_mgr_kill(mgr: view Mutex<PtyManager>, name: str) -> PtyKillResp needs
 }
 
 pub fn PtyManager.destroy(move m: PtyManager) needs { PtyShim } {
+    if m.wake_read >= 0 { let _ = PtyShim.close_fd(m.wake_read) }
+    if m.wake_write >= 0 { let _ = PtyShim.close_fd(m.wake_write) }
     let PtyManager { sessions, .. } = move m
     for sess in move sessions {
         let pid = sess.child_pid
@@ -966,6 +988,7 @@ pub fn pty_mgr_kill_all(mgr: view Mutex<PtyManager>) needs { PtyShim } {
                 out.push((pid, mfd))
             }
         }
+        PtyShim.wake(m.wake_write)
         out
     }
     for p in pairs {
@@ -980,6 +1003,25 @@ priv fn find_running_idx(sessions: [PtySession], name: str, child_pid: i32) -> O
         .Some(i) if sessions[i].child_pid == child_pid && sessions[i].master_fd >= 0 => .Some(i),
         _ => .None,
     }
+}
+
+/// A full queue cannot represent the stream any more. Keep the ring for reattach.
+priv fn fan_out(mut subs: Vec<PtySubscriber>, event: PtyEvent) {
+    let i: u64 = 0
+    while i < subs.len() {
+        if subs[i].sink.try_send(event.clone()) is .Ok(_) {
+            i = i + 1
+        } else if (try { subs.pop()? }) is .Ok(last) {
+            let dropped = if i < subs.len() { std.mem.replace(mut subs[i], move last) } else { move last }
+            let PtySubscriber { sink, .. } = move dropped
+            sink.close()
+            std.sync.Sink.release(move sink)
+        }
+    }
+}
+
+pub fn wake_pty_pump(mgr: view Mutex<PtyManager>) needs { PtyShim } {
+    mgr.with { m => PtyShim.wake(m.wake_write) }
 }
 
 /// Moves up to `max_reads` pieces of terminal output into the ring and to all subscribers.
@@ -1000,9 +1042,7 @@ priv fn pump_pty_output(
                 let data_vec = read_buf[0..got.to_u64()].to_vec()
                 m.sessions[idx].last_activity_ns = std.perf.now_ns()
                 m.sessions[idx].scrollback.push(data_vec)
-                for sub in m.sessions[idx].subscribers {
-                    let _ = sub.sink.try_send(PtyEvent.Data { bytes: data_vec.clone() })
-                }
+                fan_out(mut m.sessions[idx].subscribers, PtyEvent.Data { bytes: move data_vec })
             }
             got
         }
@@ -1018,19 +1058,22 @@ priv fn pump_pty_output(
 /// fans out live output to all attached clients, and reaps exited shells with zero zombie processes!
 pub fn run_pty_pump(mgr: view Mutex<PtyManager>, stop_flag: Atomic<bool>) needs { PtyShim } {
     let read_buf: [u8; 8192] = [0u8; 8192]
-    let fds: [i32; 64] = [-1i32; 64]
-    let ready: [u8; 64] = [0u8; 64]
+    let fds: [i32; 65] = [-1i32; 65]
+    let ready: [u8; 65] = [0u8; 65]
     let ready_wait: [u8; 1] = [0u8]
+    fds[0] = mgr.with { m => m.wake_read }
+    let names: Vec<str> = Vec.with_capacity(PTY_MAX_SESSIONS)
+    let pids: Vec<i32> = Vec.with_capacity(PTY_MAX_SESSIONS)
 
     while !stop_flag.load(std.sync.Ordering.Acquire) {
-        let names: Vec<str> = Vec.new()
-        let pids: Vec<i32> = Vec.new()
+        names.clear()
+        pids.clear()
         let count: u64 = 0
 
         mgr.with { m =>
             for s in m.sessions {
                 if s.alive && s.master_fd >= 0 && count < 64 {
-                    fds[count] = s.master_fd
+                    fds[count + 1] = s.master_fd
                     names.push(s.name.clone())
                     pids.push(s.child_pid)
                     count = count + 1
@@ -1038,8 +1081,12 @@ pub fn run_pty_pump(mgr: view Mutex<PtyManager>, stop_flag: Atomic<bool>) needs 
             }
         }
 
-        let wait_ms: i32 = if count == 0 { 5i32 } else { 15i32 }
-        let prc = PtyShim.poll_many(fds, count.to_u32(), wait_ms, mut ready)
+        // Poll wakes immediately for new sessions, data, hangup or stop.
+        let wait_ms = if fds[0] < 0 { 50i32 } else { 750i32 }
+        let prc = PtyShim.poll_many(fds, (count + 1).to_u32(), wait_ms, mut ready)
+        if prc > 0 && ready[0] != 0u8 {
+            let _ = PtyShim.read_fd(fds[0], mut read_buf, 8192u32, 0)
+        }
         if count == 0 {
             continue
         }
@@ -1049,7 +1096,7 @@ pub fn run_pty_pump(mgr: view Mutex<PtyManager>, stop_flag: Atomic<bool>) needs 
             let cpid = pids[i]
             let eof = false
 
-            if prc > 0 && ready[i] != 0u8 {
+            if prc > 0 && ready[i + 1] != 0u8 {
                 eof = pump_pty_output(mgr, sname, cpid, 8, mut read_buf)
             }
 
@@ -1080,9 +1127,7 @@ pub fn run_pty_pump(mgr: view Mutex<PtyManager>, stop_flag: Atomic<bool>) needs 
                         m.sessions[idx].master_fd = -1
                         m.sessions[idx].alive = false
                         m.sessions[idx].exit_code = final_code
-                        for sub in m.sessions[idx].subscribers {
-                            let _ = sub.sink.try_send(PtyEvent.Exited { code: final_code })
-                        }
+                        fan_out(mut m.sessions[idx].subscribers, PtyEvent.Exited { code: final_code })
                         old_fd
                     } else {
                         -1i32
@@ -1267,13 +1312,15 @@ pub fn PtyClientSession.read_until(
     timeout_ms: u64,
 ) -> str needs { std.sys.Net, PtyShim } fails { BsshError } {
     let acc = std.bytes.Bytes.with_capacity(1024)
-    let deadline_ns = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let deadline_ns = std.perf.now_ns() + timeout_ms_to_ns(timeout_ms)
     let raw_fd = s.conn.fd.borrow().raw_fd()
     let fds: [i32; 1] = [raw_fd]
     let ready: [u8; 1] = [0u8]
 
-    while std.perf.now_ns() < deadline_ns {
-        let rem_ms = ((deadline_ns - std.perf.now_ns()) / 1_000_000u64)
+    while true {
+        let now = std.perf.now_ns()
+        if now >= deadline_ns { break }
+        let rem_ms = (deadline_ns - now) / 1_000_000u64
         let wait_ms = std.num.min(rem_ms, 50u64).to_i32()
         let need_poll = s.conn.rbuf.is_empty()
         if need_poll {

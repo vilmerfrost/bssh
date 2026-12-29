@@ -288,14 +288,8 @@ pub fn HubClientPool.new() -> HubClientPool {
     HubClientPool { channels: Vec.new() }
 }
 
-pub fn hub_pool_checkout(
-    pool: view Mutex<HubClientPool>,
-    host: str,
-    addr: str,
-    key_path: str,
-    trust: HostTrust,
-) -> ClientConn needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
-    let cached_opt: Option<ClientConn> = pool.with { mut p =>
+priv fn hub_take_cached(pool: view Mutex<HubClientPool>, host: str, addr: str) -> Option<ClientConn> {
+    pool.with { mut p =>
         for i in 0..p.channels.len() {
             if p.channels[i].host == host && p.channels[i].addr == addr {
                 if (try { p.channels[i].ch.try_recv()? }) is .Ok(conn) {
@@ -306,12 +300,25 @@ pub fn hub_pool_checkout(
         }
         .None
     }
-    match move cached_opt {
+}
+
+pub fn hub_pool_checkout(
+    pool: view Mutex<HubClientPool>,
+    host: str,
+    addr: str,
+    key_path: str,
+    trust: HostTrust,
+) -> ClientConn needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
+    match hub_take_cached(pool, host, addr) {
         .Some(conn) => return move conn,
         .None => (),
     }
     let kp = load_ed25519_keypair(key_path)?
-    dial_host(addr, kp, trust)?
+    let deadline = std.perf.now_ns() + 2_500_000_000u64
+    match dial_host_deadline(addr, kp, trust, deadline)? {
+        .Some(conn) => move conn,
+        .None => fail BsshError.Io { msg: "connection to $addr timed out" },
+    }
 }
 
 pub fn hub_pool_checkin(
@@ -416,7 +423,7 @@ priv fn hub_probe_remote_pooled(
     h: FleetHostConfig,
     default_key: str,
     trust: HostTrust,
-) -> FleetNodeTelemetry needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } {
+) -> FleetNodeTelemetry needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } {
     let eff_key = if !h.key.is_empty() { h.key.clone() } else { default_key.clone() }
     if h.addr.is_empty() || h.ssh_fallback {
         return FleetNodeTelemetry {
@@ -442,21 +449,26 @@ priv fn hub_probe_remote_pooled(
         }
     }
 
-    // Try warm pooled tunnel first; if stale, retry once with a fresh encrypted connection!
+    // Only retry a stale pooled connection. A cold probe gets one dial budget.
     for attempt in 0..2u64 {
-        let conn_res: Result<ClientConn, BsshError> = if attempt == 0 {
-            try { hub_pool_checkout(pool, h.name, h.addr, eff_key, trust)? }
-        } else {
-            try {
-                let kp = load_ed25519_keypair(eff_key)?
-                dial_host(h.addr, kp, trust)?
+        let cached: Option<ClientConn> = if attempt == 0 { hub_take_cached(pool, h.name, h.addr) } else { .None }
+        let conn_res: Result<ClientConn, BsshError> = match move cached {
+            .Some(c) => {
+                let _ = PtyShim.socket_limit(c.fd.borrow().raw_fd(), 2500u32)
+                .Ok(move c)
             }
+            .None if attempt == 0 => continue,
+            .None => try {
+                let kp = load_ed25519_keypair(eff_key)?
+                dial_probe(h.addr, kp, trust)?
+            },
         }
         match move conn_res {
             .Ok(conn) => {
                 let qres: Result<(SysInfo, u64), BsshError> = try { conn.query_sysinfo()? }
                 match qres {
                     .Ok(pair) => {
+                        let _ = PtyShim.socket_limit(conn.fd.borrow().raw_fd(), 0u32)
                         hub_pool_checkin(pool, h.name, h.addr, move conn)
                         let info = pair.0
                         let rtt_us = pair.1
@@ -701,9 +713,10 @@ pub fn extract_bearer_token(auth_hdr: str) -> Option<str> {
     if t.len() < 7 {
         return .None
     }
-    let prefix = t[0..7]
-    if !ascii_eq_ci(prefix, "bearer ") {
-        return .None
+    for i in 0..7 {
+        let b = t.byte(i)
+        let lower = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lower != "bearer ".byte(i) { return .None }
     }
     let tok = t[7..t.len()].trim()
     if tok.is_empty() { .None } else { .Some(tok) }
@@ -961,10 +974,22 @@ priv fn find_crlf_crlf(data: [u8]) -> Option<u64> {
     .None
 }
 
+// A slow request gets one budget across headers and body. Each short read
+// must consume that same budget instead of restarting a socket timeout.
+priv fn http_read_part(fd: std.os.Fd, mut buf: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, PtyShim } fails { BsshError } {
+    let now = std.perf.now_ns()
+    if now >= deadline || PtyShim.socket_limit(fd.borrow().raw_fd(), ((deadline - now) / 1_000_000u64 + 1).to_u32()) != 0 {
+        fail BsshError.Io { msg: "HTTP request timed out" }
+    }
+    let n = try { std.sys.Net.recv(fd, mut buf)? } catch { e => fail io_err(e) }
+    if n == 0 { fail BsshError.Proto { msg: "unexpected EOF reading HTTP request" } }
+}
+
 pub fn read_http_request(
     fd: std.os.Fd,
     mut rbuf: std.bytes.Bytes,
-) -> HttpRequest needs { std.sys.Net } fails { BsshError } {
+) -> HttpRequest needs { std.sys.Net, PtyShim } fails { BsshError } {
+    let deadline = std.perf.now_ns() + 10_000_000_000u64
     let hdr_end: Option<u64> = .None
     while true {
         if find_crlf_crlf(rbuf.view_of()) is .Some(pos) {
@@ -974,10 +999,7 @@ pub fn read_http_request(
         if rbuf.len() > WEB_MAX_HEADER_BYTES {
             fail BsshError.Proto { msg: "HTTP request headers exceed limit" }
         }
-        let n = try { std.sys.Net.recv(fd, mut rbuf)? } catch { e => fail io_err(e) }
-        if n == 0 {
-            fail BsshError.Proto { msg: "unexpected EOF reading HTTP request" }
-        }
+        http_read_part(fd, mut rbuf, deadline)?
     }
     let .Some(hend) = hdr_end else {
         fail BsshError.Proto { msg: "malformed HTTP headers" }
@@ -1033,7 +1055,7 @@ pub fn read_http_request(
         fail BsshError.Proto { msg: "HTTP body exceeds max size ($content_len)" }
     }
     let body: Vec<u8> = if content_len > 0 {
-        recv_exact_into(fd, mut rbuf, content_len)?
+        while rbuf.len() < content_len { http_read_part(fd, mut rbuf, deadline)? }
         let bb = std.bytes.Bytes.with_capacity(content_len)
         bb.push_bytes(rbuf.view_range(0, content_len))
         rbuf.consume(content_len)
@@ -1275,6 +1297,7 @@ priv fn handle_ws_pty(
     }
 
     // 7. Full-duplex WS <-> PTY bridge
+    let _ = PtyShim.allow_idle_reads(fd.borrow().raw_fd())
     defer std.sync.Channel.release(move ch)
     let done = Atomic.new(false)
     scope {
@@ -1306,6 +1329,7 @@ priv fn handle_ws_pty(
                 }
             }
             done.store(true, std.sync.Ordering.Release)
+            let _ = PtyShim.shutdown_both(fd.borrow().raw_fd())
         }
 
         // Client WS frame reader (unmasks RFC 6455 client frames, supports fragmentation & ping/pong/close)
@@ -1367,6 +1391,7 @@ priv fn handle_ws_pty(
 
         // Detach cleanly on disconnect — PTY stays alive in PtyManager for seamless reconnect!
         done.store(true, std.sync.Ordering.Release)
+        let _ = PtyShim.shutdown_both(fd.borrow().raw_fd())
         pty_mgr_detach(pty_mgr, session_name, sub_id)
         std.tasks.Task.join_ok(move fwd_task)
     }
@@ -1427,7 +1452,7 @@ priv fn handle_ws_pty_remote(
     web_token: str,
     policy: DaemonPolicy,
     last_activity_ns: Atomic<u64>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } {
     // 1. Strict Origin check (CSWSH prevention -> 403!)
     if req.header("origin") is .Some(origin_hdr) {
         let host_hdr = req.header("host") ?? ""
@@ -1467,7 +1492,7 @@ priv fn handle_ws_pty_remote(
         let _ = write_json_resp(fd, 502u16, "Bad Gateway", "", std.json.encode(WebErrJson { ok: false, error: "failed to load key for $host_name" }))
         return
     }
-    let conn_res: Result<ClientConn, BsshError> = try { dial_host(target_pair.0, kp, hub_trust(policy))? }
+    let conn_res: Result<ClientConn, BsshError> = try { dial_probe(target_pair.0, kp, hub_trust(policy))? }
     let .Ok(conn) = conn_res else {
         let _ = write_json_resp(fd, 502u16, "Bad Gateway", "", std.json.encode(WebErrJson { ok: false, error: "failed to connect to fleet host $host_name" }))
         return
@@ -1523,6 +1548,24 @@ priv fn handle_ws_pty_remote(
 
     let ws_tx_lock = Mutex.new(true)
     defer { let _ = Mutex.into_inner(move ws_tx_lock) }
+    // An exited session has only its advertised replay. Older peers send no exit frame.
+    if !att.alive {
+        let left = att.replay_bytes
+        while left > 0 {
+            let frame: Result<Frame, BsshError> = try { read_encrypted_frame(rfd, mut r_rbuf, mut r_rx)? }
+            let .Ok(fr) = frame else { return }
+            if fr.frame_type != FT_PTY_DATA || fr.stream_id != sid || fr.payload.is_empty() || fr.payload.len() > left { return }
+            if !ws_send_binary_chunks_locked(fd, ws_tx_lock, fr.payload) { return }
+            left = left - fr.payload.len()
+        }
+        let exit = std.json.encode(WsExitEventJson { r#type: "exit", code: att.exit_code })
+        let _ = ws_send_locked(fd, ws_tx_lock, WS_OP_TEXT, exit)
+        let close_body: [u8; 2] = [0x03u8, 0xE8u8]
+        let _ = ws_send_locked(fd, ws_tx_lock, WS_OP_CLOSE, close_body)
+        return
+    }
+    let _ = PtyShim.allow_idle_reads(fd.borrow().raw_fd())
+    let _ = PtyShim.allow_idle_reads(rfd.borrow().raw_fd())
     let r_tx_lock = Mutex.new(r_tx)
     defer { let _ = Mutex.into_inner(move r_tx_lock) }
     let r_rbuf_box = Mutex.new(move r_rbuf)
@@ -1557,6 +1600,7 @@ priv fn handle_ws_pty_remote(
                 }
             }
             done.store(true, std.sync.Ordering.Release)
+            let _ = PtyShim.shutdown_both(fd.borrow().raw_fd())
         }
 
         // Browser/iPhone WebSocket frames -> Encrypted Remote bssh PTY frames
@@ -1616,9 +1660,11 @@ priv fn handle_ws_pty_remote(
 
         // Detach cleanly on disconnect so remote PTY session stays 100% alive!
         done.store(true, std.sync.Ordering.Release)
+        let _ = PtyShim.socket_limit(rfd.borrow().raw_fd(), 250u32)
         let _ = send_best_effort(rfd, r_tx_lock, FT_PTY_DETACH, 0u16, sid, "")
         let _ = send_best_effort(rfd, r_tx_lock, FT_CLOSE, 0u16, 0u32, "")
-        let _ = try_shutdown_write(rfd)
+        let _ = PtyShim.shutdown_both(fd.borrow().raw_fd())
+        let _ = PtyShim.shutdown_both(rfd.borrow().raw_fd())
         std.tasks.Task.join_ok(move fwd_task)
     }
 }
@@ -1877,7 +1923,7 @@ priv fn handle_federated_hosts_api(
                 cwd: ereq.cwd.clone(),
                 stdout: std.sys.Stream.Capture,
                 stderr: std.sys.Stream.Capture,
-                timeout_ns: ereq.timeout_ms * 1_000_000u64,
+                timeout_ns: timeout_ms_to_ns(ereq.timeout_ms),
             }
             let out_res: Result<std.sys.Output, std.sys.IoError> = try { std.sys.Process.run_status(cmd)? }
             let elapsed_us = (std.perf.now_ns() - t0) / 1000u64
@@ -2044,6 +2090,31 @@ priv fn send_fleet_pulse(
     )
 }
 
+priv fn begin_http(fd: std.os.Fd, mut rbuf: std.bytes.Bytes) -> Option<HttpRequest> needs { std.sys.Net, PtyShim } {
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(fd, false)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb_ok { return .None }
+    let req_res: Result<HttpRequest, BsshError> = try {
+        read_http_request(fd, mut rbuf)?
+    }
+    let _ = PtyShim.socket_limit(fd.borrow().raw_fd(), 10_000u32)
+    let .Ok(req) = req_res else {
+        let _ = write_json_resp(
+            fd,
+            400u16,
+            "Bad Request",
+            "",
+            std.json.encode(WebErrJson { ok: false, error: "malformed HTTP request" }),
+        )
+        return .None
+    }
+    .Some(req)
+}
+
 /// Handles one incoming TCP connection on the daemon's `--web-listen` port (local + Federated Hub).
 pub fn handle_web_connection(
     move fd: std.os.Fd,
@@ -2057,31 +2128,9 @@ pub fn handle_web_connection(
     last_activity_ns: Atomic<u64>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks, PtyShim } {
     defer std.sys.Net.close_quiet(move fd)
-    let nb_ok = try {
-        std.sys.Net.set_nonblocking(fd, false)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !nb_ok {
-        return
-    }
-    last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
-
     let rbuf = std.bytes.Bytes.with_capacity(4096)
-    let req_res: Result<HttpRequest, BsshError> = try {
-        read_http_request(fd, mut rbuf)?
-    }
-    let .Ok(req) = req_res else {
-        let _ = write_json_resp(
-            fd,
-            400u16,
-            "Bad Request",
-            "",
-            std.json.encode(WebErrJson { ok: false, error: "malformed HTTP request" }),
-        )
-        return
-    }
+    let .Some(req) = begin_http(fd, mut rbuf) else { return }
+    last_activity_ns.store(std.perf.now_ns(), std.sync.Ordering.Relaxed)
 
     // 1. Static offline PWA shell routes (zero secret data; zero CDN URLs)
     if req.method == "GET" && (req.path == "/" || req.path == "/index.html") {
@@ -2727,7 +2776,7 @@ pub fn WsClientConn.read_frame_timeout(
     mut c: WsClientConn,
     timeout_ms: u64,
 ) -> Option<WsFrame> needs { std.sys.Net, PtyShim } fails { BsshError } {
-    let deadline_ns = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let deadline_ns = std.perf.now_ns() + timeout_ms_to_ns(timeout_ms)
     let raw_fd = c.fd.borrow().raw_fd()
     let fds: [i32; 1] = [raw_fd]
     let ready: [u8; 1] = [0u8]
@@ -2756,9 +2805,11 @@ pub fn WsClientConn.read_until(
     timeout_ms: u64,
 ) -> str needs { std.sys.Net, PtyShim } fails { BsshError } {
     let acc = std.bytes.Bytes.with_capacity(1024)
-    let deadline_ns = std.perf.now_ns() + timeout_ms * 1_000_000u64
-    while std.perf.now_ns() < deadline_ns {
-        let rem_ms = (deadline_ns - std.perf.now_ns()) / 1_000_000u64
+    let deadline_ns = std.perf.now_ns() + timeout_ms_to_ns(timeout_ms)
+    while true {
+        let now = std.perf.now_ns()
+        if now >= deadline_ns { break }
+        let rem_ms = (deadline_ns - now) / 1_000_000u64
         if rem_ms == 0 {
             break
         }

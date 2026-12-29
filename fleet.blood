@@ -582,13 +582,27 @@ pub fn ClientConn.query_sysinfo(mut c: ClientConn) -> (SysInfo, u64) needs { std
     (info, rtt_us)
 }
 
+/// Bound both the authenticated dial and subsequent blocking probe I/O.
+pub fn dial_probe(addr: str, kp: Ed25519Keypair, trust: HostTrust) -> ClientConn needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
+    let deadline = std.perf.now_ns() + 2_500_000_000u64
+    let .Some(conn) = dial_host_deadline(addr, kp, trust, deadline)? else {
+        fail BsshError.Io { msg: "connection to $addr timed out" }
+    }
+    let now = std.perf.now_ns()
+    if now >= deadline || PtyShim.socket_limit(conn.fd.borrow().raw_fd(), ((deadline - now) / 1_000_000u64 + 1).to_u32()) != 0 {
+        ClientConn.close(move conn)
+        fail BsshError.Io { msg: "probe of $addr timed out" }
+    }
+    move conn
+}
+
 pub fn query_host_sysinfo(
     addr_str: str,
     key_path: str,
     trust: HostTrust,
-) -> (SysInfo, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } fails { BsshError } {
+) -> (SysInfo, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } fails { BsshError } {
     let kp = load_ed25519_keypair(key_path)?
-    let conn = dial_host(addr_str, kp, trust)?
+    let conn = dial_probe(addr_str, kp, trust)?
     let res: Result<(SysInfo, u64), BsshError> = try { conn.query_sysinfo()? }
     ClientConn.close(move conn)
     match res {
@@ -601,7 +615,7 @@ priv fn probe_fleet_node_telemetry(
     h: FleetHostConfig,
     default_key: str,
     trust: HostTrust,
-) -> FleetNodeTelemetry needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs } {
+) -> FleetNodeTelemetry needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, PtyShim } {
     let eff_key = if !h.key.is_empty() { h.key.clone() } else { default_key.clone() }
     if h.addr.is_empty() || h.ssh_fallback {
         return FleetNodeTelemetry {
@@ -692,7 +706,7 @@ pub fn probe_fleet_telemetry(
     hosts: [FleetHostConfig],
     default_key: str,
     trust: HostTrust,
-) -> Vec<FleetNodeTelemetry> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+) -> Vec<FleetNodeTelemetry> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } {
     let n = hosts.len()
     let out: Vec<FleetNodeTelemetry> = Vec.with_capacity(n)
     if n == 0 {

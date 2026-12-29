@@ -1034,11 +1034,13 @@ test "client_hard_deadline_unblocks_against_stalled_handshake_socket" {
     }
 }
 
+// The complete suite includes real idle deadlines, process restarts and retry windows.
+@timeout(ms: 60_000)
 test "full_torture_suite_passes_100_percent" {
     provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
         let rep = run_torture_suite()?
         assert rep.ok
-        assert rep.passed == 37
-        assert rep.total == 37
+        assert rep.passed == 39
+        assert rep.total == 39
     }
 }
