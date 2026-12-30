@@ -143,6 +143,13 @@ pub fn hash_existing_chunks(path: str) -> Vec<[u8; 32]> needs { std.sys.Fs } fai
     }
     let file = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { e => fail io_err(e) }
     defer std.sys.Fs.close_quiet(move file)
+    hash_open_chunks(file)?
+}
+
+priv fn hash_open_chunks(file: std.os.Fd) -> Vec<[u8; 32]> needs { std.sys.Fs } fails { BsshError } {
+    let st = try { std.sys.Fs.stat_fd(file)? } catch { e => fail io_err(e) }
+    let out: Vec<[u8; 32]> = Vec.new()
+    if st.len > FILE_MAX_DELTA_CHUNKS * FILE_CHUNK_BYTES { return out }
     let buf = std.bytes.Bytes.with_capacity(FILE_CHUNK_BYTES)
     let off: u64 = 0
     while off < st.len {
@@ -221,8 +228,16 @@ priv fn ChunkSender.next_changed(
 
 // --- Receiver (daemon on upload, client on download) ---
 
+priv struct SyncUpload {
+    root: str,
+    rel: str,
+    stage: str,
+    is_exec: bool,
+}
+
 /// Rebuilds a file in `tmp_path` from received chunks plus unchanged chunks of `final_path`.
 pub struct ChunkReceiver {
+    sync: Option<SyncUpload> = .None,
     final_path: str,
     tmp_path: str,
     size: u64,
@@ -255,11 +270,17 @@ priv fn ChunkReceiver.append(mut r: ChunkReceiver, data: [u8]) needs { std.sys.F
 }
 
 /// Copies unchanged bytes `[pos, until)` from the existing destination file.
-priv fn ChunkReceiver.reuse_until(mut r: ChunkReceiver, until: u64) needs { std.sys.Fs } fails { BsshError } {
+priv fn ChunkReceiver.reuse_until(mut r: ChunkReceiver, until: u64) needs { std.sys.Fs, PtyShim } fails { BsshError } {
     if r.pos >= until {
         return
     }
-    let old = try { std.sys.Fs.open(r.final_path, std.sys.OpenHow.Read)? } catch { e => fail io_err(e) }
+    let old = if r.sync is .Some(target) {
+        let raw = sync_open_beneath(target.root, target.rel)?
+        if raw < 0i32 { fail BsshError.Sync { msg: "sync delta base disappeared" } }
+        std.os.from_raw(raw)
+    } else {
+        try { std.sys.Fs.open(r.final_path, std.sys.OpenHow.Read)? } catch { e => fail io_err(e) }
+    }
     defer std.sys.Fs.close_quiet(move old)
     let buf = std.bytes.Bytes.with_capacity(FILE_CHUNK_BYTES)
     while r.pos < until {
@@ -270,7 +291,7 @@ priv fn ChunkReceiver.reuse_until(mut r: ChunkReceiver, until: u64) needs { std.
 }
 
 /// Accepts one `index u32 || body` payload. Chunks arrive in ascending order.
-pub fn ChunkReceiver.accept(mut r: ChunkReceiver, flags: u16, payload: [u8]) needs { std.sys.Fs } fails { BsshError } {
+pub fn ChunkReceiver.accept(mut r: ChunkReceiver, flags: u16, payload: [u8]) needs { std.sys.Fs, PtyShim } fails { BsshError } {
     let cursor: u64 = 0
     let off = read_u32_at(payload, mut cursor)?.to_u64() * FILE_CHUNK_BYTES
     if off < r.pos || off >= r.size {
@@ -296,16 +317,24 @@ pub fn ChunkReceiver.accept(mut r: ChunkReceiver, flags: u16, payload: [u8]) nee
 
 pub fn ChunkReceiver.discard(r: ChunkReceiver) needs { std.sys.Fs } {
     let _ = try_remove_file(r.tmp_path)
+    if r.sync is .Some(target) { let _ = remove_stage_dir(target.stage) }
 }
 
 /// Verifies the rebuilt file end to end, makes it durable, and atomically moves it into place.
-pub fn ChunkReceiver.commit(mut r: ChunkReceiver, expected: [u8; 32]) needs { std.sys.Fs } fails { BsshError } {
+pub fn ChunkReceiver.commit(mut r: ChunkReceiver, expected: [u8; 32]) needs { std.sys.Fs, PtyShim } fails { BsshError } {
     r.reuse_until(r.size)?
     let got = r.hasher.finish()
     if !std.crypto.ct_eq_fixed(got, expected) {
         fail BsshError.Sync {
             msg: "SHA-256 mismatch, transfer rejected (expected ${std.enc.hex_32(expected)}, got ${std.enc.hex_32(got)})"
         }
+    }
+    if r.sync is .Some(target) {
+        // Rewalk at commit. A link inserted after the manifest or PUT open must fail too.
+        let rc = place_staged_file(target.root, target.rel, r.tmp_path, target.is_exec)
+        if rc != 0i32 { fail sync_path_error(target.rel, rc) }
+        r.discard()
+        return
     }
     let fd = try { std.sys.Fs.open(r.tmp_path, std.sys.OpenHow.ReadWrite)? } catch { e => fail io_err(e) }
     let synced: Result<(), std.sys.IoError> = try { std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)? }
@@ -390,7 +419,7 @@ priv fn daemon_open_put(
     stream_id: u32,
     home_dir: str,
     mut puts: Vec<FilePut>,
-) -> std.bytes.Bytes needs { std.sys.Fs } fails { BsshError } {
+) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Random, PtyShim } fails { BsshError } {
     let pos: u64 = 0
     let raw_path = read_lp_str(payload, mut pos)?
     let source_name = read_lp_str(payload, mut pos)?
@@ -398,6 +427,27 @@ priv fn daemon_open_put(
     let is_exec = read_u8_at(payload, mut pos)? != 0u8
     if source_name.is_empty() || source_name.contains("/") {
         fail BsshError.Proto { msg: "invalid source file name" }
+    }
+    if pos < payload.len() {
+        let rel = read_lp_str(payload, mut pos)?
+        if pos != payload.len() || raw_path.is_empty() || basename_of(rel) != source_name {
+            fail BsshError.Proto { msg: "invalid sync upload target" }
+        }
+        let raw = sync_open_beneath(raw_path, rel)?
+        let have: Vec<[u8; 32]> = if raw >= 0i32 {
+            let file = std.os.from_raw(raw)
+            defer std.sys.Fs.close_quiet(move file)
+            hash_open_chunks(file)?
+        } else { Vec.new() }
+        let stage = "/tmp/bssh-sync-${std.enc.hex_32(random_bytes_32()?)[0..24]}"
+        try { std.sys.Fs.create_dir_mode(stage, 0o700u32)? } catch { e => fail io_err(e) }
+        errdefer { let _ = remove_stage_dir(stage) }
+        let rx = ChunkReceiver.begin(std.path.join(stage, "file"), size, is_exec)?
+        rx.sync = .Some(SyncUpload { root: raw_path.clone(), rel: rel.clone(), stage: stage.clone(), is_exec })
+        puts.push(FilePut { stream_id, rx: move rx, err: "" })
+        let b = begin_file_reply("", std.path.join(raw_path, rel))
+        push_chunk_hashes(mut b, have)
+        return b
     }
     let dst = settle_destination(expand_remote_path(raw_path, home_dir), source_name)?
     let have = hash_existing_chunks(dst)?
@@ -446,7 +496,7 @@ pub fn daemon_handle_file_frame(
     home_dir: str,
     mut puts: Vec<FilePut>,
     frame: Frame,
-) needs { std.sys.Net, std.sys.Fs } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Random, PtyShim } {
     let sid = frame.stream_id
     if frame.frame_type == FT_FILE_PUT_OPEN_REQ {
         abandon_file_put(mut puts)
@@ -468,7 +518,8 @@ pub fn daemon_handle_file_frame(
                 fail BsshError.Sync { msg: puts[0].err.clone() }
             }
             puts[0].rx.commit(slice_to_32(frame.payload)?)?
-            puts[0].rx.final_path.clone()
+            if puts[0].rx.sync is .Some(target) { std.path.join(target.root, target.rel) }
+            else { puts[0].rx.final_path.clone() }
         }
         let reply = match res {
             .Ok(path) => {
@@ -543,6 +594,25 @@ pub fn ClientConn.put_file(
     let (real, size, is_exec) = check_source_file(local_path)?
     let file = try { std.sys.Fs.open(real, std.sys.OpenHow.Read)? } catch { e => fail io_err(e) }
     defer std.sys.Fs.close_quiet(move file)
+    c.put_open_file(file, local_path, remote_path, size, is_exec, .Copy)?
+}
+
+@derive(Copy)
+pub enum PutKind { Copy, Sync }
+
+/// Sync uses the exact root from the manifest and a separate validated relative name.
+/// Never downgrade a sync upload to a PUT that can follow destination symlinks.
+pub fn ClientConn.put_open_file(
+    mut c: ClientConn, file: std.os.Fd, local_path: str, remote_path: str,
+    size: u64, is_exec: bool, kind: PutKind,
+) -> FileCopy needs { std.sys.Net, std.sys.Fs, PtyShim } fails { BsshError } {
+    if kind is .Sync {
+        c.require_file_transfer()?
+        if (c.caps & CAP_SYNC_BENEATH) == 0u32 {
+            fail BsshError.Sync { msg: "upgrade the daemon for safe streamed sync" }
+        }
+        validate_rel_path(local_path)?
+    }
 
     let sid = c.next_stream
     c.next_stream = c.next_stream + 1u32
@@ -551,6 +621,7 @@ pub fn ClientConn.put_file(
     push_lp_str(mut req, basename_of(local_path))
     req.push_u64_be(size)
     req.push_byte(if is_exec { 1u8 } else { 0u8 })
+    if kind is .Sync { push_lp_str(mut req, local_path) }
     write_encrypted_frame(c.fd, mut c.tx, FT_FILE_PUT_OPEN_REQ, 0u16, sid, req)?
     let open = c.read_file_frame(sid)?
     let pos: u64 = 0

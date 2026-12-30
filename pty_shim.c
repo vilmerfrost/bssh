@@ -999,13 +999,9 @@ static int bssh_is_symlink_at(int dir, const char *name) {
     return fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode);
 }
 
-// Puts the regular file `src` at `base/rel` without ever following a symlink below `base`: every
-// directory is opened relative to its parent with O_NOFOLLOW, and the file is written to a fresh
-// temp name and renamed inside that directory. With `src` NULL nothing is written; the call only
-// tells whether `rel` could be placed. Returns 0 or -errno (-ELOOP: a symlink is in the way).
-int32_t bssh_pty_place_beneath(const char *base, const char *rel, const char *src, uint32_t mode) {
-    char name[256];
-    char tmp[300];
+// Return a pinned parent descriptor and a single leaf. Only the caller-selected root
+// may follow a link. Missing parents are created only for a write.
+static int bssh_parent_beneath(const char *base, const char *rel, int create, char name[256]) {
     int rc = 0;
     if (!base || !rel || !rel[0] || rel[0] == '/') return -EINVAL;
     int dir = open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -1015,7 +1011,7 @@ int32_t bssh_pty_place_beneath(const char *base, const char *rel, const char *sr
     for (;;) {
         const char *end = strchr(p, '/');
         size_t n = end ? (size_t)(end - p) : strlen(p);
-        if (n == 0 || n >= sizeof(name) || (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) {
+        if (n == 0 || n >= 256 || (n == 1 && p[0] == '.') || (n == 2 && p[0] == '.' && p[1] == '.')) {
             (void)close(dir);
             return -EINVAL;
         }
@@ -1024,16 +1020,17 @@ int32_t bssh_pty_place_beneath(const char *base, const char *rel, const char *sr
         if (!end) break;
         int next = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (next < 0 && errno == ENOENT) {
-            if (!src) {
+            if (!create) {
                 (void)close(dir);
-                return 0;
+                return -ENOENT;
             }
             if (mkdirat(dir, name, 0755) == 0 || errno == EEXIST) {
                 next = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             }
         }
         if (next < 0) {
-            rc = bssh_is_symlink_at(dir, name) ? -ELOOP : -errno;
+            rc = -errno;
+            if (bssh_is_symlink_at(dir, name)) rc = -ELOOP;
             (void)close(dir);
             return rc;
         }
@@ -1041,24 +1038,120 @@ int32_t bssh_pty_place_beneath(const char *base, const char *rel, const char *sr
         dir = next;
         p = end + 1;
     }
+    return dir;
+}
 
+static int bssh_regular_at(int dir, const char *name) {
     struct stat st;
-    if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-        if (S_ISLNK(st.st_mode)) rc = -ELOOP;
-        else if (S_ISDIR(st.st_mode)) rc = -EISDIR;
-        else if (!S_ISREG(st.st_mode)) rc = -EINVAL;
-    } else if (errno != ENOENT) {
-        rc = -errno;
+    if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return -errno;
+    if (S_ISLNK(st.st_mode)) return -ELOOP;
+    if (S_ISDIR(st.st_mode)) return -EISDIR;
+    return S_ISREG(st.st_mode) ? 0 : -EINVAL;
+}
+
+// Return an owned fd, never a pathname to reopen after checking it.
+int32_t bssh_pty_open_beneath(const char *base, const char *rel) {
+    char name[256];
+    int dir = bssh_parent_beneath(base, rel, 0, name);
+    if (dir < 0) return dir;
+    int rc = bssh_regular_at(dir, name);
+    if (!rc) {
+        int fd = openat(dir, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+        struct stat st;
+        if (fd < 0) rc = -errno;
+        else if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+            close(fd);
+            rc = -EINVAL;
+        } else rc = fd;
     }
-    if (rc != 0 || !src) {
-        (void)close(dir);
+    close(dir);
+    return rc;
+}
+
+int32_t bssh_pty_unlink_beneath(const char *base, const char *rel) {
+    char name[256];
+    int dir = bssh_parent_beneath(base, rel, 0, name);
+    if (dir < 0) return dir;
+    int rc = bssh_regular_at(dir, name);
+    if (!rc && unlinkat(dir, name, 0) < 0) rc = -errno;
+    close(dir);
+    return rc;
+}
+
+// --delete enumerates children against the open directory, even if a name changes.
+int32_t bssh_pty_sync_list(const char *base, const char *rel, uint64_t *handle) {
+    int fd;
+    if (!*rel) {
+        fd = open(base, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    } else {
+        char name[256];
+        int dir = bssh_parent_beneath(base, rel, 0, name);
+        if (dir < 0) return dir;
+        fd = openat(dir, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int saved = errno;
+        close(dir);
+        errno = saved;
+    }
+    if (fd < 0) return -errno;
+    DIR *d = fdopendir(fd);
+    if (!d) {
+        int rc = -errno;
+        close(fd);
         return rc;
     }
+    *handle = (uintptr_t)d;
+    return 0;
+}
 
-    int in = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (in < 0) {
-        rc = -errno;
-        (void)close(dir);
+int32_t bssh_pty_sync_next(uint64_t handle, uint8_t *out, uint32_t cap, int32_t *is_dir) {
+    DIR *d = (DIR *)(uintptr_t)handle;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(d);
+        if (!entry) return -errno;
+        const char *name = entry->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        struct stat st;
+        if (fstatat(dirfd(d), name, &st, AT_SYMLINK_NOFOLLOW) < 0) return -errno;
+        if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) continue;
+        size_t n = strlen(name);
+        if (n > cap) return -ENAMETOOLONG;
+        memcpy(out, name, n);
+        *is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+        return (int32_t)n;
+    }
+}
+
+void bssh_pty_sync_close(uint64_t handle) {
+    closedir((DIR *)(uintptr_t)handle);
+}
+
+static int bssh_write_all(int fd, const uint8_t *data, size_t len) {
+    while (len) {
+        ssize_t n = write(fd, data, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return n ? -errno : -EIO;
+        data += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+// A bundle supplies bytes directly. Streams and --back supply a private staged file.
+static int bssh_place(const char *base, const char *rel, const char *src,
+                      const uint8_t *data, size_t len, uint32_t mode) {
+    char name[256], tmp[300];
+    int dir = bssh_parent_beneath(base, rel, 1, name);
+    if (dir < 0) return dir;
+    int rc = bssh_regular_at(dir, name);
+    if (rc == -ENOENT) rc = 0;
+    int in = -1;
+    if (!rc && src) {
+        in = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (in < 0) rc = -errno;
+    }
+    if (rc) {
+        close(dir);
         return rc;
     }
     struct timespec now;
@@ -1068,37 +1161,43 @@ int32_t bssh_pty_place_beneath(const char *base, const char *rel, const char *sr
     if (out < 0) {
         rc = -errno;
     } else {
-        char buf[65536];
-        for (;;) {
-            ssize_t got = read(in, buf, sizeof(buf));
-            if (got < 0 && errno == EINTR) continue;
-            if (got < 0) rc = -errno;
-            if (got <= 0) break;
-            ssize_t off = 0;
-            while (off < got) {
-                ssize_t put = write(out, buf + off, (size_t)(got - off));
-                if (put < 0 && errno == EINTR) continue;
-                if (put < 0) {
-                    rc = -errno;
-                    break;
-                }
-                off += put;
+        if (!src) rc = bssh_write_all(out, data, len);
+        else {
+            uint8_t buf[65536];
+            while (!rc) {
+                ssize_t got = read(in, buf, sizeof(buf));
+                if (got < 0 && errno == EINTR) continue;
+                if (got < 0) rc = -errno;
+                if (got <= 0) break;
+                rc = bssh_write_all(out, buf, (size_t)got);
             }
-            if (rc != 0) break;
         }
-        if (rc == 0 && fsync(out) != 0) rc = -errno;
-        if (close(out) != 0 && rc == 0) rc = -errno;
-        // renameat replaces a symlink that appeared meanwhile; it never follows one.
-        if (rc == 0 && renameat(dir, tmp, dir, name) != 0) rc = -errno;
-        if (rc != 0) (void)unlinkat(dir, tmp, 0);
+        if (!rc && fsync(out) < 0) rc = -errno;
+        if (close(out) < 0 && !rc) rc = -errno;
+        if (!rc && bssh_is_symlink_at(dir, name)) rc = -ELOOP;
+        if (!rc && renameat(dir, tmp, dir, name) < 0) rc = -errno;
+        if (rc) unlinkat(dir, tmp, 0);
     }
-    (void)close(in);
-    (void)close(dir);
+    if (in >= 0) close(in);
+    close(dir);
     return rc;
 }
 
+int32_t bssh_pty_write_beneath(const char *base, const char *rel, const uint8_t *data, uint64_t len, uint32_t mode) {
+    return bssh_place(base, rel, NULL, data, len, mode);
+}
+
+int32_t bssh_pty_place_beneath(const char *base, const char *rel, const char *src, uint32_t mode) {
+    return bssh_place(base, rel, src, NULL, 0, mode);
+}
+
 int32_t bssh_pty_check_beneath(const char *base, const char *rel) {
-    return bssh_pty_place_beneath(base, rel, NULL, 0);
+    char name[256];
+    int dir = bssh_parent_beneath(base, rel, 0, name);
+    if (dir < 0) return dir == -ENOENT ? 0 : dir;
+    int rc = bssh_regular_at(dir, name);
+    close(dir);
+    return rc == -ENOENT ? 0 : rc;
 }
 
 // Writes the first address of `host` as text into `out`. Returns its length or a negative value.

@@ -285,6 +285,93 @@ priv fn copy_refused(conn_addr: str, ctx: V11Ctx, upload: bool, local: str, remo
     r is .Err(BsshError.Sync { .. })
 }
 
+// Preload an authenticated reply. The first scanned file is deliberately absent.
+// Opening it before validating the entire list would return an I/O error instead.
+priv fn check_sync_reply(root: str) needs { std.sys.Net, std.sys.Fs, PtyShim } fails { BsshError } {
+    let (listener, addr) = listen_loopback(0u16)?
+    defer std.sys.Net.close_quiet(move listener)
+    let server = parse_remote_addr(addr)?
+    let fd = try { std.sys.Net.connect(server, .None)? } catch { e => fail io_err(e) }
+    let peer = CipherState.new([1u8; 32], [2u8; 12])
+    let conn = ClientConn {
+        fd: move fd, rbuf: std.bytes.Bytes.new(), next_stream: 1u32,
+        rx: CipherState.new([1u8; 32], [2u8; 12]), tx: CipherState.new([3u8; 32], [4u8; 12]),
+    }
+    defer ClientConn.close(move conn)
+    for bad in ["../.ssh/id_rsa", ".env", "extra", "missing", "excess"] {
+        let paths: Vec<str> = ["missing", bad.clone()]
+        if bad == "excess" { paths.push("another") }
+        let reply = encode_sync_manifest_resp(SyncManifestResp {
+            needed_paths: move paths, files_deleted: 0, bytes_saved: 0, err_msg: "",
+        })
+        conn.rbuf.push_bytes(seal_frame(mut peer, FT_SYNC_MANIFEST_RESP, 0u16, conn.next_stream, reply)?)
+        let scan = LocalScanResult {
+            entries: [
+                SyncEntry { rel_path: "missing", size: 0, is_exec: false, hash: [0u8; 32] },
+                SyncEntry { rel_path: "other", size: 0, is_exec: false, hash: [0u8; 32] },
+            ], secret_fenced: 0, ignored: 0,
+        }
+        let res = try { conn.sync_scanned(root, move scan, "dst", SyncOptions {})? }
+        let .Err(BsshError.Sync { msg }) = res else { fail BsshError.Sync { msg: "unsafe reply accepted for $bad" } }
+        expect(!msg.contains("disappeared"), "reply rejected before opening the first file")?
+    }
+}
+
+// Exercise each request independently so a refusal at manifest time cannot hide
+// an unsafe PUT or bundle handler. The connection has a signed capability list.
+priv fn check_sync_containment(mut c: ClientConn, root: str)
+    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    let src = std.path.join(root, "safe-src")
+    let dst = std.path.join(root, "safe-dst")
+    let outside = std.path.join(root, "outside")
+    let victim = std.path.join(outside, "victim_big.bin")
+    let big = std.path.join(src, "big.bin")
+    let data = Vec.filled(SYNC_STREAM_FILE_RAW + 1, 42u8)
+    write_test_file(big, data, 0o755u32)?
+    write_test_file(std.path.join(src, ".GIT/hooks/pre-commit"), "ignored", 0o600u32)?
+    write_test_file(victim, "keep", 0o600u32)?
+    try {
+        std.sys.Fs.make_dir_all(dst)?
+        std.sys.Fs.symlink(outside, std.path.join(dst, "sub"))?
+        std.sys.Fs.symlink(victim, std.path.join(dst, "big.bin"))?
+    } catch { e => fail io_err(e) }
+    let scan = scan_sync_in(src, "")?
+    expect(scan.entries.len() == 1, "mixed-case git metadata excluded")?
+    let refused = try { c.sync_scanned(src, move scan, dst, SyncOptions {})? }
+    expect(refused is .Err(BsshError.Sync { .. }), "large symlink refused during sync")?
+    let file = try { std.sys.Fs.open(big, std.sys.OpenHow.Read)? } catch { e => fail io_err(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    for rel in ["big.bin", "sub/big.bin", ".GIT/hooks/pre-commit"] {
+        let single = LocalScanResult {
+            entries: [SyncEntry { rel_path: rel.clone(), hash: std.crypto.blake2s_256("keep"), is_exec: false, size: 4 }],
+            secret_fenced: 0, ignored: 0,
+        }
+        let manifest = try { c.sync_scanned(src, move single, dst, SyncOptions { dry_run: true })? }
+        expect(manifest is .Err(BsshError.Sync { .. }), "manifest refusal for $rel")?
+        let batch: Vec<SyncFileBlob> = [SyncFileBlob { rel_path: rel.clone(), is_exec: false, data: [1u8] }]
+        let bundled = try { c.send_sync_bundle(dst, move batch)? }
+        expect(bundled is .Err(BsshError.Sync { .. }), "bundle refusal for $rel")?
+        let sent = try { c.put_open_file(file, rel, dst, data.len(), true, .Sync)? }
+        expect(sent is .Err(BsshError.Sync { .. }), "stream refusal for $rel")?
+    }
+    check_sync_reply(root)?
+    try {
+        expect(std.sys.Fs.list(outside)?.len() == 1 && std.sys.Fs.read_text(victim)? == "keep", "outside intact")?
+        expect(std.sys.Fs.lstat(std.path.join(dst, "big.bin"))?.kind is .Symlink, "leaf intact")?
+        expect(!std.sys.Fs.exists(std.path.join(dst, ".GIT"))?, "no hook created")?
+        std.sys.Fs.remove(std.path.join(dst, "big.bin"))?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => fail BsshError.Sync { msg: "cannot verify sync fixtures" },
+        _ => ?,
+    }
+    let first = c.sync_scanned(src, scan_sync_in(src, "")?, dst, SyncOptions {})?
+    expect(first.files_transferred == 1, "streamed sync after removing symlink")?
+    data[1] = 43u8
+    write_test_file(big, data, 0o755u32)?
+    let delta = c.sync_scanned(src, scan_sync_in(src, "")?, dst, SyncOptions {})?
+    expect(delta.files_transferred == 1 && sha256_file(big)? == sha256_file(std.path.join(dst, "big.bin"))?, "verified sync delta")?
+}
+
 priv fn v11_offload_and_copy(ctx: V11Ctx, addr: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let proj = std.path.join(ctx.root, "v11_proj")
     write_test_file(std.path.join(proj, "src/a.txt"), "alpha\n", 0o644u32)?
@@ -354,6 +441,7 @@ priv fn v11_offload_and_copy(ctx: V11Ctx, addr: str) -> str needs { std.sys.Net,
     write_test_file(up, blob, 0o755u32)?
     let c = dial_host(addr, ctx.kp, ctx.trust)?
     let copies: Result<(FileCopy, FileCopy, FileCopy), BsshError> = try {
+        check_sync_containment(mut c, ctx.root)?
         let a = c.put_file(up, there)?
         let b = c.get_file(there, back)?
         blob[1_500_000] = blob[1_500_000] ^ 1u8
@@ -376,7 +464,7 @@ priv fn v11_offload_and_copy(ctx: V11Ctx, addr: str) -> str needs { std.sys.Net,
     expect(copy_refused(addr, ctx, false, sink, env_file)?, "download of .env to be refused")?
     expect(copy_refused(addr, ctx, true, key_copy, sink)? && copy_refused(addr, ctx, false, sink, key_copy)?, "private key content to be refused")?
     expect(!file_there(sink), "no leaked file")?
-    "0/${unwanted.len()} platform or secret files sent, warm lane (runs=2, 1 file resent), --pull SHA-256 ok, timeout=124 with 0 orphans, cp 2.5MB up+down identical (0755, delta 1/3 chunks), secrets fenced"
+    "0/${unwanted.len()} platform or secret files sent, warm lane (runs=2, 1 file resent), --pull SHA-256 ok, timeout=124 with 0 orphans, cp 2.5MB up+down identical (0755, delta 1/3 chunks), secrets fenced, sync containment verified"
 }
 
 priv fn random_test_blob(n: u64) -> Vec<u8> needs { std.sys.Random } fails { BsshError } {

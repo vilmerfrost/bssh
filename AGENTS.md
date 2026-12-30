@@ -26,6 +26,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 
 ## Repo-Specific Notes (`bssh` 1.6.0)
 - Sync uses `bsafe` on complete relative paths, including remote deletion. Keep cache lookup after the fence. Never send the private `~/.bssh-sync-cache` index. Keep writes atomic at `0600` and invalidate on device, inode, size, mtime or ctime changes.
+- Validate all requested paths against the scan before reading files or subtracting counts. Skip every ASCII case variant of `.git`. Keep sync reads, placement and deletion relative to open directories. Large sync uploads require `CAP_SYNC_BENEATH`. Never fall back to ordinary PUT. Torture check 26 exercises these boundaries.
 - Keep `bssh boat ID [-- CMD ...]` ephemeral. Use `boat --no-update exec`, reject SSH policies (77) and honor `BSSH_OFF` (78). Never add lease IDs to the fleet, host pins or telemetry.
 - Use `dial_probe` for remote session creation and attach. Restore the 10-second send timeout with `live_pty_socket` for an attached PTY. Checks 4 and 38 and the 1.6 tests cover these contracts.
 - The isolated C PTY shim lives in `pty_shim.c` (`Ffi { symbols: ["bssh_pty_*", "bssh_tty_*"] }` in `package.blood`; `bssh_tty_*` is the user's own terminal); keep macOS and Linux PTY behavior intact and run `./bssh torture-check --all --json` (`39/39` torture checks).

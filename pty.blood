@@ -75,6 +75,12 @@ pub shareable extern service PtyShim {
         argc: u32,
     ) -> i32 = "bssh_pty_reexec";
     fn check_beneath(base: std.ffi.CStr, rel: std.ffi.CStr) -> i32 = "bssh_pty_check_beneath";
+    fn open_beneath(base: std.ffi.CStr, rel: std.ffi.CStr) -> i32 = "bssh_pty_open_beneath";
+    fn unlink_beneath(base: std.ffi.CStr, rel: std.ffi.CStr) -> i32 = "bssh_pty_unlink_beneath";
+    fn write_beneath(base: std.ffi.CStr, rel: std.ffi.CStr, @ptr data: [u8], len: u64, mode: u32) -> i32 = "bssh_pty_write_beneath";
+    fn sync_list(base: std.ffi.CStr, rel: std.ffi.CStr, mut handle: u64) -> i32 = "bssh_pty_sync_list";
+    fn sync_next(handle: u64, @ptr mut out: [u8], cap: u32, mut is_dir: i32) -> i32 = "bssh_pty_sync_next";
+    fn sync_close(handle: u64) = "bssh_pty_sync_close";
     fn place_beneath(base: std.ffi.CStr, rel: std.ffi.CStr, src: std.ffi.CStr, mode: u32) -> i32 = "bssh_pty_place_beneath";
     fn resolve_host(host: std.ffi.CStr, @ptr mut out: [u8], cap: u32) -> i32 = "bssh_pty_resolve_host";
     // The user's own terminal.

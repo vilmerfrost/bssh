@@ -18,6 +18,8 @@
 
 3. **Content-Addressed Delta Sync (`bssh sync`):**
    - Computes fast file digests on both ends, diffs manifests in milliseconds, and transfers only changed chunks compressed in a single flight (respecting `.gitignore` and strict secret-file fencing).
+   - The client accepts each requested relative path once and only from its scan. Manifest comparisons, bundle writes and deletion use directory descriptors below the selected root. The daemon skips symlinks and case variants of `.git` during deletion.
+   - Above 3 MiB, the signed `CAP_SYNC_BENEATH` capability enables a trailing length-prefixed relative name on PUT open. The existing path field carries the manifest root. Sync reads delta chunks through no-follow descriptors and verifies the new file in a private stage before atomic placement. Regular `cp` keeps its existing path rules.
 
 4. **Persistent Survivable PTY Sessions (`bssh shell` / `bssh attach`) + Mobile PWA Bridge:**
    - Daemon owns lightweight PTY sessions with ring-buffer scrollback so connections survive laptop sleep, Wi-Fi <-> 5G switches, and multi-device handoff (desktop terminal <-> mobile PWA).

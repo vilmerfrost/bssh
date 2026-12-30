@@ -9,6 +9,8 @@
 
 `bssh sync ./src build:/srv/src` checks each relative path with `bsafe` before hashing. The same rules protect remote writes and `--delete`. They cover credential directories, `.kube/config`, `.envrc`, Terraform variables, backups, host keys and `web.token`, including uppercase names. A gitignore exception cannot override the fence.
 
+Sync skips local symlinks and every ASCII spelling of `.git`, including `.GIT`. The client checks the complete list of requested files against its scan before opening any file. The daemon refuses symlinks anywhere below the destination root on a requested path. Update both ends for this protection. Changed files over 3 MiB require a daemon that advertises safe streamed sync. Older daemons get an upgrade error for these files.
+
 Sync and `run --sync` reuse local BLAKE2s digests when the relative path, device, inode, size, mtime and ctime match. The two times use nanoseconds. Each source root has an atomic `0600` index under `~/.bssh-sync-cache/` (`0700`). It contains only hashed keys and digests. Sync skips the cache directory and disables caching if the directory overlaps the source. A missing or damaged index triggers fresh hashing. The daemon still checks its own files.
 
 ### Use a temporary Boat sandbox

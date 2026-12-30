@@ -330,7 +330,7 @@ priv fn run_sync_manifest_work(
     stream_id: u32,
     flags: u16,
     payload: [u8],
-) needs { std.sys.Net, std.sys.Fs } {
+) needs { std.sys.Net, std.sys.Fs, PtyShim } {
     let resp = try {
         let req = decode_sync_manifest_req(payload, flags)?
         daemon_handle_sync_manifest(req)?
@@ -352,7 +352,7 @@ priv fn run_sync_bundle_work(
     stream_id: u32,
     flags: u16,
     payload: [u8],
-) needs { std.sys.Net, std.sys.Fs } {
+) needs { std.sys.Net, std.sys.Fs, PtyShim } {
     let resp = try {
         let req = decode_sync_bundle_req(payload, flags)?
         daemon_handle_sync_bundle(req)?

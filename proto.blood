@@ -23,7 +23,9 @@ pub const CAP_NODE_CONTROL: u32 = 0x0002u32
 pub const CAP_PTY_RESUME: u32 = 0x0004u32
 pub const CAP_EXEC_STDIN: u32 = 0x0008u32
 pub const CAP_RELAY: u32 = 0x0010u32
-pub const DAEMON_CAPS: u32 = 0x001Fu32
+/// A PUT open may carry a trailing sync-relative path. The path field then names the root.
+pub const CAP_SYNC_BENEATH: u32 = 0x0020u32
+pub const DAEMON_CAPS: u32 = 0x003Fu32
 
 // Handshake frames (unencrypted, stream_id = 0)
 pub const FT_CLIENT_HELLO: u8 = 0x01u8

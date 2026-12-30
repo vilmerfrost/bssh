@@ -146,7 +146,7 @@ test "pull_specs_stay_inside_the_workspace" {
 }
 
 test "chunk_receiver_rejects_corruption_and_keeps_the_old_file" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, PtyShim } {
         let tmp = std.r#test.TempDir.with_prefix("bssh_rx_")?
         defer { let _ = close_tmp_best_effort(move tmp) }
         let dst = std.path.join(tmp.path(), "f")

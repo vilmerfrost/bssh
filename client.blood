@@ -539,6 +539,18 @@ pub fn ClientConn.send_sync_bundle(
     (resp.files_written, wire_len)
 }
 
+/// Validate the entire reply before opening even the first file or subtracting counts.
+priv fn validate_needed_paths(paths: [str], entries: Map<str, bool>, scanned: u64) fails { BsshError } {
+    if paths.len() > scanned { fail BsshError.Sync { msg: "more paths requested than scanned" } }
+    let seen: Set<str> = Set.new()
+    for rel in paths {
+        validate_rel_path(rel)?
+        if entries.lookup(rel) is .None { fail BsshError.Sync { msg: "unscanned path requested: $rel" } }
+        if seen.contains(rel) { fail BsshError.Sync { msg: "duplicate path requested: $rel" } }
+        seen.insert(rel.clone())
+    }
+}
+
 /// Sends the files of a finished `scan` of `local_dir` that `remote_dir` lacks or has differently.
 pub fn ClientConn.sync_scanned(
     mut c: ClientConn,
@@ -577,6 +589,7 @@ pub fn ClientConn.sync_scanned(
         fail BsshError.Sync { msg: "remote sync error: ${mresp.err_msg}" }
     }
 
+    validate_needed_paths(mresp.needed_paths, entry_map, files_scanned)?
     let files_transferred: u64 = 0
     let bytes_transferred: u64 = 0
     let files_skipped = files_scanned - mresp.needed_paths.len()
@@ -586,12 +599,15 @@ pub fn ClientConn.sync_scanned(
         let batch: Vec<SyncFileBlob> = Vec.new()
         let batch_raw: u64 = 0
         for rel in mresp.needed_paths {
-            let full = std.path.join(local_dir, rel)
-            let data = try { std.sys.Fs.read(full)? } catch { e => fail io_err(e) }
-            let dlen = data.len()
-            // One bundle must fit in one frame; larger files stream chunk by chunk.
-            if dlen > SYNC_STREAM_FILE_RAW && (c.caps & CAP_FILE_TRANSFER) != 0u32 {
-                let sent = c.put_file(full, std.path.join(remote_dir, rel))?
+            let raw = sync_open_beneath(local_dir, rel)?
+            if raw < 0i32 { fail BsshError.Sync { msg: "scanned file disappeared: $rel" } }
+            let file = std.os.from_raw(raw)
+            defer std.sys.Fs.close_quiet(move file)
+            let st = try { std.sys.Fs.stat_fd(file)? } catch { e => fail io_err(e) }
+            let dlen = st.len
+            let .Some(is_exec) = entry_map.lookup(rel) else { fail BsshError.Sync { msg: "missing scan entry: $rel" } }
+            if dlen > SYNC_STREAM_FILE_RAW {
+                let sent = c.put_open_file(file, rel, remote_dir, dlen, is_exec, .Sync)?
                 files_transferred = files_transferred + 1
                 bytes_transferred = bytes_transferred + sent.wire_bytes
                 continue
@@ -603,8 +619,9 @@ pub fn ClientConn.sync_scanned(
                 batch = Vec.new()
                 batch_raw = 0
             }
+            let data = try { std.sys.Fs.read_exact_at(file, 0, dlen)? } catch { e => fail io_err(e) }
             batch_raw = batch_raw + dlen
-            batch.push(SyncFileBlob { rel_path: rel.clone(), is_exec: entry_map.lookup(rel) ?? false, data: move data })
+            batch.push(SyncFileBlob { rel_path: rel.clone(), is_exec, data: move data })
         }
         if !batch.is_empty() {
             let (n, wire) = c.send_sync_bundle(remote_dir, move batch)?

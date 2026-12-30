@@ -43,12 +43,6 @@ pub fn check_back_name(rel: str) fails { BsshError } {
     if res is .Err(e) {
         fail BsshError.Sync { msg: "security: --back refused: ${error_text(e)}" }
     }
-    // macOS file systems ignore case, so `.GIT/hooks` would reach the real `.git`.
-    for seg in rel.split("/") {
-        if ascii_lower(seg) == ".git" {
-            fail BsshError.Sync { msg: "security: --back refused: forbidden path segment in: $rel" }
-        }
-    }
 }
 
 priv fn back_failure(rc: i32, rel: str) -> BsshError {
@@ -85,16 +79,19 @@ pub fn check_back_destination(base: str, rel: str, dir_ok: bool) needs { PtyShim
 /// Moves a finished download to `base/rel` through directory descriptors only.
 pub fn place_back_file(base: str, rel: str, src: str, is_exec: bool) needs { PtyShim } fails { BsshError } {
     check_back_name(rel)?
+    let rc = place_staged_file(base, rel, src, is_exec)
+    if rc != 0i32 { fail back_failure(rc, rel) }
+}
+
+/// The caller validates the relative name before placing a completed private stage file.
+priv fn place_staged_file(base: str, rel: str, src: str, is_exec: bool) -> i32 needs { PtyShim } {
     let mode = if is_exec { 0o755u32 } else { 0o644u32 }
-    let rc: i32 = provide { std.mem.Arena } {
+    provide { std.mem.Arena } {
         try {
             PtyShim.place_beneath(std.ffi.CStr.from_str(base)?, std.ffi.CStr.from_str(rel)?, std.ffi.CStr.from_str(src)?, mode)
         } catch {
             std.Malformed { .. } => 0i32 - std.os.EINVAL,
         }
-    }
-    if rc != 0i32 {
-        fail back_failure(rc, rel)
     }
 }
 
@@ -120,7 +117,7 @@ priv fn back_was_asked(rel: str, asked: [str]) -> bool {
     false
 }
 
-/// `false` leaves a stage directory behind, which holds only copies of remote files.
+/// `false` leaves a stage directory behind, which holds only staged transfer data.
 priv fn remove_stage_dir(path: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.remove_tree(path)?

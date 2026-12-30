@@ -2,7 +2,7 @@ namespace bssh
 
 pub const MAX_SYNC_BUNDLE_RAW: u64 = 32 * 1024 * 1024
 pub const SYNC_BATCH_TARGET_RAW: u64 = 2 * 1024 * 1024
-/// Files above this size go through the chunked transfer when the daemon supports it.
+/// Larger files require the signed CAP_SYNC_BENEATH extension to chunked PUT.
 pub const SYNC_STREAM_FILE_RAW: u64 = 3 * 1024 * 1024
 
 @derive(Copy, Eq)
@@ -106,7 +106,7 @@ pub fn validate_rel_path(rel: str) fails { BsshError } {
     }
     let parts = rel.split("/")
     for p in parts {
-        if p.is_empty() || p == "." || p == ".." || p == ".git" {
+        if p.is_empty() || p == "." || p == ".." || ascii_lower(p) == ".git" {
             fail BsshError.Sync { msg: "forbidden path segment in: $rel" }
         }
     }
@@ -364,7 +364,7 @@ priv fn walk_entries(
     mut ignored: u64,
 ) needs { std.sys.Fs } fails { BsshError } {
     for ent in entries {
-        if ent.name == ".git" {
+        if ascii_lower(ent.name) == ".git" {
             continue
         }
         let rel = if rel_prefix.is_empty() {
@@ -673,40 +673,68 @@ pub fn decode_sync_bundle_resp(data: [u8]) -> SyncBundleResp fails { BsshError }
 
 // --- Daemon-Side Sync Execution ---
 
+priv fn sync_path_error(rel: str, rc: i32) -> BsshError {
+    if rc == 0i32 - std.os.ELOOP {
+        return BsshError.Sync { msg: "sync refused symlink in $rel" }
+    }
+    BsshError.Sync { msg: "sync refused $rel (errno ${0i32 - rc})" }
+}
+
+/// A nonnegative result belongs to the caller. Only a missing path is a cache miss.
+priv fn sync_open_beneath(root: str, rel: str) -> i32 needs { PtyShim } fails { BsshError } {
+    validate_rel_path(rel)?
+    let rc = provide { std.mem.Arena } {
+        try {
+            PtyShim.open_beneath(std.ffi.CStr.from_str(root)?, std.ffi.CStr.from_str(rel)?)
+        } catch { std.Malformed { .. } => 0i32 - std.os.EINVAL }
+    }
+    if rc < 0i32 && rc != 0i32 - std.os.ENOENT { fail sync_path_error(rel, rc) }
+    rc
+}
+
+priv fn sync_matches(root: str, ent: SyncEntry) -> bool needs { std.sys.Fs, PtyShim } fails { BsshError } {
+    let raw = sync_open_beneath(root, ent.rel_path)?
+    if raw < 0i32 { return false }
+    let file = std.os.from_raw(raw)
+    defer std.sys.Fs.close_quiet(move file)
+    let st = try { std.sys.Fs.stat_fd(file)? } catch { e => fail io_err(e) }
+    if st.len != ent.size || ((st.mode & 0o111u16) != 0u16) != ent.is_exec { return false }
+    let data = try { std.sys.Fs.read_exact_at(file, 0, ent.size)? } catch { e => fail io_err(e) }
+    std.crypto.ct_eq_fixed(std.crypto.blake2s_256(data), ent.hash)
+}
+
 priv fn collect_remote_rel_files(
     root: str,
     rel_prefix: str,
     mut out: Vec<str>,
-) needs { std.sys.Fs } fails { BsshError } {
-    let dir_path = if rel_prefix.is_empty() { root.clone() } else { std.path.join(root, rel_prefix) }
-    let entries = try {
-        std.sys.Fs.list(dir_path)?
-    } catch {
-        e => fail io_err(e)
+) needs { PtyShim } fails { BsshError } {
+    let handle: u64 = 0
+    let rc = provide { std.mem.Arena } {
+        try {
+            PtyShim.sync_list(std.ffi.CStr.from_str(root)?, std.ffi.CStr.from_str(rel_prefix)?, mut handle)
+        } catch { std.Malformed { .. } => 0i32 - std.os.EINVAL }
     }
-    for ent in entries {
-        if ent.name == ".git" { continue }
-        let rel = if rel_prefix.is_empty() {
-            ent.name.clone()
-        } else {
-            "${rel_prefix}/${ent.name}"
-        }
+    if rc < 0i32 { fail sync_path_error(rel_prefix, rc) }
+    defer PtyShim.sync_close(handle)
+    let name = [0u8; 256]
+    let is_dir: i32 = 0i32
+    while true {
+        let n = PtyShim.sync_next(handle, mut name, 256u32, mut is_dir)
+        if n < 0i32 { fail sync_path_error(rel_prefix, n) }
+        if n == 0i32 { break }
+        let leaf = try { std.bytes.to_str(name[0..n.to_u64()])? } catch { std.Malformed { .. } => continue }
+        if ascii_lower(leaf) == ".git" { continue }
+        let rel = if rel_prefix.is_empty() { leaf.clone() } else { "${rel_prefix}/$leaf" }
         if is_secret_fenced_relpath(rel) { continue }
-        let full = std.path.join(root, rel)
-        let st = try {
-            std.sys.Fs.lstat(full)?
-        } catch {
-            e => fail io_err(e)
-        }
-        if st.kind is .Dir {
+        if is_dir != 0i32 {
             collect_remote_rel_files(root, rel, mut out)?
-        } else if st.kind is .File {
+        } else {
             out.push(move rel)
         }
     }
 }
 
-pub fn daemon_handle_sync_manifest(req: SyncManifestReq) -> SyncManifestResp needs { std.sys.Fs } fails { BsshError } {
+pub fn daemon_handle_sync_manifest(req: SyncManifestReq) -> SyncManifestResp needs { std.sys.Fs, PtyShim } fails { BsshError } {
     if req.remote_dir.is_empty() {
         fail BsshError.Sync { msg: "empty remote_dir" }
     }
@@ -723,40 +751,10 @@ pub fn daemon_handle_sync_manifest(req: SyncManifestReq) -> SyncManifestResp nee
         validate_rel_path(ent.rel_path)?
         wanted_set.insert(ent.rel_path.clone())
 
-        if !dir_exists {
+        if dir_exists && sync_matches(req.remote_dir, ent)? {
+            bytes_saved = bytes_saved + ent.size
+        } else {
             needed.push(ent.rel_path.clone())
-            continue
-        }
-        let full = std.path.join(req.remote_dir, ent.rel_path)
-        let st_opt: Option<std.sys.Stat> = try {
-            .Some(std.sys.Fs.lstat(full)?)
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
-        let .Some(st) = st_opt else {
-            needed.push(ent.rel_path.clone())
-            continue
-        }
-        if !(st.kind is .File) || st.len != ent.size {
-            needed.push(ent.rel_path.clone())
-            continue
-        }
-        let remote_exec = (st.mode & 0o111u16) != 0u16
-        if remote_exec != ent.is_exec {
-            needed.push(ent.rel_path.clone())
-            continue
-        }
-        let remote_bytes_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(full)? }
-        match remote_bytes_res {
-            .Err(_) => needed.push(ent.rel_path.clone()),
-            .Ok(rbytes) => {
-                let rhash = std.crypto.blake2s_256(rbytes)
-                if std.crypto.ct_eq_fixed(rhash, ent.hash) {
-                    bytes_saved = bytes_saved + ent.size
-                } else {
-                    needed.push(ent.rel_path.clone())
-                }
-            }
         }
     }
 
@@ -768,8 +766,12 @@ pub fn daemon_handle_sync_manifest(req: SyncManifestReq) -> SyncManifestResp nee
             if !wanted_set.contains(rf) {
                 files_deleted = files_deleted + 1
                 if !req.dry_run {
-                    let full = std.path.join(req.remote_dir, rf)
-                    try { std.sys.Fs.remove(full)? } catch { e => fail io_err(e) }
+                    let rc = provide { std.mem.Arena } {
+                        try {
+                            PtyShim.unlink_beneath(std.ffi.CStr.from_str(req.remote_dir)?, std.ffi.CStr.from_str(rf)?)
+                        } catch { std.Malformed { .. } => 0i32 - std.os.EINVAL }
+                    }
+                    if rc < 0i32 { fail sync_path_error(rf, rc) }
                 }
             }
         }
@@ -783,7 +785,7 @@ pub fn daemon_handle_sync_manifest(req: SyncManifestReq) -> SyncManifestResp nee
     }
 }
 
-pub fn daemon_handle_sync_bundle(req: SyncBundleReq) -> SyncBundleResp needs { std.sys.Fs } fails { BsshError } {
+pub fn daemon_handle_sync_bundle(req: SyncBundleReq) -> SyncBundleResp needs { std.sys.Fs, PtyShim } fails { BsshError } {
     if req.remote_dir.is_empty() {
         fail BsshError.Sync { msg: "empty remote_dir" }
     }
@@ -793,17 +795,13 @@ pub fn daemon_handle_sync_bundle(req: SyncBundleReq) -> SyncBundleResp needs { s
     let bytes_written: u64 = 0
     for f in req.files {
         validate_rel_path(f.rel_path)?
-        let full = std.path.join(req.remote_dir, f.rel_path)
-        let parent_opt: Option<str> = try {
-            .Some(std.path.parent(full)?)
-        } catch {
-            std.NotFound { .. } => .None,
-        }
-        if parent_opt is .Some(parent) && !parent.is_empty() {
-            try { std.sys.Fs.make_dir_all(parent)? } catch { e => fail io_err(e) }
-        }
         let mode = if f.is_exec { 0o755u32 } else { 0o644u32 }
-        write_file_atomic_mode(full, f.data, mode)?
+        let rc = provide { std.mem.Arena } {
+            try {
+                PtyShim.write_beneath(std.ffi.CStr.from_str(req.remote_dir)?, std.ffi.CStr.from_str(f.rel_path)?, f.data, f.data.len(), mode)
+            } catch { std.Malformed { .. } => 0i32 - std.os.EINVAL }
+        }
+        if rc < 0i32 { fail sync_path_error(f.rel_path, rc) }
         files_written = files_written + 1
         bytes_written = bytes_written + f.data.len()
     }

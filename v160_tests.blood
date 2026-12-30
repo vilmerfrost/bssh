@@ -33,7 +33,7 @@ test "cli_boat_release_policy_and_ephemeral_target" {
 }
 
 test "v160 sync fence on both ends and delete" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
         let tmp = std.r#test.TempDir.with_prefix("bssh-fence")?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.path().clone()
@@ -99,6 +99,84 @@ test "v160 sync cache hit, invalidation, private location and recovery" {
         std.sys.Fs.symlink(path, cache)?
         assert scan_sync_in(root, home)?.cache_hits == 0
         assert std.sys.Fs.read_text(path)? == "larger"
+    }
+}
+
+test "v160 sync rejects untrusted needed paths as a whole" {
+    provide { std.sys.Host, PtyShim } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh-reply")?
+        defer std.r#test.TempDir.close(move tmp)?
+        check_sync_reply(tmp.path())?
+    }
+    let entries: Map<str, bool> = Map.new()
+    entries.insert("first", false)
+    entries.insert("second", true)
+    validate_needed_paths(["second", "first"], entries, 2)?
+    for bad in ["../.ssh/id_rsa", ".env", "ignored.txt", "FIRST", "first", ".GIT/hooks/pre-commit"] {
+        let wire = encode_sync_manifest_resp(SyncManifestResp {
+            needed_paths: ["first", bad.clone()], files_deleted: 0, bytes_saved: 0, err_msg: "",
+        })
+        let reply = decode_sync_manifest_resp(wire)?
+        assert (try validate_needed_paths(reply.needed_paths, entries, 2)).is_err()
+    }
+    assert (try validate_needed_paths(["second", "first", "second"], entries, 2)).is_err()
+    assert (try validate_needed_paths(["first"], entries, 0)).is_err()
+}
+
+test "v160 sync refuses symlinks and mixed case git in both handlers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh-links")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        let dst = std.path.join(root, "dst")
+        let outside = std.path.join(root, "outside")
+        let victim = std.path.join(outside, "victim")
+        write_test_file(victim, "keep", 0o600u32)?
+        let hook = std.path.join(dst, "nested/.GIT/hooks/pre-commit")
+        write_test_file(hook, "keep", 0o600u32)?
+        std.sys.Fs.symlink(outside, std.path.join(dst, "sub"))?
+        std.sys.Fs.symlink(victim, std.path.join(dst, "leaf"))?
+        assert scan_sync_in(dst, "")?.entries.is_empty()
+        assert (try validate_rel_path("nested/.Git/hooks/pre-commit")).is_err()
+        for rel in ["sub/victim", "leaf", "nested/.GIT/hooks/pre-commit"] {
+            let entry = SyncEntry { rel_path: rel.clone(), size: 4, is_exec: false, hash: std.crypto.blake2s_256("keep") }
+            let manifest = SyncManifestReq { remote_dir: dst.clone(), entries: [move entry], delete_flag: false, dry_run: true }
+            assert (try daemon_handle_sync_manifest(manifest)).is_err()
+            let blob = SyncFileBlob { rel_path: rel.clone(), is_exec: true, data: [1u8] }
+            assert (try daemon_handle_sync_bundle(SyncBundleReq { remote_dir: dst.clone(), files: [move blob] })).is_err()
+        }
+        let deletion = daemon_handle_sync_manifest(SyncManifestReq {
+            remote_dir: dst.clone(), entries: [], delete_flag: true, dry_run: false,
+        })?
+        assert deletion.files_deleted == 0
+        assert std.sys.Fs.read_text(hook)? == "keep"
+        assert std.sys.Fs.read_text(victim)? == "keep"
+        assert std.sys.Fs.list(outside)?.len() == 1
+        assert std.sys.Fs.lstat(std.path.join(dst, "leaf"))?.kind is .Symlink
+    }
+}
+
+test "v160 sync rechecks destination after streamed PUT open" {
+    provide { std.sys.Host, PtyShim } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh-swap")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dst = std.path.join(tmp.path(), "dst")
+        let outside = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(dst)?
+        write_test_file(std.path.join(outside, "big.bin"), "keep", 0o600u32)?
+        let req = std.bytes.Bytes.with_capacity(128)
+        push_lp_str(mut req, dst)
+        push_lp_str(mut req, "big.bin")
+        req.push_u64_be(1)
+        req.push_byte(0u8)
+        push_lp_str(mut req, "sub/big.bin")
+        let puts: Vec<FilePut> = Vec.new()
+        defer abandon_file_put(mut puts)
+        let _ = daemon_open_put(req, 1u32, "", mut puts)?
+        puts[0].rx.accept(0u16, [0u8, 0u8, 0u8, 0u8, 65u8])?
+        std.sys.Fs.symlink(outside, std.path.join(dst, "sub"))?
+        assert (try puts[0].rx.commit(std.crypto.sha256("A"))).is_err()
+        assert std.sys.Fs.read_text(std.path.join(outside, "big.bin"))? == "keep"
     }
 }
 
