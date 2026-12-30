@@ -2377,6 +2377,20 @@ priv fn report_error(msg: str, code: u8) -> u8 needs { std.sys.Stdio, std.sys.En
     code
 }
 
+priv fn telemetry_outcome(code: u8) -> btelemetry.Outcome {
+    match code {
+        0 => .Ok,
+        77 => .Refused,
+        124 => .Timeout,
+        _ => .Error,
+    }
+}
+
+test "telemetry distinguishes policy denials and deadlines" {
+    assert telemetry_outcome(77) == .Refused && telemetry_outcome(124) == .Timeout
+    assert telemetry_outcome(0) == .Ok && telemetry_outcome(2) == .Error
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, PtyShim, btelemetry.TelemetrySys } {
         std.sys.Process.ignore_sigpipe()
@@ -2400,7 +2414,7 @@ pub fn main() -> u8 {
             }
             (status, StdoutBytes.total())
         }
-        btelemetry.finish_with_bytes(span, out_bytes, code)
+        btelemetry.finish_with_bytes_and_outcome(span, out_bytes, code, telemetry_outcome(code))
         code
     }
 }

@@ -24,7 +24,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bview check <url> --viewports desktop,iphone15 --a11y --json` when modifying the zero-CDN mobile PWA (`web_ui*.blood`)
 - `bloodtools doctor` to verify toolchain and installed suite health
 
-## Repo-Specific Notes (`bssh` 1.6.0)
+## Repo-Specific Notes (`bssh` 1.6.1)
 - Sync uses `bsafe` on complete relative paths, including remote deletion. Keep cache lookup after the fence. Never send the private `~/.bssh-sync-cache` index. Keep writes atomic at `0600` and invalidate on device, inode, size, mtime or ctime changes.
 - Validate all requested paths against the scan before reading files or subtracting counts. Skip every ASCII case variant of `.git`. Keep sync reads, placement and deletion relative to open directories. Large sync uploads require `CAP_SYNC_BENEATH`. Never fall back to ordinary PUT. Torture check 26 exercises these boundaries.
 - Keep `bssh boat ID [-- CMD ...]` ephemeral. Use `boat --no-update exec`, reject SSH policies (77) and honor `BSSH_OFF` (78). Never add lease IDs to the fleet, host pins or telemetry.

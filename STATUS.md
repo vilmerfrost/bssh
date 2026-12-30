@@ -1,7 +1,7 @@
 # bssh Status
 
-- **Version:** `1.6.0`
-- **Toolchain:** Blood `0.0.28` with the portable POSIX `pty_shim.c` and pinned `bsafe` and `btelemetry` 0.2.0.
+- **Version:** `1.6.1`
+- **Toolchain:** Blood `0.0.28` with the portable POSIX `pty_shim.c` and pinned `bsafe` and `btelemetry` 0.3.0.
 - **v1.1 Slice 1 is complete:** host-key pinning, byte-exact PTY resume, ssh tunnels, `offload`, `cp`/`pull` and `upgrade`.
 - **v1.1 Slice 2 is complete:** stdin forwarding, `--policy` fence, contained `offload --back`, `mirror`, reverse relay, `pair-phone`, passkeys and the new web app. Details are below.
 - **Status:** **Slice 4 Complete (Slices 0 -> 4 Shipped)** — Full Fleet Mesh Hub (`fleet.toml` declarative hosts + `@groups`, `76 µs` native OS `SYSINFO` telemetry with 0 shell spawns, parallel `@group` fan-out via `PoolTasks`), Agent Job Broker (`bssh pick-host` / `bssh run --group ... --auto-pick`, `max_jobs` concurrency caps, `bssh jobs`/`job-logs`/`cancel` with guaranteed 0-zombie process-group teardown, APFS CoW `--workspace-lane` isolated remote workspaces, daemon-enforced `--sudo` policy guard with default-deny/root-only/1-command/0-secret-echo), Federated Web Hub (`bssh hub`, pooled encrypted upstream tunnels, `/api/fleet`, `/api/hosts/:host/sessions`, `/api/hosts/:host/exec`, `/ws/pty/:host/:session`, `/api/clip`), 1-Click iPhone 15 Machine Switcher with Live Fleet Pulse Strip + silent `localStorage` auto-reconnect (`0` CDN URLs), multiplexed encrypted TCP port forwarding (`bssh port`), cross-machine clipboard (`bssh clip`), and expanded MCP (`bssh_pick_host`, `bssh_jobs`, `bssh_cancel`, `bssh_group_run`, `bssh_clip`, plus `group`/`auto_pick`/`workspace_lane` on `bssh_run`) all implemented, verified, and benchmarked on `main`.
