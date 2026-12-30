@@ -3,7 +3,7 @@
   <img src="logo/wordmark-light.svg" alt="bssh" height="56">
 </picture>
 
-## Version 1.6.1
+## Version 1.7.0
 
 Local telemetry records exit 77 as `refused` and 124 as `timeout`.
 
@@ -62,7 +62,7 @@ These come from medians of 11 runs of `true` with `bssh` 0.1.0 and OpenSSH 10.5 
 ## Build
 
 ```sh
-blood build --release -o bssh    # Blood 0.0.28 with bsafe and btelemetry 0.3.0
+blood build --release -o bssh    # Blood 0.0.28 with bsafe and btelemetry 0.4.0
 ```
 
 ## Quick Start (Zero-Flag Daily Driver)

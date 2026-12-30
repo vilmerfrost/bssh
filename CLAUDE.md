@@ -1,4 +1,4 @@
-# CLAUDE.md — `bssh` 1.6.1
+# CLAUDE.md — `bssh` 1.7.0
 
 1. **Rule #1 (`blood guide` first):** Run `blood guide`, `blood guide std`, `blood guide packages`, `blood guide ffi`, and `blood guide list` BEFORE writing Blood code. Never guess Rust or Zig syntax.
 2. **Read repo conventions:** Follow [AGENTS.md](AGENTS.md) and `../bloodtools/skills/blood-engineering/SKILL.md`.
