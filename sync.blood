@@ -22,6 +22,7 @@ pub struct LocalScanResult {
     pub entries: Vec<SyncEntry>,
     pub secret_fenced: u64,
     pub ignored: u64,
+    pub cache_hits: u64 = 0,
 }
 
 pub struct SyncManifestReq {
@@ -69,21 +70,13 @@ pub struct SyncReport {
 
 // --- Secret Fence & .gitignore Matching ---
 
-pub fn is_secret_fenced_name(name: str) -> bool {
-    if name == ".env" || name.starts_with(".env.") {
-        return true
+// Keep bssh's own keys, backups and private cache out of every transfer.
+priv fn sync_policy() -> bsafe.fence.FencePolicy {
+    bsafe.fence.FencePolicy {
+        extra_deny_globs: ["host_ed25519", "web.token", "*.bak", ".bssh-sync-cache", ".bssh-sync-*.bin*"],
     }
-    if name.ends_with(".pem") || name.ends_with(".key") || name.ends_with(".p12") || name.ends_with(".pfx") || name.ends_with(".jks") {
-        return true
-    }
-    if name == "host_ed25519" || name == "web.token" || name == "id_rsa" || name == "id_ed25519" || name == "id_ecdsa" || name == "id_dsa" {
-        return true
-    }
-    if name == "credentials.json" || name == ".netrc" || name == ".npmrc" || name == ".pypirc" {
-        return true
-    }
-    false
 }
+
 
 pub fn basename_of(rel: str) -> str {
     let i = rel.len()
@@ -97,8 +90,7 @@ pub fn basename_of(rel: str) -> str {
 }
 
 pub fn is_secret_fenced_relpath(rel: str) -> bool {
-    let base = basename_of(rel)
-    is_secret_fenced_name(base)
+    !bsafe.fence.check_path(sync_policy(), rel).is_allowed()
 }
 
 /// Validates a relative sync path against directory traversal, absolute paths, and fenced secrets.
@@ -320,9 +312,11 @@ priv struct ScannedFileMeta {
     is_exec: bool,
     /// Changes whenever the file does (inode, mtime, ctime); `bssh mirror` compares it.
     stamp: (u64, i64, i64),
+    dev: u64,
 }
 
 priv fn walk_dir_collect(
+    fence: bsafe.fence.CompiledFence,
     root: str,
     rel_prefix: str,
     rules: [IgnoreRule],
@@ -353,12 +347,13 @@ priv fn walk_dir_collect(
         for r in move own {
             all.push(move r)
         }
-        return walk_entries(root, rel_prefix, entries, all, nested, mut files, mut secret_fenced, mut ignored)?
+        return walk_entries(fence, root, rel_prefix, entries, all, nested, mut files, mut secret_fenced, mut ignored)?
     }
-    walk_entries(root, rel_prefix, entries, rules, nested, mut files, mut secret_fenced, mut ignored)?
+    walk_entries(fence, root, rel_prefix, entries, rules, nested, mut files, mut secret_fenced, mut ignored)?
 }
 
 priv fn walk_entries(
+    fence: bsafe.fence.CompiledFence,
     root: str,
     rel_prefix: str,
     entries: [std.sys.DirEntry],
@@ -388,7 +383,7 @@ priv fn walk_entries(
             continue
         }
         let is_dir = st.kind is .Dir
-        if !is_dir && is_secret_fenced_name(ent.name) {
+        if !fence.is_allowed(rel) {
             secret_fenced = secret_fenced + 1
             continue
         }
@@ -397,7 +392,7 @@ priv fn walk_entries(
             continue
         }
         if is_dir {
-            walk_dir_collect(root, rel, rules, nested, mut files, mut secret_fenced, mut ignored)?
+            walk_dir_collect(fence, root, rel, rules, nested, mut files, mut secret_fenced, mut ignored)?
         } else {
             let is_exec = (st.mode & 0o111u16) != 0u16
             files.push(ScannedFileMeta {
@@ -406,6 +401,7 @@ priv fn walk_entries(
                 size: st.len,
                 is_exec,
                 stamp: (st.inode, st.modified.ns, st.changed.ns),
+                dev: st.dev,
             })
         }
     }
@@ -451,9 +447,13 @@ pub fn load_gitignore(dir: str, base: str) -> Vec<IgnoreRule> needs { std.sys.Fs
     rules
 }
 
-/// Scans what `bssh sync` transfers: everything the root `.gitignore` and the secret fence allow.
-pub fn scan_local_dir(local_dir: str) -> LocalScanResult needs { std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
-    scan_with_rules(local_dir, load_gitignore(local_dir, ""), false)?
+pub fn scan_local_dir(local_dir: str) -> LocalScanResult needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    scan_sync_in(local_dir, std.sys.Env.var("HOME") ?? "")?
+}
+
+priv fn scan_sync_in(local_dir: str, home: str) -> LocalScanResult needs { std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    let cache = sync_cache_path(local_dir, home)
+    scan_cached(local_dir, load_gitignore(local_dir, ""), false, cache)?
 }
 
 /// Scans `local_dir` under explicit rules; `nested` also honors `.gitignore` files in subdirectories.
@@ -462,29 +462,62 @@ pub fn scan_with_rules(
     rules: [IgnoreRule],
     nested: bool,
 ) -> LocalScanResult needs { std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
+    scan_cached(local_dir, rules, nested, "")?
+}
+
+priv fn scan_cached(
+    local_dir: str, rules: [IgnoreRule], nested: bool, cache: str,
+) -> LocalScanResult needs { std.sys.Fs, std.tasks.Tasks } fails { BsshError } {
     let metas: Vec<ScannedFileMeta> = Vec.new()
     let secret_fenced: u64 = 0
     let ignored: u64 = 0
-    walk_dir_collect(local_dir, "", rules, nested, mut metas, mut secret_fenced, mut ignored)?
+    let fence = bsafe.fence.CompiledFence.new(sync_policy())
+    walk_dir_collect(fence, local_dir, "", rules, nested, mut metas, mut secret_fenced, mut ignored)?
 
+    let saved = read_sync_cache(cache)
     let entries: Vec<SyncEntry> = Vec.with_capacity(metas.len())
-    if metas.len() >= 16 {
-        let results = std.tasks.par_map(metas) { m => hash_one_file(m) }
-        for r in move results {
-            match r {
-                .Ok(ent) => entries.push(move ent),
-                .Err(e) => fail e,
+    let misses: Vec<ScannedFileMeta> = Vec.new()
+    let slots: Vec<u64> = Vec.new()
+    let keys: Vec<[u8; 32]> = Vec.new()
+    let enabled = !cache.is_empty() && metas.len() <= MAX_CACHE_FILES
+    for m in move metas {
+        if enabled {
+            let key = sync_cache_key(m)
+            keys.push(key)
+            if m.stamp.0 != 0 && m.stamp.2 != 0 {
+                if saved.lookup(std.enc.hex_32(key)) is .Some(hash) {
+                    entries.push(SyncEntry { rel_path: m.rel_path.clone(), size: m.size, is_exec: m.is_exec, hash })
+                    continue
+                }
             }
         }
+        slots.push(entries.len())
+        entries.push(SyncEntry { rel_path: "", size: 0, is_exec: false, hash: [0u8; 32] })
+        misses.push(move m)
+    }
+    let cache_hits = entries.len() - misses.len()
+    if misses.len() >= 16 {
+        let results = std.tasks.par_map(misses) { m => hash_one_file(m) }
+        let i: u64 = 0
+        for r in move results {
+            match r {
+                .Ok(ent) => entries[slots[i]] = move ent,
+                .Err(e) => fail e,
+            }
+            i = i + 1
+        }
     } else {
-        for m in metas {
-            match hash_one_file(m) {
-                .Ok(ent) => entries.push(move ent),
+        for i in 0..misses.len() {
+            match hash_one_file(misses[i]) {
+                .Ok(ent) => entries[slots[i]] = move ent,
                 .Err(e) => fail e,
             }
         }
     }
-    LocalScanResult { entries, secret_fenced, ignored }
+    if enabled && (!misses.is_empty() || saved.len() != entries.len()) {
+        write_sync_cache(cache, keys, entries)
+    }
+    LocalScanResult { entries, secret_fenced, ignored, cache_hits }
 }
 
 // --- Sync Wire Framing Encoders / Decoders ---
@@ -652,14 +685,13 @@ priv fn collect_remote_rel_files(
         e => fail io_err(e)
     }
     for ent in entries {
-        if ent.name == ".git" || is_secret_fenced_name(ent.name) {
-            continue
-        }
+        if ent.name == ".git" { continue }
         let rel = if rel_prefix.is_empty() {
             ent.name.clone()
         } else {
             "${rel_prefix}/${ent.name}"
         }
+        if is_secret_fenced_relpath(rel) { continue }
         let full = std.path.join(root, rel)
         let st = try {
             std.sys.Fs.lstat(full)?

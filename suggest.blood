@@ -11,6 +11,7 @@ pub fn all_subcommands() -> Vec<str> {
         "ls",
         "kill",
         "exec",
+        "boat",
         "run",
         "ping",
         "sync",

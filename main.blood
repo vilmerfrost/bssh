@@ -117,7 +117,7 @@ priv fn usage_text() -> str {
   bssh build --timeout 5m -- blood check
 
 Use a configured host alias in place of build.
-Run         exec run sudo ping offload jobs job-logs cancel
+Run         exec run sudo ping offload jobs job-logs cancel boat
 Transfer    cp pull sync mirror clip port
 Sessions    shell attach ls kill qr pair-phone passkeys
 Manage      up down status doctor service hosts fleet pick-host update upgrade
@@ -140,6 +140,7 @@ priv fn write_help() needs { std.sys.Stdio } fails { BsshError } {
 }
 
 priv fn command_help(sub: str) -> str {
+    if sub == "boat" { return "bssh boat SANDBOX_ID [-- CMD [ARGS...]]\nProbe with uname -sm or run via boat --no-update exec. No fleet writes. SSH policies refuse Boat (77).\n" }
     if sub == "up" { return "bssh up [--port 7722] [--web-port 7780] [--web-host AUTO|IP] [--no-web] [--json]\n" }
     if sub == "down" { return "bssh down [--json]\n" }
     if sub == "status" { return "bssh status [--json]\nThe mobile URL requires a token or passkey. JSON reports web_auth.\n" }
@@ -163,7 +164,7 @@ priv fn command_help(sub: str) -> str {
     if sub == "port" { return "bssh port <ADDR> --local 127.0.0.1:LPORT --remote 127.0.0.1:RPORT [--key PATH] [--allow-public]\n" }
     if sub == "clip" { return "bssh clip get|set [ADDR] [--text STR] [--key PATH] [--json]\n" }
     if sub == "ping" { return "bssh ping [ADDR] [--key PATH] [--count N] [--mux-sock PATH] [--json]\n" }
-    if sub == "sync" { return "bssh sync LOCAL_DIR HOST:REMOTE_DIR [--workspace-lane LANE] [--key PATH] [--delete] [--dry-run] [--json]\n" }
+    if sub == "sync" { return "bssh sync LOCAL_DIR HOST:REMOTE_DIR [--workspace-lane LANE] [--key PATH] [--delete] [--dry-run] [--json]\nbsafe excludes credentials and backups. Unchanged files reuse private hashes under ~/.bssh-sync-cache.\n" }
     if sub == "mirror" { return "bssh mirror LOCAL_DIR HOST:REMOTE_DIR [--interval-ms 250] [--once] [--key PATH] [--json]   (keep sending changes while you edit)\n" }
     if sub == "offload" { return "bssh offload HOST | --group NAME --auto-pick [--os linux|macos] [--arch x86_64|arm64] [--dir DIR] [--lane NAME] [--pull REMOTE_REL[:LOCAL]]... [--back REL[,REL]]... [--timeout DURATION] [--raw] [--need-ram-mb N] [--key PATH] [--json] (--cmd 'SCRIPT' | -- CMD [ARGS...])\n" }
     if sub == "cp" { return "bssh cp SRC DST [--key PATH] [--json]   (one side is HOST:PATH; SHA-256 verified, keeps the exec bit, refuses secrets)\n" }
@@ -2174,7 +2175,7 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
         if a == "--help" || a == "-h" {
             let page = command_help(sub)
             write_stdout(page)?
-            if page != usage_text() {
+            if sub != "boat" && page != usage_text() {
                 if sub == "exec" || sub == "run" || sub == "sudo" || sub == "offload" {
                     write_stdout("Timeout examples include 500ms, 5s, 2m and 1h. Timeout exits 124.\n")?
                 }
@@ -2190,6 +2191,8 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
         if args.len() > 1 { fail BsshError.Config { msg: "unexpected version argument: ${args[1]}" } }
         write_stdout("bssh ${BSSH_VERSION}\n")?
         0u8
+    } else if sub == "boat" {
+        cmd_boat(args)?
     } else if sub == "up" {
         cmd_up(args)?
     } else if sub == "down" {
@@ -2346,7 +2349,7 @@ priv fn telemetry_cmd(args: [str]) -> str {
     let first = args[0]
     if first == "-h" || first == "--help" || first == "help" { return "help" }
     if first == "-V" || first == "--version" || first == "version" { return "version" }
-    for known in ["exec", "run", "sudo", "ping", "offload", "jobs", "job-logs", "cancel", "cp", "pull", "sync",
+    for known in ["boat", "exec", "run", "sudo", "ping", "offload", "jobs", "job-logs", "cancel", "cp", "pull", "sync",
         "mirror", "clip", "port", "shell", "attach", "ls", "kill", "qr", "pair-phone", "passkeys", "up", "down",
         "status", "doctor", "service", "hosts", "fleet", "pick-host", "update", "upgrade", "keygen", "known-hosts",
         "daemon", "mux", "hub", "agent-connect", "completion", "mcp", "torture-check"] {
@@ -2382,6 +2385,9 @@ pub fn main() -> u8 {
             let res: Result<u8, BsshError> = try {
                 let (flags, args) = split_trust_flags(std.os.args())?
                 span.cmd = telemetry_cmd(args)
+                if span.cmd == "boat" && (flags.strict || flags.accept_new || !flags.via_ssh.is_empty()) {
+                    fail BsshError.Config { msg: "boat does not accept SSH connection flags" }
+                }
                 provide { TrustFlagEnv(flags) } {
                     dispatch(args)?
                 }

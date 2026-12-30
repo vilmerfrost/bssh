@@ -3,8 +3,12 @@ namespace bssh
 // Exercise the release entry point, including its exit status and diagnostics.
 // Build with blood build --release -o bssh before running release checks.
 priv fn cli_run(args: Vec<str>, home: str, telemetry: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let env: Vec<str> = ["PATH=${std.sys.Env.var("PATH") ?? ""}", "HOME=$home"]
-    for setting in telemetry { env.push(setting.clone()) }
+    let env: Vec<str> = ["HOME=$home"]
+    let path = "PATH=${std.sys.Env.var("PATH") ?? ""}"
+    for setting in telemetry {
+        if setting.starts_with("PATH=") { path = setting.clone() } else { env.push(setting.clone()) }
+    }
+    env.push(move path)
     std.sys.Process.run_status(std.sys.Command {
         program: "./bssh", args: args.clone(), cwd: "", env: .Some(env),
         stdout: .Capture, stderr: .Capture, timeout_ns: 5000000000u64,
@@ -25,10 +29,10 @@ priv fn cli_probe(args: Vec<str>, expected: u8) -> str needs { std.sys.Env, std.
 test "cli_contract_bssh" {
     provide { std.sys.Host } {
         if std.sys.Fs.exists("./bssh")? {
-            assert cli_probe(["--version"], 0u8)?.trim() == "bssh 1.5.2"
+            assert cli_probe(["--version"], 0u8)?.trim() == "bssh 1.6.0"
             let help = cli_probe(["--help"], 0u8)?
             assert help.contains("raw ssh/scp for fast multiplexed remote builds") && help.contains("build -- uname -sm")
-            for sub in "exec run sudo ping offload jobs job-logs cancel cp pull sync mirror clip port shell attach ls kill qr pair-phone passkeys up down status doctor service hosts fleet pick-host update upgrade keygen known-hosts daemon mux hub agent-connect completion mcp torture-check version".split(" ") {
+            for sub in "boat exec run sudo ping offload jobs job-logs cancel cp pull sync mirror clip port shell attach ls kill qr pair-phone passkeys up down status doctor service hosts fleet pick-host update upgrade keygen known-hosts daemon mux hub agent-connect completion mcp torture-check version".split(" ") {
                 assert !cli_probe([sub.clone(), "--help"], 0u8)?.is_empty()
                 assert cli_probe([sub.clone(), "--bogus"], 2u8)?.contains("--bogus")
             }

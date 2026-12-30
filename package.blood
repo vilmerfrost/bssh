@@ -1,6 +1,7 @@
 Package {
     name: "bssh"
-    version: "1.5.2"
+    version: "1.6.0"
+    toolchain: "0.0.28"
     entry: "bssh.main"
     ffi: Ffi {
         symbols: ["bssh_pty_*", "bssh_tty_*"]
@@ -10,8 +11,13 @@ Package {
     }
     deps: [
         Dep {
+            name: "bsafe"
+            source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "839f35092bdcdc82355c5e0a6dfef49075e0d879" }
+            caps: [.Fs]
+        }
+        Dep {
             name: "btelemetry"
-            source: .Git { url: "https://github.com/vilmerfrost/btelemetry.git", rev: "eadbecc12be38da4d1345de07addf2e2ac8194b0" }
+            source: .Git { url: "https://github.com/vilmerfrost/btelemetry.git", rev: "ad4e056526c23d89d77528fbc64b3ecd3861dc85" }
             caps: [.Clock, .Env, .Fs]
             allow_ffi: true
         }

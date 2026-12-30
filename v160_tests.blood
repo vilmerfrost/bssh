@@ -1,0 +1,125 @@
+namespace bssh
+
+test "v160 boat explicit lease, readiness and quoting" {
+    let target = boat_target("bx_test1234")?
+    assert boat_exec_args(target, [])? == ["--no-update", "exec", "bx_test1234", "--", "uname", "-sm"]
+    let args = boat_exec_args(target, ["printf", "%s", "a b", "a'b", "; exit 7"])?
+    assert args.len() == 5 && args[4] == format_remote_shell_cmd("", ["printf", "%s", "a b", "a'b", "; exit 7"])
+    for bad in ["", "--help", "current", "self", "../box", "a b", "a;b", "a/b"] {
+        assert (try boat_target(bad)).is_err()
+    }
+    assert telemetry_cmd(["boat", "bx_test1234"]) == "boat"
+    assert all_subcommands().contains("boat")
+}
+
+test "cli_boat_release_policy_and_ephemeral_target" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh-lease")?
+        defer std.r#test.TempDir.close(move tmp)?
+        if std.sys.Fs.exists("./bssh")? {
+            let rule = std.path.join(tmp.path(), "policy.toml")
+            write_file_atomic_mode(rule, "allowed_hosts = [\"bx_test1234\"]\n", 0o600u32)?
+            let cmd: Vec<str> = ["boat", "bx_test1234"]
+            let stub = std.path.join(tmp.path(), "boat")
+            write_file_atomic_mode(stub, "#!/bin/sh\nprintf '%s\\n' \"$$@\"\nexit 9\n", 0o700u32)?
+            let env: Vec<str> = ["PATH=${tmp.path()}", "BLOODTOOLS_TELEMETRY=0"]
+            let run = cli_run(cmd, tmp.path(), env)?
+            assert cli_code(run) == 9u8 && run.stdout == "--no-update\nexec\nbx_test1234\n--\nuname\n-sm\n"
+            assert cli_code(cli_run(cmd, tmp.path(), ["PATH=${tmp.path()}", "BSSH_OFF=1", "BLOODTOOLS_TELEMETRY=0"])?) == 78u8
+            assert cli_code(cli_run(cmd, tmp.path(), ["PATH=${tmp.path()}", "BSSH_POLICY=$rule", "BLOODTOOLS_TELEMETRY=0"])?) == 77u8
+            assert std.sys.Fs.list(tmp.path())?.len() == 2
+        }
+    }
+}
+
+test "v160 sync fence on both ends and delete" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh-fence")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path().clone()
+        for dir in [".aws", ".ssh", ".kube", ".bssh-sync-cache"] {
+            std.sys.Fs.make_dir_all(std.path.join(root, dir))?
+        }
+        let paths = [".envrc", ".aws/credentials", ".ssh/id_rsa", ".kube/config", "prod.tfvars",
+                     "secret.bak", ".ENV", "CLIENT.PEM", "host_ed25519", "web.token", ".bssh-sync-cache/index", ".bssh-sync-test.bin"]
+        for path in paths {
+            assert (try validate_rel_path(path)).is_err()
+            write_file_atomic_mode(std.path.join(root, path), "fixture", 0o600u32)?
+        }
+        write_file_atomic_mode(std.path.join(root, "safe.txt"), "ok", 0o600u32)?
+        let scan = scan_sync_in(root, root)?
+        assert scan.entries.len() == 1 && scan.entries[0].rel_path == "safe.txt"
+        let report = daemon_handle_sync_manifest(SyncManifestReq {
+            remote_dir: root.clone(), delete_flag: true, dry_run: false, entries: [],
+        })?
+        assert report.files_deleted == 1
+        for path in paths { assert std.sys.Fs.exists(std.path.join(root, path))? }
+    }
+}
+
+test "v160 sync cache hit, invalidation, private location and recovery" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh-cache")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = tmp.path().clone()
+        let root = std.path.join(home, "src")
+        std.sys.Fs.make_dir_all(root)?
+        let path = std.path.join(root, "file")
+        write_file_atomic_mode(path, "old", 0o600u32)?
+        assert sync_cache_path(home, home).is_empty()
+        assert sync_cache_path(root, root).is_empty()
+        let first = scan_sync_in(root, home)?
+        let cache = sync_cache_path(root, home)
+        assert !cache.is_empty() && !path_within(cache, root)
+        assert (std.sys.Fs.lstat(cache)?.mode & 0o777u16) == 0o600u16
+        assert first.cache_hits == 0 && first.entries.len() == 1
+        assert scan_sync_in(root, home)?.cache_hits == 1
+        let st = std.sys.Fs.lstat(path)?
+        {
+            let file = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move file)
+            assert std.sys.Fs.write_at(file, 0, "new")? == 3
+        }
+        std.sys.Fs.set_times(path, .Omit, .At { value: st.modified })?
+        let changed = scan_sync_in(root, home)?
+        assert changed.cache_hits == 0 && changed.entries[0].hash == std.crypto.blake2s_256("new")
+        std.sys.Fs.set_times(path, .Omit, .At { value: std.time.Timestamp { ns: 1_000_000_000 } })?
+        assert scan_sync_in(root, home)?.cache_hits == 0
+        write_file_atomic_mode(path, "new", 0o600u32)?
+        assert scan_sync_in(root, home)?.cache_hits == 0
+        write_file_atomic_mode(path, "larger", 0o600u32)?
+        assert scan_sync_in(root, home)?.cache_hits == 0
+        assert scan_sync_in(root, home)?.cache_hits == 1
+        let raw = std.sys.Fs.read(cache)?
+        raw[33] = raw[33] ^ 1u8
+        write_file_atomic_mode(cache, raw, 0o600u32)?
+        assert scan_sync_in(root, home)?.cache_hits == 0
+        assert scan_sync_in(home, home)?.entries.len() == 1
+        std.sys.Fs.remove(cache)?
+        std.sys.Fs.symlink(path, cache)?
+        assert scan_sync_in(root, home)?.cache_hits == 0
+        assert std.sys.Fs.read_text(path)? == "larger"
+    }
+}
+
+test "v160 incremental local scan benchmark" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bssh-scan")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let home = tmp.path().clone()
+        let root = std.path.join(home, "src")
+        std.sys.Fs.make_dir_all(root)?
+        let data = Vec.filled(262144, 42u8)
+        for i in 0..32u64 {
+            write_file_atomic_mode(std.path.join(root, "data-$i"), data, 0o600u32)?
+        }
+        let cold = scan_sync_in(root, home)?
+        assert cold.cache_hits == 0 && cold.entries.len() == 32
+        let start = std.perf.now_ns()
+        for _ in 0..5u64 { assert scan_sync_in(root, "")?.entries.len() == 32 }
+        let mid = std.perf.now_ns()
+        for _ in 0..5u64 { assert scan_sync_in(root, home)?.cache_hits == 32 }
+        let end = std.perf.now_ns()
+        std.sys.Stdio.eprintln("local scan 32 x 256 KiB, mean of 5: uncached_ns=${(mid - start) / 5} cached_ns=${(end - mid) / 5}")
+    }
+}

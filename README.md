@@ -3,7 +3,26 @@
   <img src="logo/wordmark-light.svg" alt="bssh" height="56">
 </picture>
 
-## Version 1.5.2
+## Version 1.6.0
+
+### Sync a directory
+
+`bssh sync ./src build:/srv/src` checks each relative path with `bsafe` before hashing. The same rules protect remote writes and `--delete`. They cover credential directories, `.kube/config`, `.envrc`, Terraform variables, backups, host keys and `web.token`, including uppercase names. A gitignore exception cannot override the fence.
+
+Sync and `run --sync` reuse local BLAKE2s digests when the relative path, device, inode, size, mtime and ctime match. The two times use nanoseconds. Each source root has an atomic `0600` index under `~/.bssh-sync-cache/` (`0700`). It contains only hashed keys and digests. Sync skips the cache directory and disables caching if the directory overlaps the source. A missing or damaged index triggers fresh hashing. The daemon still checks its own files.
+
+### Use a temporary Boat sandbox
+
+```sh
+bssh boat SANDBOX_ID                   # check readiness with uname -sm
+bssh boat SANDBOX_ID -- make test      # execute in the existing sandbox
+```
+
+Use a signed-in Boat CLI and an explicit ID. The command passes output and exit status through from `boat --no-update exec`. It leaves fleet files, host pins and lease lifetime alone. It refuses SSH connection flags and the aliases `current` and `self`. An active bssh policy blocks Boat with exit 77 because it cannot verify an SSH host key. `BSSH_OFF=1` exits 78.
+
+### Hub and terminal
+
+Remote session creation uses the same 2.5-second authenticated dial budget as fleet probes. Once a remote terminal attaches, writes get 10 seconds and reads can remain idle.
 
 The hub rejects malformed authorization headers and caps timeouts at 365 days. HTTP requests have 10 seconds for headers and body. Fleet probes allow 2.5 seconds to connect and use the remaining time for socket I/O. The web app shares one outstanding fleet refresh.
 
@@ -17,7 +36,7 @@ Run `bssh build -- uname -sm` with a configured host alias in place of `build`. 
 
 Use `bssh COMMAND --help` for usage. Invalid flags, repeated single-value options and missing inputs exit 2 with an example.
 
-`bssh` is a speed-of-light remote execution, cross-machine offload, content-addressed delta sync, verified file copy, persistent PTY terminal, federated multi-host mobile PWA hub, agent job broker, encrypted port forwarder, and MCP server written in [Blood](https://blood-lang.org). It reuses standard OpenSSH Ed25519 keys, encrypts every frame with ephemeral X25519 + ChaCha20-Poly1305, runs in **~4.7 MB** idle RAM, and falls back cleanly to stock `ssh` behind `BSSH_OFF=1`.
+`bssh` is a speed-of-light remote execution, cross-machine offload, content-addressed delta sync, verified file copy, persistent PTY terminal, federated multi-host mobile PWA hub, agent job broker, encrypted port forwarder, and MCP server written in [Blood](https://blood-lang.org). It reuses standard OpenSSH Ed25519 keys, encrypts every frame with ephemeral X25519 + ChaCha20-Poly1305, runs in **~4.7 MB** idle RAM, and exits 78 on remote commands when `BSSH_OFF=1`.
 
 > **Security note:** `bssh` binds to `127.0.0.1` (or your explicit Tailscale/WireGuard IP) by default and refuses `0.0.0.0`/`[::]` without `--allow-public`. Each daemon proves its own Ed25519 host key, and clients pin that key on first use and refuse a changed one. Daemons older than 1.1 have no host key and stay unverified until you [upgrade](#upgrade-the-fleet) them. Run `bssh` on localhost or a private VPN, and keep `ssh` installed.
 
@@ -39,7 +58,7 @@ These come from medians of 11 runs of `true` with `bssh` 0.1.0 and OpenSSH 10.5 
 ## Build
 
 ```sh
-blood build --release -o bssh    # built with Blood 0.0.26; one 3.8 MB binary
+blood build --release -o bssh    # Blood 0.0.28 with bsafe and btelemetry 0.2.0
 ```
 
 ## Quick Start (Zero-Flag Daily Driver)

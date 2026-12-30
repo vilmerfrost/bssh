@@ -386,7 +386,15 @@ priv fn check_4_delta_sync_500(addr_str: str, kp: Ed25519Keypair, work_root: str
         e => fail io_err(e)
     }
 
-    // Create .gitignore, secret-fenced files, git metadata, executable script, and 498 regular files (+ .gitignore + bin/run.sh = 500 legitimate files)
+    // On case-insensitive volumes .ENV would overwrite the .env fixture below.
+    let blocked = [".envrc", ".aws/credentials", ".ssh/id_rsa", ".kube/config", "prod.tfvars", "secret.bak", "upper/.ENV", "CLIENT.PEM"]
+    for dir in [".aws", ".ssh", ".kube", "upper"] {
+        try { std.sys.Fs.make_dir_all(std.path.join(src_dir, dir))? } catch { e => fail io_err(e) }
+    }
+    for path in blocked {
+        write_file_atomic_mode(std.path.join(src_dir, path), "test fixture", 0o600u32)?
+    }
+    // 498 regular files plus .gitignore and bin/run.sh.
     write_file_atomic_mode(std.path.join(src_dir, ".gitignore"), "*.log\nbuild/\n", 0o644u32)?
     write_file_atomic_mode(std.path.join(src_dir, "bin/run.sh"), "#!/bin/sh\necho ok\n", 0o755u32)?
     write_file_atomic_mode(std.path.join(src_dir, ".env"), "SECRET_TOKEN=never_leak\n", 0o600u32)?
@@ -410,8 +418,9 @@ priv fn check_4_delta_sync_500(addr_str: str, kp: Ed25519Keypair, work_root: str
     let conn = ClientConn.connect(addr_str, kp)?
     let res: Result<str, BsshError> = try {
         // 1. Cold sync of 500 files
-        let cold = conn.sync_dir(src_dir, dst_dir, SyncOptions { delete_extra: false, dry_run: false })?
-        if cold.files_scanned != 500 || cold.files_transferred != 500 || cold.secret_fenced != 4 {
+        let scan0 = scan_sync_in(src_dir, work_root)?
+        let cold = conn.sync_scanned(src_dir, scan0, dst_dir, SyncOptions { delete_extra: false, dry_run: false })?
+        if cold.files_scanned != 500 || cold.files_transferred != 500 || cold.secret_fenced != 4 + blocked.len() {
             fail BsshError.Sync {
                 msg: "cold sync mismatch: scanned=${cold.files_scanned} transferred=${cold.files_transferred} fenced=${cold.secret_fenced}"
             }
@@ -419,6 +428,7 @@ priv fn check_4_delta_sync_500(addr_str: str, kp: Ed25519Keypair, work_root: str
 
         // Verify zero secret leaks & zero gitignore/.git leaks
         let forbidden: Vec<str> = [".env", "server.pem", "id_rsa", "tls.key", "debug.log", "build/out.bin", ".git/HEAD"]
+        for path in blocked { forbidden.push(path.clone()) }
         for bad in forbidden {
             let p = std.path.join(dst_dir, bad)
             let leaked = try { std.sys.Fs.exists(p)? } catch { e => fail io_err(e) }
@@ -440,7 +450,9 @@ priv fn check_4_delta_sync_500(addr_str: str, kp: Ed25519Keypair, work_root: str
         write_file_atomic_mode(f1, "UPDATED-FILE-ONE-DELTA\n", 0o644u32)?
         write_file_atomic_mode(f2, "UPDATED-FILE-TWO-DELTA\n", 0o644u32)?
 
-        let delta = conn.sync_dir(src_dir, dst_dir, SyncOptions { delete_extra: false, dry_run: false })?
+        let scan1 = scan_sync_in(src_dir, work_root)?
+        expect(scan1.cache_hits == 498, "delta cache must reuse exactly 498 hashes")?
+        let delta = conn.sync_scanned(src_dir, scan1, dst_dir, SyncOptions { delete_extra: false, dry_run: false })?
         if delta.files_scanned != 500 || delta.files_transferred != 2 || delta.files_skipped != 498 {
             fail BsshError.Sync {
                 msg: "delta sync mismatch: scanned=${delta.files_scanned} transferred=${delta.files_transferred} skipped=${delta.files_skipped}"
@@ -465,7 +477,8 @@ priv fn check_4_delta_sync_500(addr_str: str, kp: Ed25519Keypair, work_root: str
         // 3. Delete 1 local file -> sync --delete removes it on remote
         let del_src = std.path.join(src_dir, "pkg_1/mod_1.txt")
         try { std.sys.Fs.remove(del_src)? } catch { e => fail io_err(e) }
-        let del_rep = conn.sync_dir(src_dir, dst_dir, SyncOptions { delete_extra: true, dry_run: false })?
+        let scan2 = scan_sync_in(src_dir, work_root)?
+        let del_rep = conn.sync_scanned(src_dir, scan2, dst_dir, SyncOptions { delete_extra: true, dry_run: false })?
         if del_rep.files_deleted != 1 || del_rep.files_transferred != 0 {
             fail BsshError.Sync { msg: "sync --delete mismatch: deleted=${del_rep.files_deleted} transferred=${del_rep.files_transferred}" }
         }
@@ -474,7 +487,7 @@ priv fn check_4_delta_sync_500(addr_str: str, kp: Ed25519Keypair, work_root: str
             fail BsshError.Sync { msg: "deleted file still exists on remote" }
         }
 
-        "cold 500/500 (${cold.elapsed_ms}ms), delta 2/500 skipped 498 (${delta.elapsed_ms}ms), +x preserved, --delete verified, 0/4 secrets leaked"
+        "cold 500/500 (${cold.elapsed_ms}ms), delta 2/500 skipped 498 (${delta.elapsed_ms}ms), +x preserved, --delete verified, 0/${cold.secret_fenced} fenced paths leaked"
     }
     ClientConn.close(move conn)
     match res {

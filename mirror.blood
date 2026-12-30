@@ -119,7 +119,7 @@ pub fn ClientConn.mirror_pass(
     let metas: Vec<ScannedFileMeta> = Vec.new()
     let fenced: u64 = 0
     let ignored: u64 = 0
-    walk_dir_collect(dir, "", offload_rules(dir), true, mut metas, mut fenced, mut ignored)?
+    walk_dir_collect(bsafe.fence.CompiledFence.new(sync_policy()), dir, "", offload_rules(dir), true, mut metas, mut fenced, mut ignored)?
     let scanned = metas.len()
 
     let present: Set<str> = Set.new()

@@ -512,7 +512,7 @@ pub fn ClientConn.sync_dir(
     local_dir: str,
     remote_dir: str,
     opts: SyncOptions,
-) -> SyncReport needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> SyncReport needs { std.sys.Env, std.sys.Net, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
     c.sync_scanned(local_dir, scan_local_dir(local_dir)?, remote_dir, opts)?
 }
 

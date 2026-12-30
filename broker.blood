@@ -5,6 +5,21 @@ namespace bssh
 pub const MAX_JOB_HISTORY: u64 = 128
 pub const MAX_JOB_LOG_BYTES: u64 = 1_048_576
 
+/// The caller owns the lease. A readiness probe and a command both use its
+/// explicit ID, never a saved host, current sandbox or persistent job.
+priv fn boat_exec_args(target: BoatTarget, argv: [str]) -> Vec<str> fails { BsshError } {
+    let args: Vec<str> = ["--no-update", "exec", target.id.clone(), "--"]
+    if argv.is_empty() {
+        args.push("uname")
+        args.push("-sm")
+    } else {
+        if argv[0].is_empty() { fail BsshError.Config { msg: "boat requires a command after --" } }
+        // Boat interprets a single command string as shell input.
+        args.push(format_remote_shell_cmd("", argv))
+    }
+    args
+}
+
 // === 1. Auto-Host Placement (`bssh pick-host`) ===
 
 @derive(std.Json)
@@ -1030,18 +1045,19 @@ pub fn validate_lane_name(lane: str) fails { BsshError } {
     }
 }
 
-priv fn copy_dir_recursive_fallback(src_dir: str, dst_dir: str) needs { std.sys.Fs } fails { BsshError } {
+priv fn copy_dir_recursive_fallback(src_dir: str, dst_dir: str, prefix: str) needs { std.sys.Fs } fails { BsshError } {
     try { std.sys.Fs.make_dir_all(dst_dir)? } catch { e => fail io_err(e) }
     let entries = try { std.sys.Fs.list(src_dir)? } catch { e => fail io_err(e) }
     for ent in entries {
-        if ent.name == ".git" || is_secret_fenced_name(ent.name) {
+        let rel = if prefix.is_empty() { ent.name.clone() } else { "$prefix/${ent.name}" }
+        if ent.name == ".git" || is_secret_fenced_relpath(rel) {
             continue
         }
         let sp = std.path.join(src_dir, ent.name)
         let dp = std.path.join(dst_dir, ent.name)
         let st = try { std.sys.Fs.lstat(sp)? } catch { e => fail io_err(e) }
         if st.kind is .Dir {
-            copy_dir_recursive_fallback(sp, dp)?
+            copy_dir_recursive_fallback(sp, dp, rel)?
         } else if st.kind is .File {
             let data = try { std.sys.Fs.read(sp)? } catch { e => fail io_err(e) }
             let mode = if (st.mode & 0o111u16) != 0u16 { 0o755u32 } else { 0o644u32 }
@@ -1098,7 +1114,7 @@ pub fn daemon_handle_lane_prep(req: LanePrepReq) -> LanePrepResp needs { std.sys
                 cow_cloned = true
             } else {
                 let cp_res: Result<(), BsshError> = try {
-                    copy_dir_recursive_fallback(golden_dir, lane_dir)?
+                    copy_dir_recursive_fallback(golden_dir, lane_dir, "")?
                 }
                 if cp_res is .Err(e) {
                     return LanePrepResp { ok: false, lane_dir: "", golden_dir, cow_cloned: false, err_msg: "$e" }

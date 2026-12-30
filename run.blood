@@ -1051,7 +1051,7 @@ priv fn effective_run_dir(opts: RunOptions) -> str {
 }
 
 /// Sync and submit on the same authenticated connection. Never queue a job after failed prep.
-priv fn prepare_run(mut conn: ClientConn, opts: RunOptions) -> (str, str, u64, u64, u64) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn prepare_run(mut conn: ClientConn, opts: RunOptions) -> (str, str, u64, u64, u64) needs { std.sys.Env, std.sys.Net, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
     let do_sync = !opts.sync_local.is_empty() && !opts.sync_remote.is_empty()
     let has_lane = !opts.workspace_lane.is_empty()
     let sync_ms: u64 = 0

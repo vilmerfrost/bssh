@@ -77,6 +77,9 @@ priv fn check_38_web_and_stream(web: str, token: str, addr: str, kp: Ed25519Keyp
     // The TCP handshake succeeds, but no server ever answers the protocol handshake.
     let (silent, unreachable) = listen_loopback(0u16)?
     defer std.sys.Net.close_quiet(move silent)
+    let raw = silent.borrow().raw_fd()
+    expect(PtyShim.socket_limit(raw, 100u32) == 0 && PtyShim.send_limit_ms(raw) < 500, "short probe budget")?
+    expect(live_pty_socket(raw) && PtyShim.send_limit_ms(raw) == 10_000, "live PTY restores 10s send timeout")?
     let start = std.perf.now_ns()
     let probe = try { query_host_sysinfo(unreachable, key, HostTrust.in_dir(root))? }
     expect(probe.is_err() && std.perf.now_ns() - start < 5_000_000_000u64, "bounded silent probe")?

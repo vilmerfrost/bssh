@@ -976,6 +976,14 @@ int32_t bssh_pty_allow_idle_reads(int32_t fd) {
     return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 }
 
+// Read the kernel value so the live PTY regression test checks the actual socket.
+int32_t bssh_pty_send_limit_ms(int32_t fd) {
+    struct timeval tv;
+    socklen_t len = sizeof(tv);
+    if (getsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, &len) != 0) return -errno;
+    return (int32_t)(tv.tv_sec * 1000 + tv.tv_usec / 1000);
+}
+
 // Bounds every later blocking send/recv on a socket (0 = no limit).
 int32_t bssh_pty_socket_limit(int32_t fd, uint32_t limit_ms) {
     struct timeval tv;

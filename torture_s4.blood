@@ -395,7 +395,7 @@ pub fn check_19_per_lane_isolated_workspaces(
                 let conn = ClientConn.connect(addr_str, kp)?
                 let inner: Result<(str, str, bool), BsshError> = try {
                     let prep = conn.prepare_workspace_lane(remote_base, "lane-1")?
-                    let _ = conn.sync_dir(src1, prep.lane_dir, SyncOptions { delete_extra: true, dry_run: false })?
+                    let _ = conn.sync_scanned(src1, scan_sync_in(src1, work_root)?, prep.lane_dir, SyncOptions { delete_extra: true, dry_run: false })?
                     let er = conn.exec_direct_capture(ExecReq {
                         cwd: prep.lane_dir.clone(),
                         timeout_ms: 5000,
@@ -416,7 +416,7 @@ pub fn check_19_per_lane_isolated_workspaces(
                 let conn = ClientConn.connect(addr_str, kp)?
                 let inner: Result<(str, str, bool), BsshError> = try {
                     let prep = conn.prepare_workspace_lane(remote_base, "lane-2")?
-                    let _ = conn.sync_dir(src2, prep.lane_dir, SyncOptions { delete_extra: true, dry_run: false })?
+                    let _ = conn.sync_scanned(src2, scan_sync_in(src2, work_root)?, prep.lane_dir, SyncOptions { delete_extra: true, dry_run: false })?
                     let er = conn.exec_direct_capture(ExecReq {
                         cwd: prep.lane_dir.clone(),
                         timeout_ms: 5000,

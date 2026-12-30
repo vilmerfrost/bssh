@@ -1,5 +1,24 @@
 namespace bssh
 
+/// An explicit Boat lease has no SSH address, host key or fleet registry entry.
+priv struct BoatTarget {
+    id: str,
+}
+
+priv fn boat_target(id: str) -> BoatTarget fails { BsshError } {
+    if id.is_empty() || id.len() > 128 || id == "current" || id == "self" {
+        fail BsshError.Config { msg: "boat requires an explicit sandbox ID" }
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+             i > 0 && (c == '_' || c == '-')) {
+            fail BsshError.Config { msg: "invalid Boat sandbox ID: $id" }
+        }
+    }
+    BoatTarget { id: id.clone() }
+}
+
 // --- Multi-Host Fleet Registry (`fleet.toml`), Live Telemetry & Parallel `@group` Fan-Out ---
 
 @derive(std.Json)

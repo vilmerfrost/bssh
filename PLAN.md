@@ -9,7 +9,7 @@
 ## Non-Negotiable Rules (Every Slice)
 1. **Security first:** Default bind to `127.0.0.1` (or explicit private/VPN interface), NEVER unauthenticated `0.0.0.0`. Authenticate every session with real Ed25519 challenge-response against `authorized_keys` + AEAD encrypted frames (`ChaCha20-Poly1305` / `AES-256-GCM`).
 2. **Speed of light:** Persistent multiplexed sessions executing commands in `1× RTT + <1 ms` with `<5 MB` idle daemon RSS on macOS & Linux.
-3. **Instant kill switch:** `BSSH_OFF=1` bypasses the Blood daemon and falls back cleanly to stock `ssh` (or clean opt-out exit).
+3. **Instant kill switch:** `BSSH_OFF=1` exits 78 before remote execution, including Boat.
 4. **Public-repo hygiene:** Zero private hostnames, IP addresses, personal usernames, keys, or secrets committed anywhere in the repo.
 
 ---

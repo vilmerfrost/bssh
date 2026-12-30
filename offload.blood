@@ -1,5 +1,35 @@
 namespace bssh
 
+priv fn cmd_boat(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BsshError } {
+    if args.len() < 2 { fail BsshError.Config { msg: "boat requires SANDBOX_ID [-- CMD ...]" } }
+    let target = boat_target(args[1])?
+    if args.len() > 2 && args[2] != "--" {
+        fail BsshError.Config { msg: "unexpected boat argument: ${args[2]} (expected --)" }
+    }
+    if args.len() == 3 { fail BsshError.Config { msg: "boat requires a command after --" } }
+    let cmd = boat_exec_args(target, args[if args.len() == 2 { 2 } else { 3 }..args.len()])?
+    let fence = try { enter_fenced()? } catch {
+        BsshError.Bypassed { reason } => {
+            std.sys.Stdio.eprintln("bssh: bypassed ($reason)")
+            return 78u8
+        }
+        e => fail e,
+    }
+    for policy in fence.policies {
+        deny(policy, "boat", "cannot verify an ephemeral Boat target with an SSH policy")?
+    }
+    let out = try {
+        std.sys.Process.run_status(std.sys.Command {
+            program: "boat", args: move cmd, cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0,
+        })?
+    } catch { e => fail io_err(e) }
+    match out.status {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + number,
+        .Unknown => 1u8,
+    }
+}
+
 // --- `bssh offload`: Run Any Command on Another Machine From This Directory ---
 //
 // One call syncs the working tree (sources only, never this OS's build output) into a persistent

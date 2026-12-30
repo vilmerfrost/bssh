@@ -1,0 +1,78 @@
+namespace bssh
+
+// Each root gets a private, disposable index. No source paths or contents on disk.
+// A failed safety check, missing HOME or unavailable cache always means a fresh hash.
+priv const MAX_CACHE_FILES: u64 = 500_000
+
+priv fn sync_cache_path(dir: str, home: str) -> str needs { std.sys.Fs } {
+    if !home.starts_with("/") { return "" }
+    let root = try { std.sys.Fs.resolve(dir)? } catch { std.sys.IoError { .. } => return "" }
+    let base = try { std.sys.Fs.resolve(home)? } catch { std.sys.IoError { .. } => return "" }
+    let folder = std.path.join(base, ".bssh-sync-cache")
+    if path_within(folder, root) || path_within(root, folder) { return "" }
+    if !(std.sys.Fs.exists(folder) ?? true) {
+        std.sys.Fs.create_dir_mode(folder, 0o700u32) ?? return ""
+    }
+    let st = try { std.sys.Fs.lstat(folder)? } catch { std.sys.IoError { .. } => return "" }
+    if !(st.kind is .Dir) || (st.mode & 0o777u16) != 0o700u16 { return "" }
+    let id = std.enc.hex_32(std.crypto.blake2s_256(root))
+    std.path.join(folder, ".bssh-sync-$id.bin")
+}
+
+priv fn sync_cache_key(m: ScannedFileMeta) -> [u8; 32] {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(m.dev)
+    bytes.push_u64_le(m.stamp.0)
+    bytes.push_u64_le(m.size)
+    bytes.push_i64(m.stamp.1)
+    bytes.push_byte(0u8)
+    bytes.push_i64(m.stamp.2)
+    bytes.push_byte(0u8)
+    bytes.push_str(m.rel_path)
+    std.crypto.blake2s_256(bytes)
+}
+
+// Fixed-size (key, digest) records followed by a checksum. Reject the entire
+// index on damage, including a partial write or truncation at a record boundary.
+priv fn read_sync_cache(path: str) -> Map<str, [u8; 32]> needs { std.sys.Fs } {
+    let out = Map.new<str, [u8; 32]>()
+    if path.is_empty() { return out }
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return out
+    defer std.sys.Fs.close_quiet(move file)
+    let st = std.sys.Fs.stat_fd(file) ?? return out
+    if !(st.kind is .File) || st.nlink != 1 || (st.mode & 0o777u16) != 0o600u16 ||
+        st.len > MAX_CACHE_FILES * 64 + 32 || st.len % 64 != 32 { return out }
+    let bytes = std.bytes.Bytes.with_capacity(st.len)
+    let n = std.sys.Fs.read_at(file, 0, st.len, mut bytes) ?? return out
+    if n != st.len { return out }
+    let raw = bytes.view_of()
+    let end = raw.len() - 32
+    let want = slice_to_32(raw[end..raw.len()]) ?? return out
+    if !std.crypto.ct_eq_fixed(want, std.crypto.blake2s_256(raw[0..end])) { return out }
+    let pos: u64 = 0
+    while pos < end {
+        let key = slice_to_32(raw[pos..(pos + 32)]) ?? return Map.new()
+        let hash = slice_to_32(raw[(pos + 32)..(pos + 64)]) ?? return Map.new()
+        out.insert(std.enc.hex_32(key), hash)
+        pos = pos + 64
+    }
+    out
+}
+
+priv fn write_sync_cache(path: str, keys: [[u8; 32]], entries: [SyncEntry]) needs { std.sys.Fs } {
+    let bytes = std.bytes.Bytes.with_capacity(entries.len() * 64 + 32)
+    for i in 0..entries.len() {
+        bytes.push_bytes(keys[i])
+        bytes.push_bytes(entries[i].hash)
+    }
+    let checksum = std.crypto.blake2s_256(bytes)
+    bytes.push_bytes(checksum)
+    let file = std.sys.AtomicFile.create(path, 0o600u32) ?? return
+    try { file.write_all(bytes)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.AtomicFile.abort(move file)
+            return
+        }
+    }
+    std.sys.AtomicFile.commit(move file) ?? return
+}

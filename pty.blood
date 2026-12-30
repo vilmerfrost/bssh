@@ -66,6 +66,7 @@ pub shareable extern service PtyShim {
         mut out_stderr_fd: i32,
     ) -> i32 = "bssh_pty_spawn_exec";
     fn socket_limit(fd: i32, limit_ms: u32) -> i32 = "bssh_pty_socket_limit";
+    fn send_limit_ms(fd: i32) -> i32 = "bssh_pty_send_limit_ms";
     fn child_count() -> i32 = "bssh_pty_child_count";
     fn reexec(
         path: std.ffi.CStr,

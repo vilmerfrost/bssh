@@ -141,16 +141,16 @@ test "exec_codec_roundtrip" {
 }
 
 test "sync_secret_fence_path_validation_and_gitignore" {
-    assert is_secret_fenced_name(".env")
-    assert is_secret_fenced_name(".env.production")
-    assert is_secret_fenced_name("server.pem")
-    assert is_secret_fenced_name("private.key")
-    assert is_secret_fenced_name("id_rsa")
-    assert is_secret_fenced_name("id_ed25519")
-    assert is_secret_fenced_name("credentials.json")
-    assert !is_secret_fenced_name("main.blood")
-    assert !is_secret_fenced_name("README.md")
-    assert !is_secret_fenced_name("id_ed25519.pub")
+    assert is_secret_fenced_relpath(".env")
+    assert is_secret_fenced_relpath(".env.production")
+    assert is_secret_fenced_relpath("server.pem")
+    assert is_secret_fenced_relpath("private.key")
+    assert is_secret_fenced_relpath("id_rsa")
+    assert is_secret_fenced_relpath("id_ed25519")
+    assert is_secret_fenced_relpath("credentials.json")
+    assert !is_secret_fenced_relpath("main.blood")
+    assert !is_secret_fenced_relpath("README.md")
+    assert !is_secret_fenced_relpath("id_ed25519.pub")
 
     // Path safety checks
     validate_rel_path("src/app.blood")?
@@ -1039,6 +1039,9 @@ test "client_hard_deadline_unblocks_against_stalled_handshake_socket" {
 test "full_torture_suite_passes_100_percent" {
     provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
         let rep = run_torture_suite()?
+        for c in rep.checks {
+            if !c.passed { std.sys.Stdio.eprintln("failed ${c.name} (${c.elapsed_ms}ms): ${c.detail}") }
+        }
         assert rep.ok
         assert rep.passed == 39
         assert rep.total == 39

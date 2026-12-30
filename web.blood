@@ -1,5 +1,9 @@
 namespace bssh
 
+priv fn live_pty_socket(fd: i32) -> bool needs { PtyShim } {
+    PtyShim.socket_limit(fd, 10_000u32) == 0 && PtyShim.allow_idle_reads(fd) == 0
+}
+
 pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 pub const WEB_COOKIE_NAME: str = "bssh_session"
 pub const WEB_MAX_HEADER_BYTES: u64 = 16_384
@@ -1564,8 +1568,10 @@ priv fn handle_ws_pty_remote(
         let _ = ws_send_locked(fd, ws_tx_lock, WS_OP_CLOSE, close_body)
         return
     }
+    // The probe deadline applies through attach. A live PTY needs the full
+    // write budget even if the handshake used nearly all of that deadline.
+    if !live_pty_socket(rfd.borrow().raw_fd()) { return }
     let _ = PtyShim.allow_idle_reads(fd.borrow().raw_fd())
-    let _ = PtyShim.allow_idle_reads(rfd.borrow().raw_fd())
     let r_tx_lock = Mutex.new(r_tx)
     defer { let _ = Mutex.into_inner(move r_tx_lock) }
     let r_rbuf_box = Mutex.new(move r_rbuf)
@@ -1817,7 +1823,7 @@ priv fn handle_federated_hosts_api(
         let res: Result<PtyOpenResp, BsshError> = try {
             let kp = load_ed25519_keypair(tp.1)?
             let sess = PtyClientSession.open_on(
-                dial_host(tp.0, kp, hub_trust(policy))?,
+                dial_probe(tp.0, kp, hub_trust(policy))?,
                 PtyOpenReq { name: creq.name, shell: creq.shell, cwd: creq.cwd, rows: creq.rows, cols: creq.cols, attach_if_exists: false },
             )?
             let out = PtyOpenResp {
