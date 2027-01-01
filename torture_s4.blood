@@ -63,7 +63,7 @@ priv fn s4_run_daemon_quiet(
     policy: DaemonPolicy,
     stop: Atomic<bool>,
     cnt: Atomic<u64>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim, std.os.Libc } {
     let _ = try {
         serve_daemon_full(move fd, move wopt, web_token, auth_keys, 0, policy, stop, cnt)?
         true
@@ -85,7 +85,7 @@ pub fn check_17_fleet_groups_and_live_telemetry(
     key_path: str,
     kp: Ed25519Keypair,
     auth_keys: Vec<AuthorizedKey>,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let cfg_dir = std.path.join(work_root, "s4_check17_cfg")
     try { std.sys.Fs.make_dir_all(cfg_dir)? } catch { e => fail io_err(e) }
 
@@ -204,7 +204,7 @@ pub fn check_18_auto_pick_broker_and_job_cancel(
     work_root: str,
     key_path: str,
     auth_keys: Vec<AuthorizedKey>,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let cfg_dir = std.path.join(work_root, "s4_check18_cfg")
     try { std.sys.Fs.make_dir_all(cfg_dir)? } catch { e => fail io_err(e) }
     let child_pid_file = std.path.join(cfg_dir, "grandchild.pid")
@@ -363,7 +363,7 @@ pub fn check_19_per_lane_isolated_workspaces(
     addr_str: str,
     kp: Ed25519Keypair,
     work_root: str,
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks, bssh.PtyShim, std.os.Libc } fails { BsshError } {
     let src1 = std.path.join(work_root, "lane_src_1")
     let src2 = std.path.join(work_root, "lane_src_2")
     let remote_base = std.path.join(work_root, "lane_remote_base")
@@ -456,7 +456,7 @@ pub fn check_20_sudo_policy_guard_enforcement(
     default_daemon_addr: str,
     key_path: str,
     auth_keys: Vec<AuthorizedKey>,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let sentinel_secret = "SUPER_SECRET_SUDO_PW_98765"
 
     // 1. Default daemon (--allow-sudo OFF) MUST deny even role=root safe commands
@@ -597,7 +597,7 @@ pub fn check_21_federated_hub_ws_switch_and_clipboard(
     work_root: str,
     key_path: str,
     auth_keys: Vec<AuthorizedKey>,
-) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let hub_cfg_dir = std.path.join(work_root, "s4_check21_hub")
     try { std.sys.Fs.make_dir_all(hub_cfg_dir)? } catch { e => fail io_err(e) }
     let hub_web_token = generate_web_token()?
@@ -1092,7 +1092,7 @@ pub fn check_23_hard_timeout_enforcement(
     key_path: str,
     auth_keys: Vec<AuthorizedKey>,
     work_root: str,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     // 1. Duration parsing sanity
     if parse_timeout_duration_ms("500ms")? != 500u64
         || parse_timeout_duration_ms("5s")? != 5_000u64

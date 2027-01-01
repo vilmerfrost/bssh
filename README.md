@@ -62,7 +62,7 @@ These come from medians of 11 runs of `true` with `bssh` 0.1.0 and OpenSSH 10.5 
 ## Build
 
 ```sh
-blood build --release -o bssh    # Blood 0.0.28 with bsafe and btelemetry 0.4.0
+blood build --release -o bssh    # Blood 0.0.30 with bsafe and btelemetry 0.4.0
 ```
 
 ## Quick Start (Zero-Flag Daily Driver)

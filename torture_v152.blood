@@ -89,14 +89,14 @@ priv fn check_38_web_and_stream(web: str, token: str, addr: str, kp: Ed25519Keyp
     "HTTP limits, exited PTY replay and early stderr in plain and filtered exec"
 }
 
-priv fn agent_call(cfg: McpConfig, name: str, args: str) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn agent_call(cfg: McpConfig, name: str, args: str) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let reply = mcp_handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}", cfg) ?? ""
     try {
         std.json.Cursor.new(reply).field("result")?.field("content")?.index(0)?.field("text")?.as_str()?
     } catch { e => fail BsshError.Proto { msg: "$name response: ${e.format()}" } }
 }
 
-priv fn check_39_agent_contract(root: str, addr: str, key: str) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn check_39_agent_contract(root: str, addr: str, key: str) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let dir = std.path.join(root, "agent-config")
     let src = std.path.join(root, "agent-src")
     let dst = std.path.join(root, "agent-dst")

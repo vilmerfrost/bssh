@@ -552,7 +552,7 @@ priv fn cmd_keygen(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Random, std.sy
     0u8
 }
 
-priv fn cmd_daemon(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn cmd_daemon(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let listen = ""
     let authorized_keys_path = ""
     let pid_file = ""
@@ -655,7 +655,7 @@ priv fn print_group_exec_report(rep: GroupExecReport, as_json: bool) -> u8 needs
     if rep.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_hub(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn cmd_hub(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let host = "127.0.0.1"
     let accept_relays = true
     let port = DEFAULT_DAEMON_PORT
@@ -1314,7 +1314,7 @@ priv fn cmd_exec(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
     }
 }
 
-priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
+priv fn cmd_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bssh.PtyShim, std.os.Libc } fails { BsshError } {
     let raw_addr = ""
     let raw_key = ""
     let sync_spec = ""
@@ -1801,7 +1801,7 @@ priv fn cmd_hosts(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.St
     0u8
 }
 
-priv fn cmd_mcp(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn cmd_mcp(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let ssh_config = ""
     let mux_dir = ""
     let i: u64 = 1
@@ -1886,7 +1886,7 @@ priv fn cmd_ping(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Po
     }
 }
 
-priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
+priv fn cmd_sync(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bssh.PtyShim, std.os.Libc } fails { BsshError } {
     let local_dir = ""
     let target_spec = ""
     let key_path = ""
@@ -2136,7 +2136,7 @@ priv fn cmd_host_shorthand(
     fb.exit_code
 }
 
-priv fn cmd_torture(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn cmd_torture(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let as_json = false
     let i: u64 = 1
     while i < args.len() {
@@ -2164,7 +2164,7 @@ priv fn cmd_torture(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys
     if rep.ok { 0u8 } else { 1u8 }
 }
 
-priv fn dispatch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn dispatch(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     if args.is_empty() {
         write_help()?
         return 0u8

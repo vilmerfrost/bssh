@@ -85,7 +85,7 @@ priv fn with_v11_daemon(
     port: u16,
     host_key: Option<Ed25519Keypair>,
     body: V11Body,
-) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let (listener, addr) = listen_loopback(port)?
     let lch = std.sync.Channel.new<std.os.Fd>(1)
     push_fd_ch(lch, move listener)
@@ -182,7 +182,7 @@ priv fn v11_keyless(ctx: V11Ctx, addr: str) -> str needs { std.sys.Net, std.sys.
     ""
 }
 
-priv fn check_24_known_hosts(ctx: V11Ctx) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn check_24_known_hosts(ctx: V11Ctx) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let (addr, _) = with_v11_daemon(ctx, 0u16, .Some(generate_ed25519_keypair()?), .FirstContact)?
     let port = parse_remote_addr(addr)?.port()
     let (_, cli) = with_v11_daemon(ctx, port, .Some(generate_ed25519_keypair()?), .Impostor)?
@@ -278,7 +278,7 @@ priv fn kill_pty_by_name(addr: str, kp: Ed25519Keypair, name: str) -> bool needs
 
 // --- Check 26: offload + copy ---
 
-priv fn copy_refused(conn_addr: str, ctx: V11Ctx, upload: bool, local: str, remote: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } fails { BsshError } {
+priv fn copy_refused(conn_addr: str, ctx: V11Ctx, upload: bool, local: str, remote: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim, std.os.Libc } fails { BsshError } {
     let c = dial_host(conn_addr, ctx.kp, ctx.trust)?
     let r: Result<FileCopy, BsshError> = if upload { try { c.put_file(local, remote)? } } else { try { c.get_file(remote, local)? } }
     ClientConn.close(move c)
@@ -287,7 +287,7 @@ priv fn copy_refused(conn_addr: str, ctx: V11Ctx, upload: bool, local: str, remo
 
 // Preload an authenticated reply. The first scanned file is deliberately absent.
 // Opening it before validating the entire list would return an I/O error instead.
-priv fn check_sync_reply(root: str) needs { std.sys.Net, std.sys.Fs, PtyShim } fails { BsshError } {
+priv fn check_sync_reply(root: str) needs { std.sys.Net, std.sys.Fs, PtyShim, std.os.Libc } fails { BsshError } {
     let (listener, addr) = listen_loopback(0u16)?
     defer std.sys.Net.close_quiet(move listener)
     let server = parse_remote_addr(addr)?
@@ -320,7 +320,7 @@ priv fn check_sync_reply(root: str) needs { std.sys.Net, std.sys.Fs, PtyShim } f
 // Exercise each request independently so a refusal at manifest time cannot hide
 // an unsafe PUT or bundle handler. The connection has a signed capability list.
 priv fn check_sync_containment(mut c: ClientConn, root: str)
-    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+    needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let src = std.path.join(root, "safe-src")
     let dst = std.path.join(root, "safe-dst")
     let outside = std.path.join(root, "outside")
@@ -372,7 +372,7 @@ priv fn check_sync_containment(mut c: ClientConn, root: str)
     expect(delta.files_transferred == 1 && sha256_file(big)? == sha256_file(std.path.join(dst, "big.bin"))?, "verified sync delta")?
 }
 
-priv fn v11_offload_and_copy(ctx: V11Ctx, addr: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn v11_offload_and_copy(ctx: V11Ctx, addr: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let proj = std.path.join(ctx.root, "v11_proj")
     write_test_file(std.path.join(proj, "src/a.txt"), "alpha\n", 0o644u32)?
     write_test_file(std.path.join(proj, "src/b.txt"), "beta\n", 0o644u32)?
@@ -471,7 +471,7 @@ priv fn random_test_blob(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Bss
     try { std.sys.Random.bytes(n)? } catch { std.os.Errno { .. } => fail BsshError.Crypto { msg: "no system randomness" } }
 }
 
-priv fn check_26_offload_and_copy(ctx: V11Ctx) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn check_26_offload_and_copy(ctx: V11Ctx) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let (_, detail) = with_v11_daemon(ctx, 0u16, .Some(generate_ed25519_keypair()?), .OffloadAndCopy)?
     detail
 }
@@ -631,7 +631,7 @@ pub fn run_v11_checks(
     auth_keys: Vec<AuthorizedKey>,
     mut checks: Vec<TortureCheckItem>,
     mut passed: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } {
     let ctx = V11Ctx {
         root: root.clone(),
         key_path: key_path.clone(),

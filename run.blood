@@ -1051,7 +1051,7 @@ priv fn effective_run_dir(opts: RunOptions) -> str {
 }
 
 /// Sync and submit on the same authenticated connection. Never queue a job after failed prep.
-priv fn prepare_run(mut conn: ClientConn, opts: RunOptions) -> (str, str, u64, u64, u64) needs { std.sys.Env, std.sys.Net, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn prepare_run(mut conn: ClientConn, opts: RunOptions) -> (str, str, u64, u64, u64) needs { std.sys.Env, std.sys.Net, std.sys.Fs, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let do_sync = !opts.sync_local.is_empty() && !opts.sync_remote.is_empty()
     let has_lane = !opts.workspace_lane.is_empty()
     let sync_ms: u64 = 0
@@ -1103,7 +1103,7 @@ priv fn check_run(opts: RunOptions, argv: [str]) needs { std.sys.Env, std.sys.Fs
     }
 }
 
-pub fn run_async(addr: str, key: str, opts: RunOptions, argv: Vec<str>) -> JobSubmitResp needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.tasks.Tasks, PtyShim } fails { BsshError } {
+pub fn run_async(addr: str, key: str, opts: RunOptions, argv: Vec<str>) -> JobSubmitResp needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     check_run(opts, argv)?
     let conn = dial_from_env(addr, key)?
     defer ClientConn.close(move conn)
@@ -1123,7 +1123,7 @@ pub fn run_single_flight(
     opts: RunOptions,
     argv: Vec<str>,
     stream_to_stdio: bool,
-) -> RunResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
+) -> RunResult needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bssh.PtyShim, std.os.Libc } fails { BsshError } {
     check_run(opts, argv)?
     let total_t0 = std.perf.now_ns()
 

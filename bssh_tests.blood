@@ -260,7 +260,7 @@ test "real_ssh_keygen_ed25519_interop" {
 }
 
 test "live_loopback_mux_agent_reuses_single_encrypted_connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
+    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("bssh_mux_test_")?
         let root = tmp.path().clone()
         defer {
@@ -500,7 +500,7 @@ test "ssh_config_parser_and_controlmaster_args" {
 }
 
 test "mcp_dual_framing_and_error_recovery" {
-    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
+    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim, std.os.Libc } {
         let cfg = McpConfig { ssh_config: "", mux_dir: "" }
         let p = "{\"jsonrpc\":\"2.0\",\"id\":\"req-1\",\"method\":\"ping\"}"
         let cl = "Content-Length: ${p.len()}\r\n\r\n$p"
@@ -824,7 +824,7 @@ test "timeout_duration_parsing_valid_and_invalid" {
 }
 
 test "loopback_remote_and_client_timeout_enforcement" {
-    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
+    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("bssh_tmo_test_")?
         let root = tmp.path().clone()
         defer {
@@ -1037,7 +1037,7 @@ test "client_hard_deadline_unblocks_against_stalled_handshake_socket" {
 // The complete suite includes real idle deadlines, process restarts and retry windows.
 @timeout(ms: 60_000)
 test "full_torture_suite_passes_100_percent" {
-    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
+    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim, std.os.Libc } {
         let rep = run_torture_suite()?
         for c in rep.checks {
             if !c.passed { std.sys.Stdio.eprintln("failed ${c.name} (${c.elapsed_ms}ms): ${c.detail}") }

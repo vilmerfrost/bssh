@@ -512,7 +512,7 @@ pub fn ClientConn.sync_dir(
     local_dir: str,
     remote_dir: str,
     opts: SyncOptions,
-) -> SyncReport needs { std.sys.Env, std.sys.Net, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> SyncReport needs { std.sys.Env, std.sys.Net, std.sys.Fs, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     c.sync_scanned(local_dir, scan_local_dir(local_dir)?, remote_dir, opts)?
 }
 
@@ -558,7 +558,7 @@ pub fn ClientConn.sync_scanned(
     move scan: LocalScanResult,
     remote_dir: str,
     opts: SyncOptions,
-) -> SyncReport needs { std.sys.Net, std.sys.Fs, PtyShim } fails { BsshError } {
+) -> SyncReport needs { std.sys.Net, std.sys.Fs, PtyShim, std.os.Libc } fails { BsshError } {
     let t0 = std.perf.now_ns()
     let files_scanned = scan.entries.len()
     let secret_fenced = scan.secret_fenced
@@ -1244,7 +1244,7 @@ pub struct SyncLaneRequest {
 pub fn run_sync_command_lane(
     req: SyncLaneRequest,
     opts: SyncOptions,
-) -> (SyncReport, str) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
+) -> (SyncReport, str) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, bssh.PtyShim, std.os.Libc } fails { BsshError } {
     enter_fenced()?.check_dir(req.remote_dir)?
     let remote_dir = req.remote_dir.clone()
     let conn = dial_from_env(req.addr, req.key_path)?
@@ -1271,7 +1271,7 @@ pub fn run_sync_command(
     target_spec: str,
     key_path: str,
     opts: SyncOptions,
-) -> SyncReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
+) -> SyncReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, bssh.PtyShim, std.os.Libc } fails { BsshError } {
     let (addr, remote_dir) = parse_sync_target(target_spec)?
     let (rep, _) = run_sync_command_lane(
         SyncLaneRequest {

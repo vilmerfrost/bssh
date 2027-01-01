@@ -172,7 +172,7 @@ priv struct ErrorJson {
     pub error: str,
 }
 
-priv fn cmd_copy(args: [str], pull_only: bool) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, PtyShim } fails { BsshError } {
+priv fn cmd_copy(args: [str], pull_only: bool) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, PtyShim, std.os.Libc } fails { BsshError } {
     let as_json = false
     let key = ""
     let pos: Vec<str> = Vec.new()
@@ -254,7 +254,7 @@ priv fn report_bypassed(reason: str, as_json: bool) -> u8 needs { std.sys.Stdio 
 
 // --- bssh offload ---
 
-priv fn cmd_offload(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn cmd_offload(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let target = OffloadTarget {}
     let opts = OffloadOptions {}
     let as_json = false

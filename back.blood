@@ -133,7 +133,7 @@ priv fn ClientConn.copy_back_files(
     base: str,
     asked: [str],
     mut rep: OffloadReport,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, PtyShim } fails { BsshError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, PtyShim, std.os.Libc } fails { BsshError } {
     let args: Vec<str> = [lane_dir.clone()]
     for a in asked {
         args.push(a.clone())
@@ -193,7 +193,7 @@ pub fn ClientConn.bring_back(
     base: str,
     asked: [str],
     mut rep: OffloadReport,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, PtyShim } fails { BsshError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, PtyShim, std.os.Libc } fails { BsshError } {
     let res: Result<(), BsshError> = try { c.copy_back_files(lane_dir, base, asked, mut rep)? }
     if res is .Err(e) {
         c.check_deadline()?

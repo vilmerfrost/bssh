@@ -422,7 +422,7 @@ priv fn connect_relay(
 /// a network change.
 pub fn run_agent_connect(
     opts: RelayAgentOptions,
-) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     enter_fenced()?.check_host(opts.hub_addr, "", "")?
     validate_relay_alias(opts.name)?
     let trust = HostTrust.from_env(opts.config_dir)
@@ -489,7 +489,7 @@ pub fn run_agent_connect(
     }
 }
 
-priv fn cmd_agent_connect(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn cmd_agent_connect(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let opts = RelayAgentOptions { hub_addr: "", name: "", key_path: "", config_dir: "" }
     let i: u64 = 1
     while i < args.len() {

@@ -330,7 +330,7 @@ priv fn run_sync_manifest_work(
     stream_id: u32,
     flags: u16,
     payload: [u8],
-) needs { std.sys.Net, std.sys.Fs, PtyShim } {
+) needs { std.sys.Net, std.sys.Fs, PtyShim, std.os.Libc } {
     let resp = try {
         let req = decode_sync_manifest_req(payload, flags)?
         daemon_handle_sync_manifest(req)?
@@ -611,7 +611,7 @@ pub fn handle_daemon_connection(
     policy: DaemonPolicy,
     last_activity_ns: Atomic<u64>,
     conn_count: Atomic<u64>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim, std.os.Libc } {
     defer std.sys.Net.close_quiet(move fd)
     let nb_ok = try {
         std.sys.Net.set_nonblocking(fd, false)?
@@ -1037,7 +1037,7 @@ pub fn serve_daemon_full(
     policy_in: DaemonPolicy,
     stop_flag: Atomic<bool>,
     conn_count: Atomic<u64>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     defer std.sys.Net.close_quiet(move listener)
     let web_fds: Vec<std.os.Fd> = Vec.with_capacity(1)
     match move web_listener {
@@ -1260,7 +1260,7 @@ pub fn serve_daemon_with_web(
     idle_timeout_s: u64,
     stop_flag: Atomic<bool>,
     conn_count: Atomic<u64>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     serve_daemon_full(
         move listener,
         move web_listener,
@@ -1273,7 +1273,7 @@ pub fn serve_daemon_with_web(
     )?
 }
 
-pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+pub fn run_daemon(cfg: DaemonConfig) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let addr = parse_listen_addr(cfg.listen, cfg.allow_public)?
     let auth_keys = load_authorized_keys(cfg.authorized_keys_path)?
     let host_key = load_or_create_host_key(resolve_bssh_paths_for(cfg.config_dir).config_dir)?

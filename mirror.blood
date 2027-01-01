@@ -114,7 +114,7 @@ pub fn ClientConn.mirror_pass(
     dir: str,
     remote_root: str,
     mut state: MirrorState,
-) -> MirrorPass needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> MirrorPass needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let t0 = std.perf.now_ns()
     let metas: Vec<ScannedFileMeta> = Vec.new()
     let fenced: u64 = 0
@@ -202,7 +202,7 @@ priv fn mirror_session(
     dir: str,
     mut state: MirrorState,
     as_json: bool,
-) -> Option<BsshError> needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
+) -> Option<BsshError> needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } {
     let conn_res: Result<ClientConn, BsshError> = try { dial_from_env(opts.addr, opts.key_path)? }
     let conn = match move conn_res {
         .Ok(c) => move c,
@@ -256,7 +256,7 @@ priv fn pause_ms(ms: u64) -> bool needs { std.tasks.Tasks } {
 pub fn run_mirror(
     opts: MirrorOptions,
     as_json: bool,
-) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     enter_fenced()?.check_dir(opts.remote_dir)?
     let dir = try { std.sys.Fs.resolve(opts.local_dir)? } catch { e => fail io_err(e) }
     if !(try { std.sys.Fs.stat(dir)?.kind is .Dir } catch { std.sys.IoError { .. } => false }) {
@@ -304,7 +304,7 @@ pub fn run_mirror(
     }
 }
 
-priv fn cmd_mirror(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn cmd_mirror(args: [str]) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let pos: Vec<str> = Vec.new()
     let key = ""
     let as_json = false

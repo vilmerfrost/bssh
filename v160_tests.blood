@@ -33,7 +33,7 @@ test "cli_boat_release_policy_and_ephemeral_target" {
 }
 
 test "v160 sync fence on both ends and delete" {
-    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
+    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("bssh-fence")?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.path().clone()
@@ -103,7 +103,7 @@ test "v160 sync cache hit, invalidation, private location and recovery" {
 }
 
 test "v160 sync rejects untrusted needed paths as a whole" {
-    provide { std.sys.Host, PtyShim } {
+    provide { std.sys.Host, PtyShim, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("bssh-reply")?
         defer std.r#test.TempDir.close(move tmp)?
         check_sync_reply(tmp.path())?
@@ -124,7 +124,7 @@ test "v160 sync rejects untrusted needed paths as a whole" {
 }
 
 test "v160 sync refuses symlinks and mixed case git in both handlers" {
-    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim } {
+    provide { std.sys.Host, std.tasks.PoolTasks, PtyShim, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("bssh-links")?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.path().clone()
@@ -157,7 +157,7 @@ test "v160 sync refuses symlinks and mixed case git in both handlers" {
 }
 
 test "v160 sync rechecks destination after streamed PUT open" {
-    provide { std.sys.Host, PtyShim } {
+    provide { std.sys.Host, PtyShim, std.os.Libc } {
         let tmp = std.r#test.TempDir.with_prefix("bssh-swap")?
         defer std.r#test.TempDir.close(move tmp)?
         let dst = std.path.join(tmp.path(), "dst")

@@ -247,7 +247,7 @@ priv fn parse_argv_from_args(args: std.json.Cursor) -> Vec<str> fails { BsshErro
 }
 
 /// `bssh_offload`: the same call as `bssh offload --json`.
-priv fn mcp_offload(args: std.json.Cursor, cfg: McpConfig) -> OffloadReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn mcp_offload(args: std.json.Cursor, cfg: McpConfig) -> OffloadReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let dir = get_opt_str_safe(args, "dir")?
     if dir.is_empty() {
         // The server's own working directory is rarely the project the agent means.
@@ -318,7 +318,7 @@ priv fn handle_tool_call(
     tool_name: str,
     args: std.json.Cursor,
     cfg: McpConfig,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } {
     // Honor BSSH_OFF=1 cleanly across all MCP tool calls (0 daemon connections, 0 crashes!)
     let ks: Result<(), BsshError> = try { check_killswitch()? }
     if ks is .Err(BsshError.Bypassed { reason }) {
@@ -727,7 +727,7 @@ priv fn handle_tool_call(
 pub fn mcp_handle_message(
     raw_json: str,
     cfg: McpConfig,
-) -> Option<str> needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
+) -> Option<str> needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } {
     let trimmed = raw_json.trim()
     if trimmed.is_empty() {
         return .None
@@ -935,7 +935,7 @@ pub fn format_mcp_response(resp_json: str, use_content_length: bool) -> str {
 pub fn mcp_process_stream_bytes(
     input: [u8],
     cfg: McpConfig,
-) -> Vec<u8> needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
+) -> Vec<u8> needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } {
     let rbuf = std.bytes.Bytes.with_capacity(input.len())
     rbuf.push_bytes(input)
     let out = std.bytes.Bytes.with_capacity(1024)
@@ -951,7 +951,7 @@ pub fn mcp_process_stream_bytes(
 }
 
 /// Runs the live stdio JSON-RPC 2.0 MCP server (`bssh mcp`).
-pub fn run_mcp_stdio(cfg: McpConfig) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+pub fn run_mcp_stdio(cfg: McpConfig) needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let rbuf = std.bytes.Bytes.with_capacity(8192)
     while true {
         // Process all complete buffered frames first

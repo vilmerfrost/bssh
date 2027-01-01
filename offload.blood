@@ -291,7 +291,7 @@ priv fn ClientConn.mirror_into_workspace(
     lane: str,
     dir: str,
     move scan: LocalScanResult,
-) -> SyncReport needs { std.sys.Net, std.sys.Poll, std.sys.Fs, PtyShim } fails { BsshError } {
+) -> SyncReport needs { std.sys.Net, std.sys.Poll, std.sys.Fs, PtyShim, std.os.Libc } fails { BsshError } {
     let current: Set<str> = Set.new()
     let now_list: Vec<str> = Vec.with_capacity(scan.entries.len())
     let added = false
@@ -381,7 +381,7 @@ priv fn ClientConn.offload_steps(
     opts: OffloadOptions,
     stream_to_stdio: bool,
     mut rep: OffloadReport,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let abs_dir = try { std.sys.Fs.resolve(opts.dir)? } catch { e => fail io_err(e) }
     let pulls: Vec<(str, str)> = Vec.with_capacity(opts.pulls.len())
     for p in opts.pulls {
@@ -465,7 +465,7 @@ pub fn run_offload(
     opts: OffloadOptions,
     trust: HostTrust,
     stream_to_stdio: bool,
-) -> OffloadReport needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> OffloadReport needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     validate_lane_name(opts.lane)?
     if opts.cmd.is_empty() && opts.argv.is_empty() {
         fail BsshError.Config { msg: "offload needs a command: --cmd 'SCRIPT' or -- CMD [ARGS...]" }
@@ -538,7 +538,7 @@ pub fn run_offload_command(
     target: OffloadTarget,
     opts: OffloadOptions,
     stream_to_stdio: bool,
-) -> OffloadReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> OffloadReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let fence = enter_fenced()?
     let project = try { std.sys.Fs.resolve(opts.dir)? } catch { e => fail io_err(e) }
     let asked: Vec<str> = if opts.cmd.is_empty() { opts.argv.clone() } else { ["sh", "-c", opts.cmd.clone()] }

@@ -270,7 +270,7 @@ priv fn ChunkReceiver.append(mut r: ChunkReceiver, data: [u8]) needs { std.sys.F
 }
 
 /// Copies unchanged bytes `[pos, until)` from the existing destination file.
-priv fn ChunkReceiver.reuse_until(mut r: ChunkReceiver, until: u64) needs { std.sys.Fs, PtyShim } fails { BsshError } {
+priv fn ChunkReceiver.reuse_until(mut r: ChunkReceiver, until: u64) needs { std.sys.Fs, PtyShim, std.os.Libc } fails { BsshError } {
     if r.pos >= until {
         return
     }
@@ -291,7 +291,7 @@ priv fn ChunkReceiver.reuse_until(mut r: ChunkReceiver, until: u64) needs { std.
 }
 
 /// Accepts one `index u32 || body` payload. Chunks arrive in ascending order.
-pub fn ChunkReceiver.accept(mut r: ChunkReceiver, flags: u16, payload: [u8]) needs { std.sys.Fs, PtyShim } fails { BsshError } {
+pub fn ChunkReceiver.accept(mut r: ChunkReceiver, flags: u16, payload: [u8]) needs { std.sys.Fs, PtyShim, std.os.Libc } fails { BsshError } {
     let cursor: u64 = 0
     let off = read_u32_at(payload, mut cursor)?.to_u64() * FILE_CHUNK_BYTES
     if off < r.pos || off >= r.size {
@@ -321,7 +321,7 @@ pub fn ChunkReceiver.discard(r: ChunkReceiver) needs { std.sys.Fs } {
 }
 
 /// Verifies the rebuilt file end to end, makes it durable, and atomically moves it into place.
-pub fn ChunkReceiver.commit(mut r: ChunkReceiver, expected: [u8; 32]) needs { std.sys.Fs, PtyShim } fails { BsshError } {
+pub fn ChunkReceiver.commit(mut r: ChunkReceiver, expected: [u8; 32]) needs { std.sys.Fs, PtyShim, std.os.Libc } fails { BsshError } {
     r.reuse_until(r.size)?
     let got = r.hasher.finish()
     if !std.crypto.ct_eq_fixed(got, expected) {
@@ -419,7 +419,7 @@ priv fn daemon_open_put(
     stream_id: u32,
     home_dir: str,
     mut puts: Vec<FilePut>,
-) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Random, PtyShim } fails { BsshError } {
+) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Random, PtyShim, std.os.Libc } fails { BsshError } {
     let pos: u64 = 0
     let raw_path = read_lp_str(payload, mut pos)?
     let source_name = read_lp_str(payload, mut pos)?
@@ -496,7 +496,7 @@ pub fn daemon_handle_file_frame(
     home_dir: str,
     mut puts: Vec<FilePut>,
     frame: Frame,
-) needs { std.sys.Net, std.sys.Fs, std.sys.Random, PtyShim } {
+) needs { std.sys.Net, std.sys.Fs, std.sys.Random, PtyShim, std.os.Libc } {
     let sid = frame.stream_id
     if frame.frame_type == FT_FILE_PUT_OPEN_REQ {
         abandon_file_put(mut puts)
@@ -654,7 +654,7 @@ pub fn ClientConn.get_file(
     mut c: ClientConn,
     remote_path: str,
     local_path: str,
-) -> FileCopy needs { std.sys.Net, std.sys.Fs, PtyShim } fails { BsshError } {
+) -> FileCopy needs { std.sys.Net, std.sys.Fs, PtyShim, std.os.Libc } fails { BsshError } {
     c.require_file_transfer()?
     fence_transfer_name(remote_path)?
     let dst = settle_destination(if local_path.is_empty() { "./" } else { local_path }, basename_of(remote_path))?
@@ -723,7 +723,7 @@ pub struct CopyRequest {
 
 pub fn run_copy_command(
     req: CopyRequest,
-) -> FileTransferReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim } fails { BsshError } {
+) -> FileTransferReport needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, PtyShim, std.os.Libc } fails { BsshError } {
     let fence = enter_fenced()?
     fence.check_dir(req.remote)?
     if !req.upload {

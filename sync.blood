@@ -692,7 +692,7 @@ priv fn sync_open_beneath(root: str, rel: str) -> i32 needs { PtyShim } fails { 
     rc
 }
 
-priv fn sync_matches(root: str, ent: SyncEntry) -> bool needs { std.sys.Fs, PtyShim } fails { BsshError } {
+priv fn sync_matches(root: str, ent: SyncEntry) -> bool needs { std.sys.Fs, PtyShim, std.os.Libc } fails { BsshError } {
     let raw = sync_open_beneath(root, ent.rel_path)?
     if raw < 0i32 { return false }
     let file = std.os.from_raw(raw)
@@ -734,7 +734,7 @@ priv fn collect_remote_rel_files(
     }
 }
 
-pub fn daemon_handle_sync_manifest(req: SyncManifestReq) -> SyncManifestResp needs { std.sys.Fs, PtyShim } fails { BsshError } {
+pub fn daemon_handle_sync_manifest(req: SyncManifestReq) -> SyncManifestResp needs { std.sys.Fs, PtyShim, std.os.Libc } fails { BsshError } {
     if req.remote_dir.is_empty() {
         fail BsshError.Sync { msg: "empty remote_dir" }
     }

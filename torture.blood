@@ -111,7 +111,7 @@ priv fn check_2_crypto_adversarial(addr_str: str, valid_kp: Ed25519Keypair) -> s
 
     // (b) Tampered AEAD ciphertext bit-flip -> MUST reject
     let c_tamper = ClientConn.connect(addr_str, valid_kp)?
-    let ClientConn { fd: tfd, rbuf: trbuf, tx: ttx, rx: trx, next_stream: _ } = move c_tamper
+    let ClientConn { fd: tfd, rbuf: trbuf, tx: ttx, rx: trx, .. } = move c_tamper
     let tamper_ok = false
     let sealed_res: Result<Vec<u8>, BsshError> = try { seal_frame(mut ttx, FT_PING, 0u16, 1u32, "12345678")? }
     if sealed_res is .Ok(mut_wire) {
@@ -130,7 +130,7 @@ priv fn check_2_crypto_adversarial(addr_str: str, valid_kp: Ed25519Keypair) -> s
 
     // (c) Tampered AEAD header/AAD bit-flip -> MUST reject
     let c_aad = ClientConn.connect(addr_str, valid_kp)?
-    let ClientConn { fd: afd, rbuf: arbuf, tx: atx, rx: arx, next_stream: _ } = move c_aad
+    let ClientConn { fd: afd, rbuf: arbuf, tx: atx, rx: arx, .. } = move c_aad
     let aad_ok = false
     let aad_wire_res: Result<Vec<u8>, BsshError> = try { seal_frame(mut atx, FT_PING, 0u16, 1u32, "12345678")? }
     if aad_wire_res is .Ok(mut_wire) {
@@ -183,7 +183,7 @@ priv fn check_2_crypto_adversarial(addr_str: str, valid_kp: Ed25519Keypair) -> s
 
     // (d2) Replayed encrypted frame (same seq nonce twice) -> MUST reject
     let c_rep = ClientConn.connect(addr_str, valid_kp)?
-    let ClientConn { fd: rfd, rbuf: rrbuf, tx: rtx, rx: rrx, next_stream: _ } = move c_rep
+    let ClientConn { fd: rfd, rbuf: rrbuf, tx: rtx, rx: rrx, .. } = move c_rep
     let replay_frame_rejected = false
     let wire_rep_res: Result<Vec<u8>, BsshError> = try { seal_frame(mut rtx, FT_PING, 0u16, 1u32, "ping0001")? }
     if wire_rep_res is .Ok(wire_rep) {
@@ -243,7 +243,7 @@ priv fn check_2_crypto_adversarial(addr_str: str, valid_kp: Ed25519Keypair) -> s
 
 priv fn check_3_multiplexed_10x(addr_str: str, kp: Ed25519Keypair) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { BsshError } {
     let conn = ClientConn.connect(addr_str, kp)?
-    let ClientConn { fd, rbuf: init_rbuf, tx, rx, next_stream: _ } = move conn
+    let ClientConn { fd, rbuf: init_rbuf, tx, rx, .. } = move conn
     defer std.sys.Net.close_quiet(move fd)
 
     let tx_lock = Mutex.new(tx)
@@ -374,7 +374,7 @@ priv fn check_3_multiplexed_10x(addr_str: str, kp: Ed25519Keypair) -> str needs 
     "10/10 concurrent multiplexed exec streams passed (incl. 1,048,576B stdout stream, 0 corruption)"
 }
 
-priv fn check_4_delta_sync_500(addr_str: str, kp: Ed25519Keypair, work_root: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
+priv fn check_4_delta_sync_500(addr_str: str, kp: Ed25519Keypair, work_root: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.tasks.Tasks, bssh.PtyShim, std.os.Libc } fails { BsshError } {
     let src_dir = std.path.join(work_root, "sync_src")
     let dst_dir = std.path.join(work_root, "sync_dst")
     try {
@@ -535,7 +535,7 @@ priv fn check_6_run_single_flight_remote_filter(
     key_path: str,
     work_root: str,
     conn_count: Atomic<u64>,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bssh.PtyShim } fails { BsshError } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bssh.PtyShim, std.os.Libc } fails { BsshError } {
     let run_src = std.path.join(work_root, "run_sync_src")
     let run_dst = std.path.join(work_root, "run_sync_dst")
     try { std.sys.Fs.make_dir_all(run_src)? } catch { e => fail io_err(e) }
@@ -863,7 +863,7 @@ priv fn check_9_mcp_roundtrip_and_fail_open(
     key_path: str,
     work_root: str,
     conn_count: Atomic<u64>,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let cfg_path = std.path.join(work_root, "mcp_ssh_config")
     write_file_atomic_mode(
         cfg_path,
@@ -1861,7 +1861,7 @@ priv struct TortureCheck16Ctx {
 
 priv fn check_16_service_manifests_doctor_and_zero_arg_mcp(
     ctx: TortureCheck16Ctx,
-) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+) -> str needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Unix, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let iso_dir = std.path.join(ctx.work_root, "iso_mcp_16")
     let iso_mux = std.path.join(iso_dir, "mux")
     try { std.sys.Fs.make_dir_all(iso_mux)? } catch { e => fail io_err(e) }
@@ -1993,7 +1993,7 @@ priv fn check_16_service_manifests_doctor_and_zero_arg_mcp(
 }
 
 /// Runs the complete isolated loopback adversarial security & stress torture suite (39 checks).
-pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+pub fn run_torture_suite() -> TortureReport needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let tmp = try {
         std.r#test.TempDir.with_prefix("bssh_torture_")?
     } catch {

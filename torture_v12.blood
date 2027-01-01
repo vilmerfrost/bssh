@@ -22,7 +22,7 @@ priv struct V12Hub {
     cfg: str,
 }
 
-priv fn with_v12_hub(ctx: V11Ctx, tag: str, body: V12Body) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn with_v12_hub(ctx: V11Ctx, tag: str, body: V12Body) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let cfg = std.path.join(ctx.root, "v12_$tag")
     let key_bytes = try { std.sys.Fs.read(ctx.key_path)? } catch { e => fail io_err(e) }
     write_test_file(std.path.join(cfg, "id_ed25519"), key_bytes, 0o600u32)?
@@ -146,7 +146,7 @@ priv fn v12_stdin(h: V12Hub) -> str needs { std.sys.Net, std.sys.Poll, std.sys.R
 
 // --- Check 29: policy fence and --back ---
 
-priv fn offload_back(h: V12Hub, dir: str, back: str, script: str) -> Result<OffloadReport, BsshError> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
+priv fn offload_back(h: V12Hub, dir: str, back: str, script: str) -> Result<OffloadReport, BsshError> needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } {
     let opts = OffloadOptions {
         dir: dir.clone(),
         cmd: script.clone(),
@@ -157,7 +157,7 @@ priv fn offload_back(h: V12Hub, dir: str, back: str, script: str) -> Result<Offl
     try { run_offload("loopback", h.addr, h.ctx.key_path, opts, h.ctx.trust, false)? }
 }
 
-priv fn v12_back(h: V12Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn v12_back(h: V12Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let dir = std.path.join(h.ctx.root, "v12_proj")
     let outside = std.path.join(h.ctx.root, "v12_outside")
     write_test_file(std.path.join(dir, "uv.lock"), "locked\n", 0o644u32)?
@@ -199,7 +199,7 @@ priv fn v12_back(h: V12Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random, s
     expect(kept == "keep\n" && deep == "built\n", "no byte to change outside or half-way")?
 }
 
-priv fn v12_fence(h: V12Hub) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn v12_fence(h: V12Hub) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     v12_back(h)?
     let policy = std.path.join(h.cfg, "agent.toml")
     write_test_file(
@@ -245,7 +245,7 @@ priv fn v12_fence(h: V12Hub) -> str needs { std.sys.Net, std.sys.Poll, std.sys.R
 
 // --- Check 30: mirror and relay ---
 
-priv fn v12_mirror(h: V12Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn v12_mirror(h: V12Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     let src = std.path.join(h.ctx.root, "v12_src")
     let dst = std.path.join(h.ctx.root, "v12_dst")
     let files: Vec<(str, str)> = [
@@ -313,7 +313,7 @@ priv fn v12_relayed(h: V12Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Random
     }
 }
 
-priv fn v12_mirror_relay(h: V12Hub) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } fails { BsshError } {
+priv fn v12_mirror_relay(h: V12Hub) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } fails { BsshError } {
     v12_mirror(h)?
     // The machine behind NAT: its own daemon and one outbound connection.
     let machine_key = generate_ed25519_keypair()?
@@ -690,7 +690,7 @@ pub fn run_v12_checks(
     auth_keys: Vec<AuthorizedKey>,
     mut checks: Vec<TortureCheckItem>,
     mut passed: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, PtyShim, std.os.Libc } {
     let ctx = V11Ctx {
         root: root.clone(),
         key_path: key_path.clone(),

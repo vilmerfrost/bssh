@@ -9,11 +9,12 @@ Before writing or editing Blood code, run:
 Never guess Rust, Zig, or Go syntax.
 
 ## Engineering Skill
-Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.28` engineering laws and shipping gate.
+Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.30` engineering laws and shipping gate.
 
-## Blood `0.0.28` Hard Laws
+## Blood `0.0.30` Hard Laws
 - Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
+- `std.os.from_raw` needs `std.os.Libc`. Name it beside `PtyShim` in `needs` for any function that adopts a descriptor from the shim, and for its callers. `main` and the tests provide it.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits (auto-syncs disk).
 
 ## Dogfood Local `bloodtools` (Already on `PATH`)

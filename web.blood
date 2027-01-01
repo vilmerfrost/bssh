@@ -1501,7 +1501,7 @@ priv fn handle_ws_pty_remote(
         let _ = write_json_resp(fd, 502u16, "Bad Gateway", "", std.json.encode(WebErrJson { ok: false, error: "failed to connect to fleet host $host_name" }))
         return
     }
-    let ClientConn { fd: rfd, rbuf: r_rbuf, tx: r_tx, rx: r_rx, next_stream: _ } = move conn
+    let ClientConn { fd: rfd, rbuf: r_rbuf, tx: r_tx, rx: r_rx, .. } = move conn
     defer std.sys.Net.close_quiet(move rfd)
 
     let sid: u32 = 1u32
